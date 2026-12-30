@@ -19,15 +19,15 @@ from .parsed_cache import (
 )
 from .path_identity import (
     normalized_path_identity,
-    resolved_path_identity,
+    resolved_path_value,
 )
+from .scan_walk import BIDS_METADATA_READ_BUDGET_BYTES
 
 # Recording fields in review and recipe order, paired with their BIDS entities.
 RECORDING_ENTITIES = {"subject": "sub", "session": "ses", "task": "task", "run": "run"}
 
 SAFE = "safe"
 NEEDS_CONFIRMATION = "needs_confirmation"
-BIDS_METADATA_READ_BUDGET_BYTES = 1_048_576
 
 
 @dataclass
@@ -184,7 +184,6 @@ def bids_summary(
     layout: list[dict[str, Any]] | None = None,
     discovered_files: Iterable[str | Path] | None = None,
     admitted_metadata_files: Iterable[str] | None = None,
-    metadata_read_budget: BidsMetadataReadBudget | None = None,
     on_metadata_checkpoint: Callable[[], None] | None = None,
     metadata_file_guard: Callable[[Path], AbstractContextManager[None]] | None = None,
 ) -> dict[str, Any]:
@@ -194,36 +193,15 @@ def bids_summary(
         if materialize and on_metadata_checkpoint is not None:
             on_metadata_checkpoint()
 
-    def is_admitted(path: Path) -> bool:
-        return admitted is None or resolved_path_identity(path) in admitted
-
-    @contextmanager
-    def read_unit(path: Path | None) -> Iterator[None]:
-        checkpoint()
-        guard = (
-            metadata_file_guard(path)
-            if path is not None and metadata_file_guard is not None
-            else nullcontext()
-        )
-        with guard:
-            yield
-        checkpoint()
-
     checkpoint()
     discovered = _canonical_path_keys(discovered_files)
     admitted = _canonical_path_keys(admitted_metadata_files)
-    available_metadata = _intersect_path_scopes(discovered, admitted)
-    # Formal BIDS discovery has already selected the root. Ancestors outside
-    # this scan are never eligible for metadata admission.
-    bids_root = scan_root.expanduser().resolve(strict=False)
-    if bids_root.is_file():
-        bids_root = bids_root.parent
+    bids_root, available_metadata = _metadata_scope(scan_root, discovered, admitted)
     events_files = [
         item for item in label_carriers if is_bids_events_name(Path(item).name)
     ]
-    dataset_description_candidate = bids_root / "dataset_description.json"
     dataset_description = _available_regular_file(
-        dataset_description_candidate,
+        bids_root / "dataset_description.json",
         available_metadata,
         containment_root=bids_root,
     )
@@ -242,17 +220,105 @@ def bids_summary(
     )
     channels_files = _unique_paths(row.get("channels_file") for row in layout)
     checkpoint()
+    read_budget = BidsMetadataReadBudget()
+    tables = _bids_tables(
+        participants_file,
+        dataset_description,
+        channels_files,
+        source_kind=source_kind,
+        materialize=materialize,
+        admitted=admitted,
+        read_budget=read_budget,
+        checkpoint=checkpoint,
+        metadata_file_guard=metadata_file_guard,
+    )
+    return {
+        "is_bids": source_kind == "bids",
+        "root": str(bids_root),
+        "scan_location": str(scan_root),
+        **_entity_summary(
+            recording_entities(relative_text(Path(path), bids_root))
+            for path in eeg_files
+        ),
+        "datatypes": _unique_strings(row.get("datatype") for row in layout),
+        "eeg_file_count": len(eeg_files),
+        "events_files": events_files,
+        "channels_files": channels_files,
+        "participants_file": str(participants_file) if participants_file else None,
+        "participant_count": len(tables.participants),
+        "participants": tables.participants,
+        "metadata_materialized": materialize,
+        "channel_status_summary": tables.channels,
+        "layout": layout,
+        "selected_scope": bids_scope_summary(eeg_files, layout),
+        "dataset_description": (
+            str(dataset_description) if dataset_description is not None else None
+        ),
+        "dataset": tables.dataset,
+        "root_validation_issue": tables.issue,
+        "metadata_read_budget": read_budget.to_diagnostics(),
+    }
+
+
+def _metadata_scope(
+    scan_root: Path, discovered: set[str] | None, admitted: set[str] | None
+) -> tuple[Path, set[str] | None]:
+    available_metadata = discovered if admitted is None else admitted
+    if discovered is not None and admitted is not None:
+        available_metadata = discovered & admitted
+    # Formal BIDS discovery has already selected the root. Ancestors outside
+    # this scan are never eligible for metadata admission.
+    bids_root = scan_root.expanduser().resolve(strict=False)
+    if bids_root.is_file():
+        bids_root = bids_root.parent
+    return bids_root, available_metadata
+
+
+@dataclass(frozen=True, slots=True)
+class _BidsTables:
+    participants: list[dict[str, str]]
+    channels: dict[str, int]
+    dataset: dict[str, Any]
+    issue: str
+
+
+def _bids_tables(
+    participants_file: Path | None,
+    dataset_description: Path | None,
+    channels_files: list[str],
+    *,
+    source_kind: str,
+    materialize: bool,
+    admitted: set[str] | None,
+    read_budget: BidsMetadataReadBudget,
+    checkpoint: Callable[[], None],
+    metadata_file_guard: Callable[[Path], AbstractContextManager[None]] | None,
+) -> _BidsTables:
+    def is_admitted(path: Path) -> bool:
+        return admitted is None or resolved_path_value(path) in admitted
+
+    @contextmanager
+    def read_unit(path: Path | None) -> Iterator[None]:
+        checkpoint()
+        guard = (
+            metadata_file_guard(path)
+            if path is not None and metadata_file_guard is not None
+            else nullcontext()
+        )
+        with guard:
+            yield
+        checkpoint()
+
     participants: list[dict[str, str]] = []
     dataset: dict[str, Any] = {}
     root_validation_issue = ""
-    read_budget = metadata_read_budget or BidsMetadataReadBudget()
     channel_status_summary = {"total": 0, "good": 0, "bad": 0, "other": 0}
     if materialize:
         with read_unit(participants_file):
             if participants_file is not None and is_admitted(participants_file):
                 participants = _read_tsv_rows(participants_file)
         admitted_channels = [
-            Path(item) for item in channels_files if is_admitted(Path(item))
+            path for path in map(Path, channels_files) if is_admitted(path)
         ]
         with read_unit(dataset_description):
             if dataset_description is not None and is_admitted(dataset_description):
@@ -272,32 +338,9 @@ def bids_summary(
                         status if status in ("good", "bad") else "other"
                     ] += 1
 
-    return {
-        "is_bids": source_kind == "bids",
-        "root": str(bids_root),
-        "scan_location": str(scan_root),
-        **_entity_summary(
-            _recording_entities(relative_text(Path(path), bids_root))
-            for path in eeg_files
-        ),
-        "datatypes": _unique_strings(row.get("datatype") for row in layout),
-        "eeg_file_count": len(eeg_files),
-        "events_files": events_files,
-        "channels_files": channels_files,
-        "participants_file": str(participants_file) if participants_file else None,
-        "participant_count": len(participants),
-        "participants": participants,
-        "metadata_materialized": materialize,
-        "channel_status_summary": channel_status_summary,
-        "layout": layout,
-        "selected_scope": bids_scope_summary(eeg_files, layout),
-        "dataset_description": (
-            str(dataset_description) if dataset_description is not None else None
-        ),
-        "dataset": dataset,
-        "root_validation_issue": root_validation_issue,
-        "metadata_read_budget": read_budget.to_diagnostics(),
-    }
+    return _BidsTables(
+        participants, channel_status_summary, dataset, root_validation_issue
+    )
 
 
 def bids_metadata_resource_paths(summary: dict[str, Any]) -> list[str]:
@@ -311,7 +354,7 @@ def bids_metadata_resource_paths(summary: dict[str, Any]) -> list[str]:
     )
 
 
-def _recording_entities(relative: str) -> dict[str, str]:
+def recording_entities(relative: str) -> dict[str, str]:
     return {
         field: extract_bids_entity(relative, key) or ""
         for field, key in RECORDING_ENTITIES.items()
@@ -355,7 +398,7 @@ def _local_eeg_layout(
                 "file": str(path),
                 "name": path.name,
                 "relative_path": rel,
-                **_recording_entities(rel),
+                **recording_entities(rel),
                 "datatype": datatype,
                 "events_file": str(events_file) if events_file else "",
                 "channels_file": (
@@ -464,40 +507,24 @@ def _canonical_path_keys(
 ) -> set[str] | None:
     if values is None:
         return None
-    return {resolved_path_identity(Path(value)) for value in values}
-
-
-def _intersect_path_scopes(*scopes: set[str] | None) -> set[str] | None:
-    active = [scope for scope in scopes if scope is not None]
-    if not active:
-        return None
-    result = set(active[0])
-    for scope in active[1:]:
-        result.intersection_update(scope)
-    return result
+    return {resolved_path_value(Path(value)) for value in values}
 
 
 def _available_regular_file(
     path: Path,
     admitted: set[str] | None,
     *,
-    containment_root: Path | None = None,
+    containment_root: Path,
 ) -> Path | None:
-    if containment_root is not None:
-        try:
-            path.relative_to(containment_root)
-        except ValueError:
-            return None
+    if not path.is_relative_to(containment_root):
+        return None
     try:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if containment_root is not None:
-        try:
-            resolved.relative_to(containment_root)
-        except ValueError:
-            return None
-    if admitted is not None and resolved_path_identity(resolved) not in admitted:
+    if not resolved.is_relative_to(containment_root):
+        return None
+    if admitted is not None and resolved_path_value(resolved) not in admitted:
         return None
     return resolved if resolved.is_file() else None
 
@@ -516,7 +543,7 @@ def _restrict_bids_layout_to_admitted_files(
         events_file = str(row.get("events_file") or "")
         if admitted_metadata is not None and (
             events_file
-            and resolved_path_identity(Path(events_file)) not in admitted_events
+            and resolved_path_value(Path(events_file)) not in admitted_events
         ):
             row["events_file"] = ""
         channels_file = str(row.get("channels_file") or "")

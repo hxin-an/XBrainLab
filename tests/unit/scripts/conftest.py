@@ -1,6 +1,7 @@
 """Fixtures for exercising the command-line development tools."""
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -54,12 +55,27 @@ def recording_replaced_on_read(tmp_path, monkeypatch):
 
 @pytest.fixture
 def isolated_handoff_git_environment(monkeypatch):
-    """Synthetic handoff repositories must never use the caller's index or worktree."""
-    for name in tuple(os.environ):
-        if name.startswith("GIT_"):
-            monkeypatch.delenv(name)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    from tests.unit.scripts.handoff_checkout import isolate_git
+
+    isolate_git(monkeypatch)
+
+
+@pytest.fixture(scope="session")
+def _clean_handoff_checkout(tmp_path_factory):
+    from tests.unit.scripts.handoff_checkout import isolate_git, make_handoff_checkout
+
+    with pytest.MonkeyPatch.context() as patch:
+        isolate_git(patch)
+        return make_handoff_checkout(tmp_path_factory.mktemp("clean"))
+
+
+@pytest.fixture
+def handoff_checkout(
+    _clean_handoff_checkout, tmp_path, isolated_handoff_git_environment
+):
+    """Give each test an independent working tree, index and object database."""
+    seed, sha, branch = _clean_handoff_checkout
+    return shutil.copytree(seed, tmp_path / "repo"), sha, branch
 
 
 @pytest.fixture
@@ -83,9 +99,33 @@ def public_runner_rows(monkeypatch):
         )
 
     monkeypatch.setattr(
-        smoke, "run_fixture_smoke", lambda fixture: rows[fixture["name"]]
+        smoke, "run_fixture_smoke", lambda fixture, repo_root: rows[fixture["name"]]
     )
     return rows
+
+
+@pytest.fixture(scope="session")
+def capture_chat_once(tmp_path_factory):
+    """Defer capture until the caller has isolated Qt settings and dialogs."""
+    from functools import cache
+
+    @cache
+    def capture(app):
+        from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
+            capture_walkthrough,
+        )
+
+        directory = tmp_path_factory.mktemp("chat-capture")
+        payload = capture_walkthrough(app, directory)
+        assert payload["status"] == "passed", payload["failures"]
+        return directory, payload
+
+    return capture
+
+
+@pytest.fixture
+def chat_capture(qapp, restore_capture_application_style, capture_chat_once):
+    return capture_chat_once(qapp)
 
 
 @pytest.fixture
@@ -129,3 +169,24 @@ def offscreen_capture():
             return output
 
         yield run
+
+
+@pytest.fixture
+def observe_services(monkeypatch):
+    """Track actual factory results, keeping cleanup independent of test success."""
+    services = []
+
+    def watch(module):
+        factory = module.get_application_service
+
+        def observe(*args, **kwargs):
+            service = factory(*args, **kwargs)
+            services.append(service)
+            return service
+
+        monkeypatch.setattr(module, "get_application_service", observe)
+        return services
+
+    yield watch
+    for service in services:
+        service.close()

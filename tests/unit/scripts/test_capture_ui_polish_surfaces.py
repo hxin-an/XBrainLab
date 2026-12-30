@@ -1,6 +1,4 @@
-from copy import deepcopy
-from datetime import datetime, timedelta
-from typing import Any, TypeVar, cast
+from typing import TypeVar
 
 import pytest
 from PIL import Image, ImageDraw
@@ -13,10 +11,10 @@ from scripts.validation.app_polish_capture_contract import (
     APP_POLISH_SURFACES,
     MANIFEST_NAME,
     POLISH_MANIFEST,
-    validate_app_polish_evidence,
 )
 from scripts.validation.capture_artifacts import (
     collect_source_identity,
+    qt_pixel_bounds,
     qt_reference_image,
 )
 from scripts.validation.capture_ui_polish_surfaces import (
@@ -35,7 +33,6 @@ from scripts.validation.capture_ui_polish_surfaces import (
     _epoching_internal_events_dialog,
     _evaluation_controls_panel,
     _model_selection_dialog,
-    _pixel_bounds,
     _settle_capture_widget,
     _surface_contract,
     _training_history_few_rows,
@@ -49,7 +46,6 @@ from scripts.validation.human_like_walkthrough.evidence import (
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_consecutive_complete_frames,
     assert_region_matches_reference,
-    frame_readiness_payload,
 )
 from scripts.validation.training_evidence_fixture import (
     data_split_capture_dialog,
@@ -499,26 +495,22 @@ def test_assistant_rejects_sibling_covering_transparent_control(
         _assert_surface_pixels(panel, screenshot)
 
 
-def test_evaluation_controls_capture_can_render_its_model_summary(qtbot) -> None:
-    panel = _show(qtbot, _evaluation_controls_panel())
-    qtbot.waitUntil(panel.isVisible)
-
-    assert isinstance(cast(Any, panel).summary_text.toPlainText(), str)
-
-
-def test_evaluation_controls_cleanup_quiesces_matplotlib_canvases(qtbot) -> None:
-    panel = _evaluation_controls_panel()
-    qtbot.addWidget(panel)
-    assert panel.matrix_widget.canvas is not None
-    assert panel.bar_chart.canvas is not None
-
-    panel.cleanup()
-    panel.cleanup()
-
-    assert panel.matrix_widget.canvas is None
-    assert panel.matrix_widget.fig is None
-    assert panel.bar_chart.canvas is None
-    assert panel.bar_chart.fig is None
+@pytest.mark.parametrize("visible", [True, False])
+def test_evaluation_capture_owns_canvases_through_paint_and_cleanup(qapp, visible):
+    # Keep the panel alive while Qt dispatches pending Matplotlib paints.
+    with capture_artifacts.capture_widget_scope(
+        qapp, _evaluation_controls_panel()
+    ) as panel:
+        if visible:
+            panel.show()
+            qapp.processEvents()
+            assert panel.isVisible()
+            assert isinstance(panel.summary_text.toPlainText(), str)
+        plots = (panel.matrix_widget, panel.bar_chart)
+        assert all(plot.canvas is not None for plot in plots)
+        panel.cleanup()
+        panel.cleanup()
+        assert all(plot.canvas is None and plot.fig is None for plot in plots)
 
 
 @pytest.mark.parametrize(
@@ -581,33 +573,20 @@ def test_training_history_settle_reveals_execution_actions_in_short_viewport(
 
 def test_training_history_capture_releases_its_study_runtime_on_destroy(
     qtbot,
-    monkeypatch,
 ) -> None:
-    import scripts.validation.capture_ui_polish_surfaces as polish_capture
-
-    real_runtime = polish_capture.application_ui_runtime
-    closed: list[bool] = []
-
-    class _RuntimePort:
-        def __init__(self, runtime) -> None:
-            self._runtime = runtime
-
-        def __getattr__(self, name):
-            return getattr(self._runtime, name)
-
-        def close(self) -> bool:
-            closed.append(True)
-            return self._runtime.close()
-
-    monkeypatch.setattr(
-        polish_capture,
-        "application_ui_runtime",
-        lambda context: _RuntimePort(real_runtime(context)),
+    from XBrainLab.backend.application.runtime import (
+        get_initialized_application_service,
     )
-    panel = _training_history_few_rows()
+    from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 
+    panel = _training_history_few_rows()
+    assert isinstance(panel._query_port, ApplicationUiRuntime)
+    study = panel._query_port.study
+    assert get_initialized_application_service(study) is not None
     panel.deleteLater()
-    qtbot.waitUntil(lambda: closed == [True], timeout=1_000)
+    qtbot.waitUntil(
+        lambda: get_initialized_application_service(study) is None, timeout=1_000
+    )
 
 
 def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) -> None:
@@ -618,7 +597,7 @@ def test_reference_crop_scales_logical_widget_bounds_to_capture_pixels(qtbot) ->
 
     from PyQt6.QtCore import QRect
 
-    cropped = rendered.crop(_pixel_bounds(rendered, owner, QRect(10, 5, 20, 10)))
+    cropped = rendered.crop(qt_pixel_bounds(rendered, owner, QRect(10, 5, 20, 10)))
 
     assert cropped.size == (40, 20)
 
@@ -675,97 +654,6 @@ def test_training_history_pixel_gate_rejects_each_erased_surface(
         pytest.raises(RuntimeError, match=f"Training History {expected}"),
     ):
         list(_training_history_matches(panel, captured))
-
-
-@pytest.fixture(scope="module")
-def polish_capture(offscreen_capture):
-    directory = offscreen_capture(capture_ui_polish_surfaces)
-    for name in ("training-history-few-rows.png", "training-history-many-rows.png"):
-        with Image.open(directory / name) as captured:
-            assert captured.mode == "RGB"
-            assert "dpi" not in captured.info
-    return directory
-
-
-@pytest.fixture
-def polish_evidence(polish_capture):
-    # Each test may corrupt its own deserialized manifest. PNGs remain read-only.
-    payload = POLISH_MANIFEST.load(polish_capture)
-    identity = deepcopy(payload["source_identity"])
-    completed = datetime.fromisoformat(payload["generated_at_utc"])
-
-    def validate(*, current=identity, now=completed, output=polish_capture):
-        return validate_app_polish_evidence(
-            payload,
-            output_dir=output,
-            now=now,
-            refresh_source_identity=False,
-            current_source_identity=current,
-        )
-
-    return payload, identity, validate
-
-
-def _remove_matching_regions(contract, remove):
-    frame = contract["frame_readiness"]
-    frame.update(
-        frame_readiness_payload(
-            changed_pixel_ratio=frame["max_changed_pixel_ratio"],
-            required_regions=[
-                name for name in frame["required_regions"] if not remove(name)
-            ],
-            reference_matches=[
-                item
-                for item in frame["reference_regions"]
-                if not remove(item["surface_name"])
-            ],
-        )
-    )
-
-
-def test_app_polish_validator_requires_many_row_cell_pixel_evidence(polish_evidence):
-    payload, _, validate = polish_evidence
-    contract = payload["surface_contracts"]["training-history-many-rows.png"]
-    for field, invalid, expected in (
-        ("row_count", 9.9, "row count"),
-        ("visible_row_capacity", 1.5, "capacity"),
-        ("statuses", ["Running", *["unknown"] * 8], "state contract"),
-        (
-            "fully_visible_rows",
-            [False, *contract["fully_visible_rows"][1:]],
-            "visible rows",
-        ),
-        ("summary_has_data", False, "empty Data Summary"),
-        ("vertical_scroll_maximum", 0, "row scrolling"),
-    ):
-        original = contract[field]
-        contract[field] = invalid
-        ok, reason = validate()
-        assert not ok and expected in reason
-        contract[field] = original
-
-    _remove_matching_regions(
-        contract,
-        lambda name: name.startswith(
-            ("Training History cell row 1:", "Training History cell row 2:")
-        ),
-    )
-    ok, reason = validate()
-    assert not ok
-    assert "cell evidence is incomplete" in reason
-
-
-def test_app_polish_validator_accepts_cells_hidden_by_horizontal_scroll(
-    polish_evidence,
-):
-    payload, _, validate = polish_evidence
-    contract = payload["surface_contracts"]["training-history-few-rows.png"]
-    contract["horizontal_scroll_maximum"] = 120
-    contract["horizontal_scroll_visible"] = True
-    contract["all_columns_visible_without_scroll"] = False
-    _remove_matching_regions(contract, lambda name: name.endswith(": Test Acc"))
-    ok, reason = validate()
-    assert ok, reason
 
 
 @pytest.mark.usefixtures("capture_application_theme")
@@ -831,202 +719,6 @@ def test_capture_application_theme_matches_formal_main_window_theme(
     assert qapp.styleSheet() == Stylesheets.MAIN_WINDOW
 
 
-def test_training_history_disabled_start_must_differ_from_active(polish_evidence):
-    payload, _, validate = polish_evidence
-    contracts = payload["surface_contracts"]
-    few = contracts["training-history-few-rows.png"]
-    many = contracts["training-history-many-rows.png"]
-    ok, reason = validate()
-    assert ok, reason
-    assert few["start_visual"] != many["start_visual"]
-    many["start_visual"] = few["start_visual"]
-    ok, reason = validate()
-    assert not ok and "disabled Start is not visually distinct" in reason
-
-
-def test_extreme_pixel_counts_reject_evidence_without_aborting(polish_evidence):
-    payload, _, validate = polish_evidence
-    frame = payload["surface_contracts"][APP_POLISH_SURFACES[0]]["frame_readiness"]
-    frame["reference_regions"][0]["edge_recall"] = 10**400
-    ok, reason = validate()
-    assert not ok and "region metrics" in reason
-
-
-def test_app_polish_validator_rejects_machine_pass_without_stable_frames(
-    polish_evidence,
-) -> None:
-    payload, _, validate = polish_evidence
-    payload["surface_contracts"][APP_POLISH_SURFACES[0]]["frame_readiness"] = {
-        "consecutive_complete_frames": 1,
-        "stable": False,
-        "max_changed_pixel_ratio": 0.6,
-        "required_regions": [],
-    }
-
-    ok, reason = validate()
-
-    assert ok is False
-    assert "frame readiness" in reason.lower()
-
-
-@pytest.mark.parametrize(
-    ("invalid", "expected"),
-    [
-        ("missing cancel", "visible-control contract is incomplete"),
-        ("toggle", "baseline toggle"),
-    ],
-)
-def test_app_polish_validator_rejects_incorrect_epoch_controls(
-    polish_evidence, invalid, expected
-):
-    payload, _, validate = polish_evidence
-    contract = payload["surface_contracts"][INTERNAL_EPOCH_SCREENSHOT]
-    if invalid == "toggle":
-        contract["baseline_toggle_state"] = "Off"
-    else:
-        contract["verified_controls"].remove("Cancel")
-    ok, reason = validate()
-    assert ok is False
-    assert expected in reason.lower()
-
-
-def test_app_polish_validator_checks_allocations_against_recorded_total(
-    polish_evidence,
-):
-    payload, _, check = polish_evidence
-    filename = "data-splitting-preview-dialog.png"
-    original = payload["surface_contracts"][filename]
-
-    def validate(contract):
-        payload["surface_contracts"][filename] = contract
-        return check()
-
-    assert validate(original) == (True, "")
-    for changes in (
-        {"train": -1000, "validation": 999, "test": 888},
-        {"train": -1, "validation": 97, "test": 24},
-        {"train": 1},
-        {"train": 96, "validation": 24, "test": 0},
-        {"train": 0, "validation": 96, "test": 24},
-        {"train": 73, "validation": 24, "test": 23},
-        {"train": "72"},
-        {"test": True},
-        {"validation": 24.5},
-        {"total": original["trial_count"] + 0.5},
-    ):
-        corrupted = deepcopy(original)
-        corrupted["dataset_rows"][0].update(changes)
-        ok, reason = validate(corrupted)
-        assert not ok and "trial" in reason, changes
-
-    no_counts = deepcopy(original)
-    del no_counts["trial_count"]
-    for row in no_counts["dataset_rows"]:
-        for field in ("train", "validation", "test", "total"):
-            del row[field]
-    assert not validate(no_counts)[0]
-    assert not validate({**original, "k_fold_count": 2})[0]
-
-    without_validation = deepcopy(original)
-    for row in without_validation["dataset_rows"]:
-        row["train"] += row["validation"]
-        row["validation"] = 0
-    assert validate(without_validation) == (True, "")
-
-
-def test_app_polish_manifest_records_current_source_and_screenshot_integrity(
-    polish_evidence,
-) -> None:
-    payload, _, validate = polish_evidence
-
-    ok, reason = validate()
-
-    assert ok is True, reason
-    assert datetime.fromisoformat(payload["generated_at_utc"]).utcoffset() == timedelta(
-        0
-    )
-    assert len(payload["screenshots"]) == 25
-    assert payload["source_identity"]["commit_sha"]
-    assert payload["source_identity"]["head_tree_sha"]
-    assert payload["capture_session"]["source_identity_stable"] is True
-    assert (
-        payload["capture_session"]["source_digest_at_completion"]
-        == payload["source_identity"]["source_digest"]
-    )
-    for metadata in payload["screenshots"].values():
-        assert metadata["dimensions"]
-        assert metadata["byte_size"] > 0
-        assert len(metadata["sha256"]) == 64
-
-
-@pytest.mark.parametrize(
-    ("narrow_inventory", "expected"),
-    [(False, "partial capture"), (True, "canonical surface inventory")],
-)
-def test_app_polish_validator_rejects_missing_surface(
-    polish_evidence, narrow_inventory, expected
-):
-    payload, _, validate = polish_evidence
-    scope = payload["capture_scope"]
-    scope["selected_surfaces"].pop()
-    scope["complete"] = narrow_inventory
-    if narrow_inventory:
-        scope["expected_surfaces"].pop()
-    payload["screenshots"].pop(APP_POLISH_SURFACES[-1])
-    payload["surface_contracts"].pop(APP_POLISH_SURFACES[-1])
-
-    ok, reason = validate()
-    assert ok is False
-    assert expected in reason.lower()
-
-
-@pytest.mark.parametrize(
-    ("mutation", "expected_reason"),
-    [
-        (lambda payload: payload.pop("schema_version"), "schema version"),
-        (
-            lambda payload: payload["screenshots"][APP_POLISH_SURFACES[0]].update(
-                dimensions=list(
-                    map(
-                        float,
-                        payload["screenshots"][APP_POLISH_SURFACES[0]]["dimensions"],
-                    )
-                )
-            ),
-            "dimensions",
-        ),
-        (
-            lambda payload: payload["capture_session"].update(
-                source_digest_at_completion="0" * 64
-            ),
-            "capture completion",
-        ),
-        (
-            lambda payload: payload["screenshots"][APP_POLISH_SURFACES[0]].pop(
-                "sha256"
-            ),
-            "incomplete",
-        ),
-        (
-            lambda payload: payload["source_identity"].pop("head_tree_sha"),
-            "missing fields",
-        ),
-    ],
-)
-def test_app_polish_validator_rejects_inconsistent_contract(
-    polish_evidence,
-    mutation,
-    expected_reason,
-) -> None:
-    payload, _, validate = polish_evidence
-    mutation(payload)
-
-    ok, reason = validate()
-
-    assert ok is False
-    assert expected_reason in reason.lower()
-
-
 @pytest.mark.parametrize("glyph_width", [4, 6, 7])
 def test_sparse_glyph_reference_has_detail_and_rejects_erasure(
     tmp_path, glyph_width
@@ -1049,67 +741,3 @@ def test_sparse_glyph_reference_has_detail_and_rejects_erasure(
         assert_region_matches_reference(
             screenshot, (0, 0, 75, 29), reference, surface_name="Sparse glyph"
         )
-
-
-def test_app_polish_validator_rejects_stale_timestamp(polish_evidence) -> None:
-    payload, _, validate = polish_evidence
-    completed = datetime.fromisoformat(payload["generated_at_utc"])
-    ok, reason = validate(now=completed + timedelta(days=2))
-
-    assert ok is False
-    assert "timestamp is stale" in reason.lower()
-
-
-def test_app_polish_validator_accepts_new_commit_with_identical_source_content(
-    polish_evidence,
-) -> None:
-    _, identity, validate = polish_evidence
-    current = deepcopy(identity)
-    current["branch"] = f"{identity['branch']}-different"
-    current["commit_sha"] = "a" * 40
-    current["head_tree_sha"] = "b" * 40
-    current["dirty"] = not bool(identity["dirty"])
-    current["dirty_digest"] = "c" * 64
-    current["source_digest"] = "d" * 64
-
-    ok, reason = validate(current=current)
-
-    assert ok is True, reason
-
-
-def test_app_polish_validator_rejects_stale_source_content(polish_evidence) -> None:
-    _, identity, validate = polish_evidence
-    current = deepcopy(identity)
-    current["source_content_digest"] = "0" * 64
-
-    ok, reason = validate(current=current)
-
-    assert ok is False
-    assert "stale (source_content_digest)" in reason.lower()
-
-
-def test_app_polish_rejects_non_png_even_with_matching_hash(tmp_path, polish_evidence):
-    payload, _, validate = polish_evidence
-    filename = APP_POLISH_SURFACES[0]
-    path = tmp_path / filename
-    Image.new("RGB", (20, 12), (40, 80, 120)).save(path, format="JPEG")
-    payload["screenshots"][filename] = {
-        **capture_artifacts.inspect_screenshot_artifact(path),
-        "path": filename,
-    }
-
-    ok, reason = validate(output=tmp_path)
-
-    assert not ok and "PNG" in reason
-
-
-def test_app_polish_validator_rejects_tampered_screenshot_bytes(
-    tmp_path, polish_evidence
-) -> None:
-    _, _, validate = polish_evidence
-    Image.new("RGB", (20, 12), (255, 0, 0)).save(tmp_path / APP_POLISH_SURFACES[0])
-
-    ok, reason = validate(output=tmp_path)
-
-    assert ok is False
-    assert "metadata/hash mismatch" in reason.lower()

@@ -10,11 +10,14 @@ from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from tests.qt_lifecycle import EmptyRagLifecycle
-from tests.unit.llm.examples import EXPECTED_CONTROLLER_TOOL_NAMES
+from tests.unit.llm.examples import EXPECTED_CONTROLLER_TOOL_NAMES, turn_request
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.assistant_activity import AssistantTurnActivityPhase
 from XBrainLab.llm.agent.controller import LLMController
+from XBrainLab.llm.agent.response_dispatch import (
+    dispatch_tool_call,
+)
 from XBrainLab.llm.agent.response_presentation import AssistantResponseKind
 from XBrainLab.llm.agent.turn import (
     AssistantGenerationDispatchAcknowledgement,
@@ -25,8 +28,8 @@ from XBrainLab.llm.agent.turn import (
     AssistantGenerationStopRequest,
     AssistantTurnCorrelation,
     AssistantTurnDeliveryPhase,
-    AssistantTurnRequest,
 )
+from XBrainLab.llm.agent.ui_handoff import WorkflowUiHandoffRequest
 from XBrainLab.llm.agent.verifier import VerificationLayer, VerificationResult
 from XBrainLab.llm.agent.worker import AgentWorker
 
@@ -158,9 +161,7 @@ def test_requests_reach_one_model_generation_without_host_action(
     controller.workflow_ui_handoff_requested.connect(handoffs.append)
     controller.response_presentation_ready.connect(presentations.append)
     controller.application_command_started.connect(lambda: commands.append(True))
-    request = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=1, turn_id=1), text=text
-    )
+    request = turn_request(text)
     ack = controller.handle_user_turn(request)
     assert ack.phase is AssistantTurnDeliveryPhase.ACCEPTED
     qtbot.waitUntil(lambda: bool(requests), timeout=2_000)
@@ -179,10 +180,7 @@ def pending_model_request(controller, qtbot):
     controller._sig_dispatch_generation.disconnect()
     dispatched = []
     controller._sig_dispatch_generation.connect(dispatched.append)
-    request = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=3, turn_id=7),
-        text="Explain alpha rhythms.",
-    )
+    request = turn_request("Explain alpha rhythms.", generation=3, turn_id=7)
     ack = controller.handle_user_turn(request)
     assert ack.phase is AssistantTurnDeliveryPhase.ACCEPTED
     qtbot.waitUntil(lambda: len(dispatched) == 1, timeout=2_000)
@@ -212,10 +210,7 @@ def test_dispatch_accepts_only_ordered_acknowledgements_for_active_turn(
     controller.turn_finished.connect(terminals.append)
 
     reject = controller.handle_user_turn(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=3, turn_id=8),
-            text="Another request",
-        )
+        turn_request("Another request", generation=3, turn_id=8)
     )
     assert reject.phase is AssistantTurnDeliveryPhase.REJECTED
     assert [(t.turn_id, t.outcome) for t in terminals] == [(8, "rejected_busy")]
@@ -347,9 +342,8 @@ def test_format_retry_dispatch_uses_system_policy_and_resets_for_next_turn(
     assert controller.is_processing is False
     assert len(dispatched) == 2
     acknowledgement = controller.handle_user_turn(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
-            text="Explain what preprocessing prepares data for.",
+        turn_request(
+            "Explain what preprocessing prepares data for.", generation=2, turn_id=2
         )
     )
     assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
@@ -389,105 +383,65 @@ def test_generation_diagnostic_observer_cannot_reenter_dispatch(
     assert controller._turn_orchestrator.active_generation_id == 1
 
 
-def test_delivery_setup_fault_unwinds_all_controller_turn_state(
-    controller: LLMController,
-    monkeypatch,
-) -> None:
-    """Outer setup faults leave no state that can reject the next host turn."""
-    attempts = 0
+@pytest.mark.parametrize(
+    "internal", [True, False], ids=["retrieval", "outer-admission"]
+)
+def test_turn_setup_failure_rolls_back_and_allows_retry(
+    controller, monkeypatch, internal
+):
+    orchestrator = controller._turn_orchestrator
+    terminals = []
+    controller.turn_finished.connect(terminals.append)
 
-    def _fault_then_complete(_text: str) -> None:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
+    def fail_after_setup(*args, **kwargs):
+        controller.assembler.add_context("partial RAG context")
+        controller.pending_interactions.begin_workflow_handoff(
+            WorkflowUiHandoffRequest.for_decision("create_epoch")
+        )
+        if not internal:
             controller.is_processing = True
             controller.metrics.start_turn()
-            controller._begin_rag_turn()
-            controller.assembler.add_context("stale RAG context")
-            controller._turn_orchestrator.set_active_publication(
+            orchestrator.begin_rag_turn()
+            orchestrator.set_active_publication(
                 PromptToolPublication(
-                    tool_names=frozenset({"import_eeg_data"}),
-                    backend_generation=12,
+                    tool_names=frozenset({"import_eeg_data"}), backend_generation=12
                 )
             )
-            controller._turn_orchestrator.active_generation_id = 91
-            controller._turn_orchestrator.dispatch_phase = MagicMock()
-            controller.pending_interactions._workflow_handoff = MagicMock()
-            raise RuntimeError("fault injection after setup side effects")
-        controller._emit_processing_finished()
+            orchestrator.active_generation_id = 91
+            orchestrator.dispatch_phase = AssistantGenerationDispatchPhase.ACCEPTED
+        raise RuntimeError("fault injection after setup side effects")
+
+    if internal:
+        monkeypatch.setattr(
+            controller.assembler, "rag_allowed_tool_names", fail_after_setup
+        )
+    else:
+        monkeypatch.setattr(controller, "_handle_admitted_user_input", fail_after_setup)
+    ack = controller.handle_user_turn(turn_request("request with setup fault"))
+    if internal:
+        assert ack.phase is AssistantTurnDeliveryPhase.ACCEPTED
+        assert [terminal.outcome for terminal in terminals] == ["failed_to_start"]
+    else:
+        assert ack.phase is AssistantTurnDeliveryPhase.ERROR
+    assert controller.metrics.current_turn is None
+    assert not controller.pending_interactions.has_pending
+    assert orchestrator.active_rag_turn_id is None
+    assert controller.assembler.context_notes == []
+    assert orchestrator.active_publication == PromptToolPublication.empty()
+    assert orchestrator.active_generation_id is orchestrator.dispatch_phase is None
+    assert orchestrator.correlation is None
+    assert not controller.is_processing
 
     monkeypatch.setattr(
         controller,
         "_handle_admitted_user_input",
-        _fault_then_complete,
+        lambda text: controller._emit_processing_finished(),
     )
-    first = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-        text="first request",
+    retry = controller.handle_user_turn(
+        turn_request("second request", generation=2, turn_id=2)
     )
-
-    acknowledgement = controller.handle_user_turn(first)
-
-    assert acknowledgement.phase is AssistantTurnDeliveryPhase.ERROR
-    assert controller.metrics.current_turn is None
-    assert controller.pending_interactions.has_pending is False
-    assert controller._turn_orchestrator.active_rag_turn_id is None
-    assert controller.assembler.context_notes == []
-    assert (
-        controller._turn_orchestrator.active_publication
-        == PromptToolPublication.empty()
-    )
-    assert controller._turn_orchestrator.active_generation_id is None
-    assert controller._turn_orchestrator.dispatch_phase is None
-    assert controller._turn_orchestrator.correlation is None
-    assert controller.is_processing is False
-
-    second = controller.handle_user_turn(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
-            text="second request",
-        )
-    )
-
-    assert second.phase is AssistantTurnDeliveryPhase.ACCEPTED
-    assert attempts == 2
-    assert controller._turn_orchestrator.correlation is None
-
-
-def test_internal_setup_fault_unwinds_pending_metrics_and_rag_context(
-    controller: LLMController,
-    monkeypatch,
-) -> None:
-    """Faults caught inside admitted setup use the same complete rollback."""
-
-    def _fail_after_side_effects(_text: str) -> frozenset[str]:
-        controller.assembler.add_context("partial RAG context")
-        controller.pending_interactions._workflow_handoff = MagicMock()
-        raise RuntimeError("fault injection inside request setup")
-
-    monkeypatch.setattr(
-        controller.assembler,
-        "rag_allowed_tool_names",
-        _fail_after_side_effects,
-    )
-    terminals = []
-    controller.turn_finished.connect(terminals.append)
-
-    acknowledgement = controller.handle_user_turn(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-            text="request with setup fault",
-        )
-    )
-
-    assert acknowledgement.phase is AssistantTurnDeliveryPhase.ACCEPTED
-    assert [terminal.outcome for terminal in terminals] == ["failed_to_start"]
-    assert controller.metrics.current_turn is None
-    assert controller.pending_interactions.has_pending is False
-    assert controller._turn_orchestrator.active_rag_turn_id is None
-    assert controller.assembler.context_notes == []
-    assert controller._turn_orchestrator.correlation is None
-    assert controller.is_processing is False
+    assert retry.phase is AssistantTurnDeliveryPhase.ACCEPTED
+    assert orchestrator.correlation is None
 
 
 def test_controller_verification_flow_rejection(controller: LLMController) -> None:
@@ -506,8 +460,8 @@ def test_controller_verification_flow_rejection(controller: LLMController) -> No
     )
     controller._execute_tool_attempt = MagicMock()
 
-    controller._process_tool_call(
-        command, '{"tool_name":"import_eeg_data","parameters":{}}'
+    dispatch_tool_call(
+        controller, command, '{"tool_name":"import_eeg_data","parameters":{}}'
     )
 
     controller.verifier.verify_tool_call.assert_called_once_with(command)
@@ -527,12 +481,7 @@ def _start_observed_turn(controller, qtbot, text):
     terminals = []
     controller.turn_finished.connect(terminals.append)
 
-    controller.handle_user_turn(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-            text=text,
-        )
-    )
+    controller.handle_user_turn(turn_request(text))
     qtbot.waitUntil(lambda: len(generation_requests) == 1, timeout=2_000)
     return generation_requests, terminals
 
@@ -580,10 +529,7 @@ def test_late_generation_events_cannot_mutate_the_next_host_turn(
         ]
 
         controller.handle_user_turn(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
-                text="Compare alpha and beta EEG rhythms",
-            )
+            turn_request("Compare alpha and beta EEG rhythms", generation=2, turn_id=2)
         )
         qtbot.waitUntil(
             lambda: len(generation_requests) == turn_a_generations + 1,
@@ -628,10 +574,7 @@ def test_delayed_duplicate_stop_ack_for_a_cannot_affect_active_or_stopping_b(
     assert [(item.turn_id, item.outcome) for item in terminals] == [(1, "cancelled")]
 
     controller.handle_user_turn(
-        AssistantTurnRequest(
-            correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
-            text="Explain event-related potentials",
-        )
+        turn_request("Explain event-related potentials", generation=2, turn_id=2)
     )
     qtbot.waitUntil(lambda: len(generation_requests) == 2, timeout=2_000)
     generation_b = generation_requests[-1].generation_id

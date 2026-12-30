@@ -8,33 +8,23 @@ import scipy.io
 from XBrainLab.backend.load_data.label_loader import load_label_file
 
 
-def test_txt_returns_integer_sequence_and_ignores_line_boundaries(tmp_path):
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("1\n2 3\n4 5\n", [1, 2, 3, 4, 5]),
+        ("1 2 invalid 3", [1, 2, 3]),
+        ("", []),
+    ],
+    ids=["line-boundaries", "non-integers", "empty"],
+)
+def test_txt_integer_sequence(tmp_path, text, expected):
     path = tmp_path / "labels.txt"
-    path.write_text("1\n2 3\n4 5\n", encoding="utf-8")
-
+    path.write_text(text, encoding="utf-8")
     labels = load_label_file(str(path))
-
-    np.testing.assert_array_equal(labels, np.array([1, 2, 3, 4, 5]))
-    assert labels.dtype.kind in {"i", "u"}
-
-
-def test_txt_ignores_non_integer_tokens(tmp_path):
-    path = tmp_path / "labels.txt"
-    path.write_text("1 2 invalid 3", encoding="utf-8")
-
-    labels = load_label_file(str(path))
-
-    np.testing.assert_array_equal(labels, np.array([1, 2, 3]))
-
-
-def test_empty_txt_returns_empty_integer_array(tmp_path):
-    path = tmp_path / "empty.txt"
-    path.write_text("", encoding="utf-8")
-
-    labels = load_label_file(str(path))
-
-    assert labels.shape == (0,)
-    assert labels.tolist() == []
+    assert labels.shape == (len(expected),)
+    assert labels.tolist() == expected
+    if expected:
+        assert labels.dtype.kind in {"i", "u"}
 
 
 def test_missing_label_file_is_rejected():
@@ -50,56 +40,28 @@ def test_unsupported_label_format_is_rejected(tmp_path):
         load_label_file(str(path))
 
 
-def test_mat_prefers_label_like_variable_over_first_variable(tmp_path):
+@pytest.mark.parametrize(
+    ("variables", "options", "expected"),
+    [
+        ({"aaa_meta": [[999]], "classlabel": [[1], [2], [3]]}, {}, [1, 2, 3]),
+        (
+            {"classlabel": [9, 9, 9], "target": [1, 2, 1]},
+            {"label_field": "target"},
+            [1, 2, 1],
+        ),
+        (
+            {"classlabel": [1, 2, 1], "cue_onset": [100, 250, 400]},
+            {"label_field": "classlabel", "anchor": "cue_onset"},
+            [[100, 0, 1], [250, 0, 2], [400, 0, 1]],
+        ),
+    ],
+    ids=["label-preference", "reviewed-variable", "sample-anchor"],
+)
+def test_mat_label_selection(tmp_path, variables, options, expected):
     path = tmp_path / "labels.mat"
-    scipy.io.savemat(
-        str(path),
-        {
-            "aaa_meta": np.array([[999]]),
-            "classlabel": np.array([[1], [2], [3]]),
-        },
-    )
-
-    labels = load_label_file(str(path))
-
-    np.testing.assert_array_equal(labels, np.array([1, 2, 3], dtype=np.int32))
-
-
-def test_mat_reviewed_label_variable_overrides_automatic_selection(tmp_path):
-    path = tmp_path / "labels.mat"
-    scipy.io.savemat(
-        str(path),
-        {
-            "classlabel": np.array([9, 9, 9]),
-            "target": np.array([1, 2, 1]),
-        },
-    )
-
-    labels = load_label_file(str(path), label_field="target")
-
-    np.testing.assert_array_equal(labels, np.array([1, 2, 1], dtype=np.int32))
-
-
-def test_mat_reviewed_label_and_sample_anchor_form_mne_events(tmp_path):
-    path = tmp_path / "labels.mat"
-    scipy.io.savemat(
-        str(path),
-        {
-            "classlabel": np.array([1, 2, 1]),
-            "cue_onset": np.array([100, 250, 400]),
-        },
-    )
-
-    events = load_label_file(
-        str(path),
-        label_field="classlabel",
-        anchor="cue_onset",
-    )
-
-    np.testing.assert_array_equal(
-        events,
-        np.array([[100, 0, 1], [250, 0, 2], [400, 0, 1]], dtype=np.int32),
-    )
+    scipy.io.savemat(str(path), variables)
+    labels = load_label_file(str(path), **options)
+    np.testing.assert_array_equal(labels, np.array(expected, dtype=np.int32))
 
 
 @pytest.mark.parametrize(

@@ -6,9 +6,13 @@ from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass
 from dataclasses import field as dc_field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .metadata import FileMetadataResolution
+
+if TYPE_CHECKING:
+    from .candidate import InterpretationCandidate
+    from .review import ValidationDecision
 
 
 class InterpretationDecision(str, Enum):
@@ -45,6 +49,58 @@ class AppliedInterpretation:
     run_event_mappings: dict[str, dict[str, str]] = dc_field(default_factory=dict)
     label_imports: list[dict[str, Any]] = dc_field(default_factory=list)
     recipe_trace: list[str] = dc_field(default_factory=list)
+
+    @classmethod
+    def from_candidate(
+        cls,
+        *,
+        interpretation_id: str,
+        candidate: InterpretationCandidate,
+        decision: ValidationDecision,
+        loaded_files: list[str],
+    ) -> AppliedInterpretation:
+        """Freeze the reviewed choices actually used for the loaded recordings."""
+        confirmations = (
+            list(decision.required_confirmations)
+            if decision.decision == InterpretationDecision.NEEDS_CONFIRMATION.value
+            else []
+        )
+        skip_labels = bool(candidate.choices.get("skip_labels"))
+        label_choices = {} if skip_labels else candidate.choices
+        return cls(
+            interpretation_id=interpretation_id,
+            candidate_id=candidate.candidate_id,
+            source_path=candidate.source_path,
+            source_kind=candidate.source_kind,
+            loaded_files=list(loaded_files),
+            label_sources=[] if skip_labels else list(candidate.label_sources),
+            label_carriers=list(candidate.label_carriers),
+            bids=dict(candidate.bids),
+            label_carrier_plan=[dict(item) for item in candidate.label_carrier_plan],
+            metadata=list(candidate.metadata),
+            format_capabilities=[dict(item) for item in candidate.format_capabilities],
+            skip_labels=skip_labels,
+            label_carrier=str(label_choices.get("label_carrier") or ""),
+            excluded_label_carriers=[
+                str(item)
+                for item in label_choices.get("excluded_label_carriers", [])
+                if str(item).strip()
+            ],
+            validation_decision=decision.decision,
+            confirmations=confirmations,
+            event_roles=dict(candidate.event_roles),
+            class_map=dict(candidate.class_map),
+            internal_event_selection=dict(candidate.internal_event_selection),
+            run_event_mappings={
+                str(key): dict(value)
+                for key, value in candidate.run_event_mappings.items()
+            },
+            recipe_trace=[
+                *candidate.recipe_trace,
+                f"validation:{decision.decision}",
+                f"applied:{interpretation_id}",
+            ],
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return serialize_interpretation(self)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 
 import pytest
-from PyQt6.QtCore import QEvent, QObject, Qt
+from PyQt6.QtCore import QEvent, QObject, QPoint, Qt
 from PyQt6.QtWidgets import QBoxLayout, QLabel
 
 from tests.unit.ui.data_split_test_support import dialog_context_kwargs
@@ -14,7 +14,6 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRequest,
     DatasetSplitPreviewRow,
 )
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
@@ -58,15 +57,6 @@ def _preview_rows(count: int) -> tuple[DatasetSplitPreviewRow, ...]:
     )
 
 
-def _preview_config() -> DataSplittingConfig:
-    return DataSplittingConfig(
-        train_type=TrainingType.FULL,
-        is_cross_validation=True,
-        val_splitter_list=[DataSplitter(ValSplitByType.TRIAL)],
-        test_splitter_list=[DataSplitter(SplitByType.TRIAL)],
-    )
-
-
 def _async_preview_provider(
     rows: tuple[DatasetSplitPreviewRow, ...],
     release: threading.Event,
@@ -95,7 +85,10 @@ def _pending_dialog(qtbot, rows):
     dialog = DataSplittingPreviewDialog(
         None,
         "Data Splitting Step 2",
-        config=_preview_config(),
+        train_type=TrainingType.FULL,
+        is_cross_validation=True,
+        validation_strategy=ValSplitByType.TRIAL,
+        test_strategy=SplitByType.TRIAL,
         **dialog_context_kwargs(
             preview_provider=_async_preview_provider(rows, release)
         ),
@@ -145,8 +138,24 @@ def test_five_fold_success_refits_content_and_uses_primary_confirm(qtbot):
     assert dialog.btn_confirm.isVisible()
     assert _scroll_limit(dialog.tree.verticalScrollBar()) == 0
     available = _assert_footer_fits_screen(dialog).adjusted(24, 24, -24, -24)
+    assert (center_before - available.center()).manhattanLength() <= 2
     assert (dialog.geometry().center() - available.center()).manhattanLength() <= 2
     assert (dialog.geometry().center() - center_before).manhattanLength() <= 4
+
+
+def test_preview_refit_preserves_a_window_moved_while_waiting(qtbot):
+    dialog, release = _pending_dialog(qtbot, _preview_rows(12))
+    with qtbot.waitExposed(dialog):
+        dialog.show()
+    available = _assert_footer_fits_screen(dialog).adjusted(24, 24, -24, -24)
+    offset = min(80, (available.width() - dialog.width()) // 2)
+    dialog.move(dialog.pos() + QPoint(offset, 0))
+    moved_center = dialog.geometry().center()
+
+    _complete_preview(qtbot, dialog, release)
+    qtbot.waitUntil(lambda: not dialog._content_refit_pending)
+
+    assert (dialog.geometry().center() - moved_center).manhattanLength() <= 2
 
 
 @pytest.mark.parametrize("width", (752, 760))

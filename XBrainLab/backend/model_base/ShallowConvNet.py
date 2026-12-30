@@ -104,10 +104,7 @@ class ShallowConvNet(nn.Module):
         x = x.clamp(min=1e-7).log()
         x = self.Drop1(x)
         x = x.view(x.size()[0], -1)
-        x = self.classifier(x)
-
-        # x = self.softmax(x)
-        return x
+        return self.classifier(x)
 
     def _get_size(self, ch, tsamp):
         """Computes the flattened feature size after convolutional layers.

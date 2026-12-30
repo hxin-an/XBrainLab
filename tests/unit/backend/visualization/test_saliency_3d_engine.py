@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -10,50 +9,6 @@ import pytest
 import XBrainLab.backend.visualization.saliency_3d_engine as saliency_3d_module
 from XBrainLab.backend.application.saliency_render import SaliencyRenderData
 from XBrainLab.backend.visualization.saliency_3d_engine import Saliency3DEngine
-
-
-class _EpochData:
-    event_id: ClassVar[dict[str, int]] = {"left": 0, "right": 1}
-
-
-class _OneBasedEpochData:
-    event_id: ClassVar[dict[str, int]] = {"left": 1, "right": 2}
-
-
-class _ChannelEpochData:
-    event_id: ClassVar[dict[str, int]] = {"left": 0}
-
-    def __init__(self, *, names_count: int, positions_count: int) -> None:
-        self._names = [f"EEG{index}" for index in range(names_count)]
-        self._positions = np.zeros((positions_count, 3), dtype=float)
-
-    def get_channel_names(self) -> list[str]:
-        return self._names
-
-    def get_montage_position(self) -> np.ndarray:
-        return self._positions
-
-
-class _TimedEpochData(_ChannelEpochData):
-    def __init__(
-        self,
-        *,
-        sample_count: int,
-        sfreq: float,
-        tmin: float,
-    ) -> None:
-        super().__init__(names_count=1, positions_count=1)
-        self._sample_count = sample_count
-        self._sfreq = sfreq
-        self.tmin = tmin
-
-    def get_model_args(self) -> dict[str, float | int]:
-        return {
-            "n_classes": 1,
-            "channels": 1,
-            "samples": self._sample_count,
-            "sfreq": self._sfreq,
-        }
 
 
 def _process_timed_saliency(
@@ -75,29 +30,26 @@ def _process_timed_saliency(
     engine = Saliency3DEngine()
     engine.head_mesh = pv.PolyData(np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]))
     engine.brain_mesh = engine.head_mesh.copy()
-    epoch_data = _TimedEpochData(
-        sample_count=values.shape[-1],
-        sfreq=sfreq,
-        tmin=tmin,
-    )
-
-    data = _render_data(epoch_data, values)
+    data = _render_data({0: values}, sfreq=sfreq, tmin=tmin)
     engine.process_data(data, "left")
     return engine
 
 
-def _render_data(epoch_data, values):
+def _render_data(
+    store, *, names_count=1, positions_count=1, sfreq=100.0, tmin=0.0, first_code=0
+):
+    classes = tuple(
+        (first_code + i, name) for i, name in enumerate(("left", "right")[: len(store)])
+    )
     return SaliencyRenderData(
         method="Gradient",
-        saliency_by_class={0: values},
-        class_map=((0, "left"),),
-        event_ids=epoch_data.event_id,
-        channel_names=tuple(epoch_data.get_channel_names()),
-        channel_positions=tuple(map(tuple, epoch_data.get_montage_position())),
-        sfreq=epoch_data.get_model_args()["sfreq"]
-        if isinstance(epoch_data, _TimedEpochData)
-        else 100.0,
-        tmin=getattr(epoch_data, "tmin", 0.0),
+        saliency_by_class=store,
+        class_map=classes,
+        event_ids={name: code for code, name in classes},
+        channel_names=tuple(f"EEG{i}" for i in range(names_count)),
+        channel_positions=((0.0, 0.0, 0.0),) * positions_count,
+        sfreq=sfreq,
+        tmin=tmin,
     )
 
 
@@ -138,73 +90,29 @@ def test_3d_assets_share_exact_geometry_and_reload_when_files_change(
     assert len(Saliency3DEngine._mesh_cache) == 1
 
 
-def _one_based_label_keys(saliency_store):
-    return tuple(
-        Saliency3DEngine._resolve_saliency_label_key(
-            saliency_store, _OneBasedEpochData(), label
+@pytest.mark.parametrize(
+    ("first_code", "keys"), [(1, (0, 1)), (1, (1, 2)), (0, ("0", "1"))]
+)
+def test_3d_saliency_resolves_indices_and_event_codes(first_code, keys):
+    store = {key: np.full((2, 4, 32), value) for value, key in enumerate(keys, 1)}
+    data = _render_data(store, first_code=first_code)
+    assert (
+        tuple(
+            Saliency3DEngine._resolve_saliency_label_key(data, label)
+            for label in ("left", "right")
         )
-        for label in ("left", "right")
+        == keys
     )
 
 
-def test_3d_saliency_key_resolution_does_not_confuse_one_based_event_codes_with_class_keys() -> (
-    None
-):
-    saliency_store = {
-        0: np.ones((2, 4, 32)),
-        1: np.ones((2, 4, 32)) * 2,
-    }
-
-    assert _one_based_label_keys(saliency_store) == (0, 1)
-
-
-def test_3d_saliency_key_resolution_preserves_raw_event_code_keys() -> None:
-    saliency_store = {
-        1: np.ones((2, 4, 32)),
-        2: np.ones((2, 4, 32)) * 2,
-    }
-
-    assert _one_based_label_keys(saliency_store) == (1, 2)
-
-
-def test_3d_saliency_key_resolution_does_not_substitute_another_class() -> None:
-    saliency_store = {
-        0: np.empty((0, 4, 32)),
-        1: np.ones((2, 4, 32)),
-    }
+@pytest.mark.parametrize("other_class", [False, True])
+def test_3d_saliency_rejects_empty_class_without_substitution(other_class):
+    store = {0: np.empty((0, 4, 32))}
+    if other_class:
+        store[1] = np.ones((2, 4, 32))
 
     with pytest.raises(KeyError, match="No saliency for selected class 'left'"):
-        Saliency3DEngine._resolve_saliency_label_key(
-            saliency_store,
-            _EpochData(),
-            "left",
-        )
-
-
-def test_3d_saliency_key_resolution_requires_nonempty_saliency_data() -> None:
-    saliency_store = {0: np.empty((0, 4, 32))}
-
-    with pytest.raises(KeyError, match="No saliency for selected class 'left'"):
-        Saliency3DEngine._resolve_saliency_label_key(
-            saliency_store,
-            _EpochData(),
-            "left",
-        )
-
-
-def test_3d_saliency_key_resolution_preserves_stringified_class_keys() -> None:
-    saliency_store = {
-        "0": np.ones((2, 4, 32)),
-        "1": np.ones((2, 4, 32)) * 2,
-    }
-
-    key = Saliency3DEngine._resolve_saliency_label_key(
-        saliency_store,
-        _EpochData(),
-        "right",
-    )
-
-    assert key == "1"
+        Saliency3DEngine._resolve_saliency_label_key(_render_data(store), "left")
 
 
 @pytest.mark.parametrize(
@@ -223,12 +131,11 @@ def test_3d_process_data_rejects_channel_identity_count_mismatch(
 ) -> None:
     monkeypatch.setattr(Saliency3DEngine, "_load_models", lambda _self: None)
     engine = Saliency3DEngine()
-    epoch_data = _ChannelEpochData(
+    data = _render_data(
+        {0: np.ones((2, saliency_channels, 32))},
         names_count=names_count,
         positions_count=positions_count,
     )
-
-    data = _render_data(epoch_data, np.ones((2, saliency_channels, 32)))
     with pytest.raises(ValueError, match="3D channel identity mismatch"):
         engine.process_data(data, "left")
 
@@ -275,14 +182,14 @@ def test_failed_geometry_update_keeps_the_previous_scalars_and_time_axis(
     previous = engine.update_scalars(0)
     cap, channels = engine.saliency_cap, engine.pos_on_3d
     times = engine.time_axis_seconds.copy()
-    data = _TimedEpochData(sample_count=3, sfreq=10.0, tmin=0.0)
+    data = _render_data({0: np.zeros((2, 1, 3))}, sfreq=10.0)
     invalid_cap = MagicMock(points=np.zeros((1, 2)))
     invalid_cap.scale.return_value = invalid_cap
     monkeypatch.setattr(
         saliency_3d_module, "channel_convex_hull", lambda _: invalid_cap
     )
     with pytest.raises(ValueError, match="cap points"):
-        engine.process_data(_render_data(data, np.zeros((2, 1, 3))), "left")
+        engine.process_data(data, "left")
     assert engine.saliency_cap is cap and engine.pos_on_3d is channels
     np.testing.assert_array_equal(engine.update_scalars(0), previous)
     np.testing.assert_array_equal(engine.time_axis_seconds, times)

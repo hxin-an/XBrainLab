@@ -10,6 +10,7 @@ import yaml
 from PIL import Image
 
 from scripts.dev import verify_required_ci_artifacts as verifier
+from scripts.dev.pytest_completion_attestation import build_attestation
 from scripts.validation import capture_manifest
 from scripts.validation import run_app_polish_ui_dpi_gate as dpi
 from scripts.validation.app_polish_capture_contract import (
@@ -18,29 +19,12 @@ from scripts.validation.app_polish_capture_contract import (
 )
 from scripts.validation.run_native_platform_product_smoke import isolated_paths
 from tests.unit.scripts.app_polish_evidence import stable_frame_readiness
-from tests.unit.scripts.handoff_checkout import make_handoff_checkout
+from tests.unit.scripts.handoff_checkout import linux_provenance
 
 
 @pytest.fixture
 def source_provenance():
-    return {
-        "schema": "xbrainlab.ci-source-provenance.v1",
-        "job_key": "public-dataset-gate",
-        "event_name": "pull_request",
-        "repository": "example/XBrainLab",
-        "workflow": "CI",
-        "run_id": "1",
-        "run_attempt": "1",
-        "github_sha": "a" * 40,
-        "expected_head_sha": "b" * 40,
-        "pull_request_head_sha": "b" * 40,
-        "pull_request_base_sha": "c" * 40,
-        "checked_out_head_sha": "b" * 40,
-        "checked_out_tree_sha": "d" * 40,
-        "github_job": "public-dataset-gate",
-        "runner_os": "Linux",
-        "runner_arch": "X64",
-    }
+    return linux_provenance("public-dataset-gate", github_job="public-dataset-gate")
 
 
 @pytest.fixture
@@ -148,8 +132,8 @@ def _dpi_payload(identity):
 
 
 @pytest.fixture
-def dpi_checkout(tmp_path, monkeypatch, isolated_handoff_git_environment):
-    repo, _, _ = make_handoff_checkout(tmp_path)
+def dpi_checkout(handoff_checkout, monkeypatch):
+    repo, _, _ = handoff_checkout
     monkeypatch.setattr(dpi, "ROOT", repo)
     monkeypatch.setattr(capture_manifest, "ROOT", repo)
     return repo
@@ -197,31 +181,16 @@ def test_required_ci_rejects_unreadable_artifact(verify, tmp_path, contents, mes
 
 
 def _pytest_result(outcome="passed"):
-    return {
-        "schema_version": 2,
-        "runner": verifier.REQUIRED_PYTEST_RUNNER_ID,
-        "completed": True,
-        "exit_code": 0,
-        "command_args": [
-            "--capture=sys",
-            "tests/integration/ui/test_data_import_wizard_format_matrix.py",
-            "-q",
-        ],
-        "counts": {
-            "collected": 1,
-            "executed": 1,
-            "passed": 1,
-            "failed": 0,
-            "errors": 0,
-            "skipped": 0,
-            "xfailed": 0,
-            "xpassed": 0,
-            "deselected": 0,
-        },
-        "outcomes": {
-            "tests/integration/ui/test_data_import_wizard_format_matrix.py::test_example": outcome
-        },
-    }
+    file = "tests/integration/ui/test_data_import_wizard_format_matrix.py"
+    result = build_attestation(
+        runner=verifier.REQUIRED_PYTEST_RUNNER_ID,
+        command_args=("--capture=sys", file, "-q"),
+        exit_code=0,
+        counts={"collected": 1, "executed": 1, "passed": 1},
+        outcomes={file + "::test_example": outcome},
+    )
+    assert result["schema_version"] == 2
+    return result
 
 
 @pytest.mark.parametrize(

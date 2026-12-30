@@ -4,9 +4,8 @@ import ast
 import inspect
 import logging
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
-import numpy as np
 import pytest
 import pyvistaqt
 from PyQt6 import sip
@@ -14,9 +13,12 @@ from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.panel_support import forbid_calls
 from tests.unit.ui.visualization.render_view_spy import (
     NativeInteractor,
+    RecordingInteractor,
     method_coverage,
+    scalp_data,
     single_channel_publication,
 )
 from XBrainLab.backend.application.saliency_render import (
@@ -32,78 +34,54 @@ from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
 
 def test_interactive_probe_disables_core_dumps_before_native_imports():
     tree = ast.parse(plot_3d_view._INTERACTIVE_3D_PROBE_CODE)
-    disable_call = next(
-        (
-            node
-            for node in tree.body
-            if isinstance(node, (ast.Assign, ast.AnnAssign))
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "_disable_probe_core_dumps"
-        ),
-        None,
-    )
-    assert disable_call is not None
+    native_imports = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            modules = [name.name for name in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [node.module or ""]
+        else:
+            continue
+        if any(
+            name.split(".")[0] in {"PyQt6", "pyvista", "pyvistaqt"} for name in modules
+        ):
+            native_imports.append(node.lineno)
 
-    native_import_lines = [
-        node.lineno
+    def calls(node, function):
+        return any(
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == function
+            for child in ast.walk(node)
+        )
+
+    [disable] = [
+        node
         for node in tree.body
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-        and (
-            (
-                isinstance(node, ast.Import)
-                and any(
-                    alias.name.split(".", 1)[0] in {"PyQt6", "pyvista", "pyvistaqt"}
-                    for alias in node.names
-                )
-            )
-            or (
-                isinstance(node, ast.ImportFrom)
-                and node.module is not None
-                and node.module.split(".", 1)[0] in {"PyQt6", "pyvista", "pyvistaqt"}
-            )
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_disable_probe_core_dumps"
+    ]
+    assert calls(disable, "setrlimit")
+    [assignment] = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == disable.name
+    ]
+    assert native_imports
+    [guard] = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.If)
+        and assignment.lineno < node.lineno < min(native_imports)
+        and any(
+            isinstance(name, ast.Name) and name.id == "_CORE_DUMPS_DISABLED"
+            for name in ast.walk(node.test)
         )
     ]
-    assert native_import_lines
-    assert disable_call.lineno < min(native_import_lines)
-
-    disable_function = next(
-        (
-            node
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef)
-            and node.name == "_disable_probe_core_dumps"
-        ),
-        None,
-    )
-    assert disable_function is not None
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "setrlimit"
-        for node in ast.walk(disable_function)
-    )
-    fail_closed_guard = next(
-        (
-            node
-            for node in tree.body
-            if isinstance(node, ast.If)
-            and disable_call.lineno < node.lineno < min(native_import_lines)
-            and any(
-                isinstance(candidate, ast.Name)
-                and candidate.id == "_CORE_DUMPS_DISABLED"
-                for candidate in ast.walk(node.test)
-            )
-        ),
-        None,
-    )
-    assert fail_closed_guard is not None
-    assert any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "exit"
-        for node in ast.walk(fail_closed_guard)
-    )
+    assert calls(guard, "exit")
 
 
 class _CollectingPool:
@@ -165,17 +143,18 @@ def test_3d_cancelled_commit_cannot_create_a_scene(widget, monkeypatch):
     publication = single_channel_publication()
     terminal = []
     widget.render_terminal.connect(lambda *args: terminal.append(args))
-    guard = MagicMock(return_value=False)
-    widget.set_render_commit_guard(guard)
+    decisions = []
+
+    def reject(request, generation):
+        decisions.append((request, generation))
+        return False
+
+    widget.set_render_commit_guard(reject)
     request_id = _start_engine_for_publication(widget, publication)
-    create_interactor = MagicMock()
-    monkeypatch.setattr(pyvistaqt, "QtInteractor", create_interactor)
-
-    workers[0].signals.result.emit((object(), 1))
-    workers[0].signals.finished.emit()
-
-    guard.assert_called_once_with(request_id, publication.generation)
-    create_interactor.assert_not_called()
+    with forbid_calls(pyvistaqt, "QtInteractor"):
+        workers[0].signals.result.emit((object(), 1))
+        workers[0].signals.finished.emit()
+    assert decisions == [(request_id, publication.generation)]
     assert not widget.scene_ready
     assert terminal == [(request_id, publication.generation, "cancelled")]
 
@@ -210,7 +189,7 @@ def _flush_deferred_deletes() -> None:
 
 @pytest.fixture
 def widget(qtbot, monkeypatch):
-    monkeypatch.setattr(pyvistaqt, "QtInteractor", MagicMock())
+    monkeypatch.setattr(pyvistaqt, "QtInteractor", RecordingInteractor)
     instance = Saliency3DPlotWidget(parent=None)
     qtbot.addWidget(instance)
     owner = instance._worker_pool_owner
@@ -245,60 +224,76 @@ def _fail_start(widget, monkeypatch, stage, kind):
 
 
 @pytest.mark.parametrize("failure_stage", ["constructor", "pool_start"])
-def test_3d_engine_start_failure_releases_worker_and_allows_retry(
-    widget,
-    monkeypatch,
-    failure_stage,
+@pytest.mark.parametrize("probe", [False, True], ids=["engine", "probe"])
+def test_3d_start_failure_releases_worker_and_allows_retry(
+    widget, monkeypatch, failure_stage, probe
 ):
-    publication = single_channel_publication(method="SmoothGrad", generation=7)
-    failed_workers = _fail_start(widget, monkeypatch, failure_stage, "engine")
+    publication = (
+        single_channel_publication(generation=11)
+        if probe
+        else single_channel_publication(method="SmoothGrad", generation=7)
+    )
+    name = "3D runtime probe" if probe else "3D engine renderer"
+    failed = _fail_start(widget, monkeypatch, failure_stage, name)
+    if probe:
+        widget._start_interactive_3d_runtime_probe(publication, False)
+    else:
+        request = _start_engine_for_publication(widget, publication)
+        assert widget._engine_request_id > request
 
-    failed_request_id = _start_engine_for_publication(widget, publication)
-
-    assert widget._engine_worker is None
+    assert widget._engine_worker is widget._runtime_probe_worker is None
     assert widget._pending_3d_request is None
     assert widget._current_publication_generation is None
-    assert widget._engine_request_id > failed_request_id
     messages = _visible_messages(widget)
     assert all("Preparing 3D view..." not in message for message in messages)
-    assert any("3D engine renderer failed to start" in message for message in messages)
+    assert any(f"{name} failed to start" in message for message in messages)
     assert all("RuntimeError" not in message for message in messages)
     assert any("Try again" in message for message in messages)
-
-    assert len(failed_workers) == int(failure_stage == "pool_start")
-    if failed_workers:
-        [failed_worker] = failed_workers
-        with patch.object(
-            pyvistaqt,
-            "QtInteractor",
-            side_effect=AssertionError("failed starts must not retain callbacks"),
+    assert len(failed) == int(failure_stage == "pool_start")
+    if failed:
+        with (
+            forbid_calls(widget, "update_plot"),
+            forbid_calls(pyvistaqt, "QtInteractor"),
         ):
-            failed_worker.signals.result.emit((object(), 1))
-        assert widget._engine_worker is None
+            failed[0].signals.result.emit((True, "") if probe else (object(), 1))
+        assert widget._engine_worker is widget._runtime_probe_worker is None
+        assert widget._pending_3d_request is None
 
     workers, pool = _install_manual_workers(widget, monkeypatch)
-    retry_request_id = _start_engine_for_publication(
-        widget,
-        publication,
-        absolute=True,
-    )
+    if probe:
+        widget._start_interactive_3d_runtime_probe(publication, True)
+        request = widget._engine_request_id
+        assert widget._pending_3d_request == (request, (publication, True))
+    else:
+        request = _start_engine_for_publication(widget, publication, absolute=True)
+        assert widget._engine_request_id == request
 
+    [worker] = workers
     assert pool.workers == workers
-    assert widget._engine_worker is workers[0]
-    assert widget._engine_request_id == retry_request_id
     assert widget._current_publication_generation == publication.generation
-    assert workers[0].fn is plot_3d_view.Saliency3D.prepare_engine
-    assert workers[0].args == (publication.data, "left")
-    assert workers[0].kwargs == {"method": "SmoothGrad", "absolute": True}
-    with patch.object(widget, "show_error", wraps=widget.show_error) as show_error:
-        workers[0].signals.error.emit((RuntimeError, RuntimeError("engine failed"), ""))
-        workers[0].signals.error.emit((RuntimeError, RuntimeError("engine failed"), ""))
-
-    assert widget._engine_worker is workers[0]
-    workers[0].signals.finished.emit()
-    assert widget._engine_worker is None
+    if probe:
+        assert widget._runtime_probe_worker is worker
+        assert worker.fn == widget._probe_interactive_3d_runtime
+        assert worker.args == ()
+        assert worker.kwargs == {}
+        worker.signals.result.emit((False, "3D runtime unavailable"))
+        assert widget._runtime_probe_worker is worker
+    else:
+        assert widget._engine_worker is worker
+        assert worker.fn is plot_3d_view.Saliency3D.prepare_engine
+        assert worker.args == (publication.data, "left")
+        assert worker.kwargs == {"method": "SmoothGrad", "absolute": True}
+        with patch.object(widget, "show_error", wraps=widget.show_error) as show_error:
+            for _ in range(2):
+                worker.signals.error.emit(
+                    (RuntimeError, RuntimeError("engine failed"), "")
+                )
+        assert widget._engine_worker is worker
+        show_error.assert_called_once()
+    worker.signals.finished.emit()
+    assert widget._engine_worker is widget._runtime_probe_worker is None
+    assert widget._pending_3d_request is None
     assert widget._current_publication_generation is None
-    show_error.assert_called_once()
 
 
 def test_failed_3d_engine_preparation_allows_retry_of_the_same_scene(
@@ -328,58 +323,49 @@ def test_failed_3d_engine_preparation_allows_retry_of_the_same_scene(
 
 
 def test_failed_final_3d_render_allows_retry_of_the_same_scene(
-    widget,
-    monkeypatch,
+    widget, local_saliency_meshes
 ):
     """A head-plot failure releases the current scene key for an exact retry."""
-    publication = single_channel_publication(generation=14)
+    from dataclasses import replace
 
-    def render(scene):
-        plotter = QWidget(widget.plot_container)
+    publication = replace(single_channel_publication(generation=14), data=scalp_data())
+    key = widget._prepared_engine_cache_key(publication, "left", absolute=False)
+
+    def render():
+        plotter = RecordingInteractor(widget.plot_container)
         widget.plot_layout.addWidget(plotter)
         widget.plotter_widget = plotter
         request_id = widget._invalidate_async_requests()
         widget._current_publication_generation = publication.generation
-        widget._active_scene_key = widget._prepared_engine_cache_key(
-            publication, "left", absolute=False
-        )
+        widget._active_scene_key = key
+        engine, channels = plot_3d_view.Saliency3D.prepare_engine(publication.data, 0)
         widget._do_3d_plot_if_alive(
             request_id,
             plotter,
-            prepared_engine=scene.engine,
-            prepared_channel_count=2,
+            prepared_engine=engine,
+            prepared_channel_count=channels,
             publication_generation=publication.generation,
+            scene_key=key,
         )
+        return engine
 
-    time_axis = np.array([-0.2, 0.0])
-    engine_contract = {
-        "time_axis_seconds": time_axis,
-        "time_range_seconds": (-0.2, 0.0),
-        "initial_time_seconds": -0.2,
-        "sample_index_for_time": lambda _time: 0,
-    }
+    original = plot_3d_view.Saliency3D.get_3d_head_plot
+    attempts = []
 
-    def fail_render(*_args, **_kwargs):
-        raise RuntimeError("head plot failed")
+    def plot(scene):
+        attempts.append(scene)
+        if len(attempts) == 1:
+            raise RuntimeError("head plot failed")
+        return original(scene)
 
-    failed_scene = SimpleNamespace(
-        engine=SimpleNamespace(**engine_contract),
-        get_3d_head_plot=fail_render,
-    )
-    rendered_scene = SimpleNamespace(
-        engine=SimpleNamespace(**engine_contract),
-        get_3d_head_plot=MagicMock(),
-    )
-    create_scene = MagicMock(side_effect=(failed_scene, rendered_scene))
-    monkeypatch.setattr(plot_3d_view, "Saliency3D", create_scene)
-
-    render(failed_scene)
-    assert widget._active_scene_key is None
-    render(rendered_scene)
-
-    assert create_scene.call_count == 2
-    rendered_scene.get_3d_head_plot.assert_called_once()
-    assert widget._saliency_scene is rendered_scene
+    with patch.object(plot_3d_view.Saliency3D, "get_3d_head_plot", plot):
+        first = render()
+        assert widget._active_scene_key is None
+        second = render()
+    failed, rendered = attempts
+    assert failed.engine is first and rendered.engine is second
+    assert widget._saliency_scene is rendered
+    assert widget._active_scene_key == key
 
 
 @pytest.mark.parametrize("fail", [True, False])
@@ -430,74 +416,15 @@ def test_stale_final_3d_render_failure_keeps_newer_scene_key(
     widget._current_publication_generation = publication.generation + 1
     newer_scene_key = ("newer-scene",)
     widget._active_scene_key = newer_scene_key
-    saliency_constructor = MagicMock(
-        side_effect=AssertionError("stale render must not construct a scene"),
-    )
-    monkeypatch.setattr(plot_3d_view, "Saliency3D", saliency_constructor)
-
-    widget._do_3d_plot_if_alive(
-        stale_request_id,
-        plotter,
-        prepared_engine=object(),
-        prepared_channel_count=2,
-        publication_generation=publication.generation,
-    )
-
-    saliency_constructor.assert_not_called()
+    with forbid_calls(plot_3d_view, "Saliency3D"):
+        widget._do_3d_plot_if_alive(
+            stale_request_id,
+            plotter,
+            prepared_engine=object(),
+            prepared_channel_count=2,
+            publication_generation=publication.generation,
+        )
     assert widget._active_scene_key == newer_scene_key
-
-
-@pytest.mark.parametrize("failure_stage", ["constructor", "pool_start"])
-def test_3d_runtime_probe_start_failure_releases_worker_and_allows_retry(
-    widget,
-    monkeypatch,
-    failure_stage,
-):
-    publication = single_channel_publication(generation=11)
-    failed_workers = _fail_start(widget, monkeypatch, failure_stage, "probe")
-
-    widget._start_interactive_3d_runtime_probe(
-        publication,
-        False,
-    )
-
-    assert widget._runtime_probe_worker is None
-    assert widget._pending_3d_request is None
-    assert widget._current_publication_generation is None
-    messages = _visible_messages(widget)
-    assert any("3D runtime probe failed to start" in message for message in messages)
-    assert all("RuntimeError" not in message for message in messages)
-    assert any("Try again" in message for message in messages)
-
-    assert len(failed_workers) == int(failure_stage == "pool_start")
-    if failed_workers:
-        [failed_worker] = failed_workers
-        with patch.object(widget, "update_plot") as update_plot:
-            failed_worker.signals.result.emit((True, ""))
-        update_plot.assert_not_called()
-        assert widget._pending_3d_request is None
-
-    workers, pool = _install_manual_workers(widget, monkeypatch)
-    widget._start_interactive_3d_runtime_probe(
-        publication,
-        True,
-    )
-
-    assert pool.workers == workers
-    assert widget._runtime_probe_worker is workers[0]
-    request_id = widget._engine_request_id
-    assert widget._pending_3d_request == (request_id, (publication, True))
-    assert widget._current_publication_generation == publication.generation
-    (probe,) = workers
-    assert probe.fn == widget._probe_interactive_3d_runtime
-    assert probe.args == ()
-    assert probe.kwargs == {}
-    workers[0].signals.result.emit((False, "3D runtime unavailable"))
-    assert widget._runtime_probe_worker is workers[0]
-    workers[0].signals.finished.emit()
-    assert widget._runtime_probe_worker is None
-    assert widget._pending_3d_request is None
-    assert widget._current_publication_generation is None
 
 
 def test_3d_geometry_handoff_failure_is_typed_and_cleaned_once(
@@ -572,126 +499,93 @@ def test_3d_engine_terminal_error_is_sanitized_and_logged(
     assert "OpenGL private tuple ('context', 0)" in caplog.text
 
 
-def test_stale_3d_worker_callbacks_do_not_clear_newer_worker_or_mutate_ui(
-    widget,
-    monkeypatch,
+@pytest.mark.parametrize("probe", [False, True], ids=["engine", "probe"])
+@pytest.mark.parametrize("when", ["before_replacement", "after_replacement"])
+def test_3d_replacement_waits_for_finished_and_ignores_retired_results(
+    widget, monkeypatch, probe, when
 ):
-    first_publication = single_channel_publication(generation=21)
-    current_publication = single_channel_publication(
-        method="SmoothGrad",
-        class_names=("left", "right"),
-        generation=22,
-    )
     workers, pool = _install_manual_workers(widget, monkeypatch)
-
-    first_request_id = _start_engine_for_publication(widget, first_publication)
-    current_request_id = _start_engine_for_publication(
-        widget,
-        current_publication,
-        "right",
-        absolute=True,
+    original = single_channel_publication(generation=21)
+    replacement = single_channel_publication(
+        method="SmoothGrad", class_names=("left", "right"), generation=22
     )
 
-    first = workers[0]
-    assert pool.workers == [first]
-    assert current_request_id > first_request_id
-    assert widget._engine_request_id == current_request_id
-    assert widget._current_publication_generation == current_publication.generation
-    with patch.object(
-        pyvistaqt,
-        "QtInteractor",
-        side_effect=AssertionError("stale engine result must not build geometry"),
-    ):
-        first.signals.result.emit((object(), 1))
+    def start(publication, absolute):
+        if probe:
+            widget._start_interactive_3d_runtime_probe(publication, absolute)
+            request_id = widget._engine_request_id
+            assert widget._pending_3d_request == (request_id, (publication, absolute))
+        else:
+            request_id = _start_engine_for_publication(
+                widget, publication, "right" if absolute else "left", absolute=absolute
+            )
+        assert widget._current_publication_generation == publication.generation
+        return request_id
 
-    assert widget._engine_worker is first
-    assert widget._engine_request_id == current_request_id
-    assert widget._current_publication_generation == current_publication.generation
+    first_id = start(original, False)
+    [first] = workers
+    if when == "before_replacement":
+        first.signals.result.emit((False, "unavailable") if probe else (object(), 1))
+    second_id = start(replacement, True)
+    assert second_id > first_id
+    assert pool.workers == workers == [first]
+
+    if when == "after_replacement":
+        with (
+            forbid_calls(pyvistaqt, "QtInteractor"),
+            forbid_calls(widget, "update_plot"),
+        ):
+            first.signals.result.emit((True, "") if probe else (object(), 1))
+
+    assert widget._engine_request_id == second_id
+    assert widget._current_publication_generation == replacement.generation
+    if probe:
+        assert widget._pending_3d_request == (second_id, (replacement, True))
+        assert widget._runtime_probe_worker is first
+    else:
+        assert widget._engine_worker is first
+    assert pool.workers == workers == [first]
+
     first.signals.finished.emit()
-    current = workers[1]
-    assert pool.workers == [first, current]
-    assert widget._engine_worker is current
+    _, second = workers
+    assert pool.workers == [first, second]
+    if probe:
+        assert widget._runtime_probe_worker is second
+        with patch.object(widget, "update_plot") as update:
+            second.signals.result.emit((True, ""))
+        update.assert_called_once_with(replacement, True, request_id=second_id)
+        assert widget._runtime_probe_worker is second
+        assert widget._pending_3d_request is None
+        assert widget._current_publication_generation == replacement.generation
+    else:
+        assert widget._engine_worker is second
+    second.signals.finished.emit()
+    assert widget._runtime_probe_worker is widget._engine_worker is None
 
-    # Finish the current engine before exercising the probe serialization path.
-    current.signals.finished.emit()
-    assert widget._engine_worker is None
 
-    failed_probe_publication = single_channel_publication(generation=23)
-    widget._start_interactive_3d_runtime_probe(
-        failed_probe_publication,
-        False,
-    )
-    first_probe = workers[2]
-    first_probe_request_id = widget._engine_request_id
-    assert widget._pending_3d_request == (
-        first_probe_request_id,
-        (failed_probe_publication, False),
-    )
-    first_probe.signals.error.emit((RuntimeError, RuntimeError("probe failed"), ""))
-    assert widget._runtime_probe_worker is first_probe
+def test_failed_probe_cannot_update_a_later_request(widget, monkeypatch):
+    workers, pool = _install_manual_workers(widget, monkeypatch)
+    old = single_channel_publication(generation=23)
+    widget._start_interactive_3d_runtime_probe(old, False)
+    [first] = workers
+    assert widget._pending_3d_request == (widget._engine_request_id, (old, False))
+    first.signals.error.emit((RuntimeError, RuntimeError("probe failed"), ""))
+    assert widget._runtime_probe_worker is first
     assert widget._pending_3d_request is None
     assert widget._current_publication_generation is None
-    first_probe.signals.finished.emit()
+    first.signals.finished.emit()
     assert widget._runtime_probe_worker is None
 
-    current_probe_publication = single_channel_publication(generation=24)
-    widget._start_interactive_3d_runtime_probe(
-        current_probe_publication,
-        True,
-    )
-    current_probe = workers[3]
-    current_probe_request_id = widget._engine_request_id
-
-    with patch.object(widget, "update_plot") as update_plot:
-        first_probe.signals.result.emit((True, ""))
-
-    assert widget._runtime_probe_worker is current_probe
-    assert widget._engine_request_id == current_probe_request_id
-    assert widget._current_publication_generation == (
-        current_probe_publication.generation
-    )
-    assert widget._pending_3d_request == (
-        current_probe_request_id,
-        (current_probe_publication, True),
-    )
-    update_plot.assert_not_called()
-
-
-@pytest.mark.parametrize("worker_kind", ["engine", "probe"])
-def test_3d_worker_is_owned_until_finished_and_serializes_replacement(
-    widget,
-    monkeypatch,
-    worker_kind,
-):
-    first_publication = single_channel_publication(generation=61)
-    second_publication = single_channel_publication(generation=62)
-    workers, pool = _install_manual_workers(widget, monkeypatch)
-
-    if worker_kind == "engine":
-        _start_engine_for_publication(widget, first_publication)
-        first_worker = workers[0]
-        first_worker.signals.result.emit((object(), 1))
-        _start_engine_for_publication(widget, second_publication)
-        retained_worker = widget._engine_worker
-    else:
-        widget._start_interactive_3d_runtime_probe(first_publication, False)
-        first_worker = workers[0]
-        with patch.object(widget, "update_plot"):
-            first_worker.signals.result.emit((False, "unavailable"))
-        widget._start_interactive_3d_runtime_probe(second_publication, True)
-        retained_worker = widget._runtime_probe_worker
-
-    assert retained_worker is first_worker
-    assert pool.workers == [first_worker]
-
-    first_worker.signals.finished.emit()
-
-    assert len(pool.workers) == 2
-    assert pool.workers[1] is workers[1]
-    if worker_kind == "engine":
-        assert widget._engine_worker is workers[1]
-    else:
-        assert widget._runtime_probe_worker is workers[1]
+    current = single_channel_publication(generation=24)
+    widget._start_interactive_3d_runtime_probe(current, True)
+    request_id = widget._engine_request_id
+    with forbid_calls(widget, "update_plot"):
+        first.signals.result.emit((True, ""))
+    assert widget._runtime_probe_worker is workers[1]
+    assert pool.workers == workers
+    assert widget._engine_request_id == request_id
+    assert widget._current_publication_generation == current.generation
+    assert widget._pending_3d_request == (request_id, (current, True))
 
 
 @pytest.mark.parametrize(
@@ -727,16 +621,14 @@ def test_new_plot_state_invalidates_old_engine_completion(
     assert widget._current_publication_generation is None
 
     with (
-        patch.object(pyvistaqt, "QtInteractor") as interactor,
-        patch.object(widget, "show_error") as stale_error,
+        forbid_calls(pyvistaqt, "QtInteractor"),
+        forbid_calls(widget, "show_error"),
     ):
-        old_worker.signals.result.emit((MagicMock(), 1))
+        old_worker.signals.result.emit((object(), 1))
         old_worker.signals.error.emit(
             (RuntimeError, RuntimeError("stale engine failure"), ""),
         )
 
-    interactor.assert_not_called()
-    stale_error.assert_not_called()
     assert widget._engine_worker is old_worker
     old_worker.signals.finished.emit()
     assert widget._engine_worker is None
@@ -745,150 +637,47 @@ def test_new_plot_state_invalidates_old_engine_completion(
         assert expected_message in _visible_messages(widget)
 
 
-def test_runtime_probe_completion_is_isolated_to_its_request_generation(
-    widget,
-    monkeypatch,
+@pytest.mark.parametrize("probe", [True, False], ids=["probe", "engine"])
+def test_close_invalidates_3d_callback_until_worker_finishes(
+    widget, monkeypatch, probe
 ):
-    workers, pool = _install_manual_workers(widget, monkeypatch)
-    first_publication = single_channel_publication(
-        method="Gradient",
-        generation=41,
-    )
-    second_publication = single_channel_publication(
-        method="SmoothGrad",
-        generation=42,
-    )
-
-    widget._start_interactive_3d_runtime_probe(first_publication, False)
-    first_probe = workers[0]
-    first_request_id = widget._engine_request_id
-    assert widget._current_publication_generation == first_publication.generation
-    assert widget._pending_3d_request == (
-        first_request_id,
-        (first_publication, False),
-    )
-
-    widget._start_interactive_3d_runtime_probe(second_publication, True)
-    second_request_id = widget._engine_request_id
-    assert pool.workers == [first_probe]
-    assert len(workers) == 1
-    assert second_request_id > first_request_id
-    assert widget._current_publication_generation == second_publication.generation
-    assert widget._pending_3d_request == (
-        second_request_id,
-        (second_publication, True),
-    )
-
-    with patch.object(widget, "update_plot") as update_plot:
-        first_probe.signals.result.emit((True, ""))
-        update_plot.assert_not_called()
-        assert widget._runtime_probe_worker is first_probe
-        assert widget._engine_request_id == second_request_id
-        assert widget._current_publication_generation == (second_publication.generation)
-        assert widget._pending_3d_request == (
-            second_request_id,
-            (second_publication, True),
-        )
-
-        first_probe.signals.finished.emit()
-        second_probe = workers[1]
-        assert pool.workers == [first_probe, second_probe]
-        assert len(workers) == 2
-        assert widget._runtime_probe_worker is second_probe
-        second_probe.signals.result.emit((True, ""))
-
-    update_plot.assert_called_once_with(
-        second_publication, True, request_id=second_request_id
-    )
-    assert widget._runtime_probe_worker is second_probe
-    assert widget._pending_3d_request is None
-    assert widget._current_publication_generation == second_publication.generation
-    second_probe.signals.finished.emit()
-    assert widget._runtime_probe_worker is None
-
-
-def test_close_invalidates_engine_completion_before_geometry_initialization(
-    widget,
-    monkeypatch,
-):
-    publication = single_channel_publication(generation=51)
-    workers, _pool = _install_manual_workers(widget, monkeypatch)
-    request_id = _start_engine_for_publication(widget, publication)
-    old_worker = workers[0]
+    publication = single_channel_publication(generation=52 if probe else 51)
+    workers, _ = _install_manual_workers(widget, monkeypatch)
+    if probe:
+        widget._start_interactive_3d_runtime_probe(publication, True)
+        request = widget._engine_request_id
+        assert widget._pending_3d_request == (request, (publication, True))
+        assert widget._runtime_probe_worker is workers[0]
+    else:
+        request = _start_engine_for_publication(widget, publication)
+    [worker] = workers
     assert widget._current_publication_generation == publication.generation
-
     widget.closeEvent(QCloseEvent())
-    closed_request_id = widget._engine_request_id
-
+    closed = widget._engine_request_id
     with (
-        patch.object(pyvistaqt, "QtInteractor") as interactor,
-        patch.object(widget, "_do_3d_plot_if_alive") as render,
-        patch.object(widget, "show_error") as show_error,
+        forbid_calls(pyvistaqt, "QtInteractor"),
+        forbid_calls(
+            widget, "show_error", "show_message", "update_plot", "_do_3d_plot_if_alive"
+        ),
     ):
-        old_worker.signals.result.emit((object(), 1))
-        old_worker.signals.error.emit(
-            (RuntimeError, RuntimeError("late close failure"), ""),
+        worker.signals.result.emit((True, "") if probe else (object(), 1))
+        worker.signals.error.emit(
+            (RuntimeError, RuntimeError("late close failure"), "")
         )
-
-    interactor.assert_not_called()
-    render.assert_not_called()
-    show_error.assert_not_called()
-    assert widget._closed is True
-    assert closed_request_id > request_id
-    assert widget._engine_worker is old_worker
-    assert widget._runtime_probe_worker is None
+    assert widget._closed
+    assert closed > request
+    assert widget._engine_worker is (None if probe else worker)
+    assert widget._runtime_probe_worker is (worker if probe else None)
     assert widget._pending_3d_request is None
     assert widget._current_publication_generation is None
-    old_worker.signals.finished.emit()
-    assert widget._engine_worker is None
-
+    worker.signals.finished.emit()
+    assert widget._engine_worker is widget._runtime_probe_worker is None
     widget._start_3d_engine_worker(
-        publication.data,
-        "left",
-        method=publication.data.method,
-        absolute=False,
+        publication.data, "left", method=publication.data.method, absolute=False
     )
     widget._start_interactive_3d_runtime_probe(publication, False)
-
-    assert workers == [old_worker]
-    assert widget._engine_request_id == closed_request_id
-
-
-def test_close_invalidates_runtime_probe_completion_before_render_restart(
-    widget,
-    monkeypatch,
-):
-    publication = single_channel_publication(generation=52)
-    workers, _pool = _install_manual_workers(widget, monkeypatch)
-
-    widget._start_interactive_3d_runtime_probe(publication, True)
-    probe_worker = workers[0]
-    request_id = widget._engine_request_id
-    assert widget._runtime_probe_worker is probe_worker
-    assert widget._pending_3d_request == (request_id, (publication, True))
-    assert widget._current_publication_generation == publication.generation
-
-    widget.closeEvent(QCloseEvent())
-
-    with (
-        patch.object(widget, "update_plot") as update_plot,
-        patch.object(widget, "show_message") as show_message,
-    ):
-        probe_worker.signals.result.emit((True, ""))
-        probe_worker.signals.error.emit(
-            (RuntimeError, RuntimeError("late probe failure"), ""),
-        )
-
-    update_plot.assert_not_called()
-    show_message.assert_not_called()
-    assert widget._closed is True
-    assert widget._engine_request_id > request_id
-    assert widget._engine_worker is None
-    assert widget._runtime_probe_worker is probe_worker
-    assert widget._pending_3d_request is None
-    assert widget._current_publication_generation is None
-    probe_worker.signals.finished.emit()
-    assert widget._runtime_probe_worker is None
+    assert workers == [worker]
+    assert widget._engine_request_id == closed
 
 
 @pytest.mark.parametrize("worker_kind", ["engine", "probe"])
@@ -902,10 +691,14 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
     workers, _pool = _install_manual_workers(instance, monkeypatch)
     # Result and error deliveries must both claim the callback on a live
     # receiver. Finished is independent and must release only the pool owner.
-    callbacks = MagicMock()
-    monkeypatch.setattr(instance, "_release_worker", callbacks.finished)
-    monkeypatch.setattr(instance, "_claim_worker_callback", callbacks.claim)
-    callbacks.claim.return_value = False
+    callbacks = []
+
+    def unexpected(*args):
+        callbacks.append(args)
+        return False
+
+    monkeypatch.setattr(instance, "_release_worker", unexpected)
+    monkeypatch.setattr(instance, "_claim_worker_callback", unexpected)
     if worker_kind == "engine":
         _start_engine_for_publication(instance, publication)
         result = (object(), 1)
@@ -924,7 +717,7 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
     worker.signals.error.emit((RuntimeError, RuntimeError("late failure"), ""))
     worker.signals.finished.emit()
 
-    assert callbacks.mock_calls == []
+    assert not callbacks
     assert owner.active_worker_count == 0
     qtbot.waitUntil(lambda: sip.isdeleted(owner), timeout=1000)
 
@@ -932,7 +725,6 @@ def test_deleted_3d_widget_does_not_receive_worker_callbacks(
 def test_deferred_delete_is_consumed_when_native_interactor_close_fails(
     monkeypatch,
 ):
-    monkeypatch.setattr(pyvistaqt, "QtInteractor", MagicMock())
     instance = Saliency3DPlotWidget(parent=None)
 
     plotter = NativeInteractor(instance, failure="close")

@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 import yaml
-from PIL import Image
 
 from scripts.dev import validate_user_site as user_site
 from scripts.dev.user_site_evidence.publication import (
@@ -25,32 +24,16 @@ from scripts.validation.capture_artifacts import (
     source_identity_digest,
 )
 from scripts.validation.moabb_ui_evidence.contract import (
+    CaptureMeasurements,
     build_capture_manifest,
-    dataset_revision,
 )
-from tests.unit.scripts.moabb_inputs import DATASET_IDS, capture_stages, file_sha256
-
-
-def _artifact(path: Path, *, kind: str, **metadata: Any) -> dict[str, Any]:
-    return {
-        "path": str(path.resolve()),
-        "size_bytes": path.stat().st_size,
-        "sha256": file_sha256(path),
-        "kind": kind,
-        **metadata,
-    }
-
-
-def _screenshot(path: Path, *, root: Path, color: str) -> dict[str, Any]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (96, 64), color).save(path)
-    return {
-        "path": path.relative_to(root).as_posix(),
-        "size_bytes": path.stat().st_size,
-        "sha256": file_sha256(path),
-        "dimensions": [96, 64],
-        "format": "PNG",
-    }
+from scripts.validation.moabb_user_journeys.evidence import artifact_record
+from tests.unit.scripts.moabb_inputs import (
+    DATASET_IDS,
+    attach_execution,
+    capture_dataset,
+    file_sha256,
+)
 
 
 def _source_identity(repo_root: Path) -> dict[str, Any]:
@@ -132,15 +115,14 @@ def _dataset_fixture(
     }
 
     dataset_root = capture_root / dataset_id
-    import_shot = _screenshot(
-        dataset_root / "import-review.png", root=capture_root, color="#184f78"
+    record = capture_dataset(
+        capture_root,
+        registry_dataset,
+        source_record,
+        sample_count=20,
+        profile="showcase",
     )
-    evaluation_shot = _screenshot(
-        dataset_root / "evaluation.png", root=capture_root, color="#507818"
-    )
-    saliency_shot = _screenshot(
-        dataset_root / "saliency.png", root=capture_root, color="#781850"
-    )
+    record["limitations"] = ["Automated Qt capture is not Windows acceptance."]
     curve_path = dataset_root / "training-curves.json"
     curve_path.write_text(
         json.dumps(
@@ -198,7 +180,7 @@ def _dataset_fixture(
         "source_artifacts": [source_record],
         "import": {
             "recipe": {"source_hint": "file"},
-            "recipe_artifact": _artifact(recipe_path, kind="import_recipe"),
+            "recipe_artifact": artifact_record(recipe_path, kind="import_recipe"),
             "validation_decision": "accepted",
             "applied": True,
         },
@@ -208,7 +190,7 @@ def _dataset_fixture(
         "model": {"name": "EEGNet", "actual_device": "cpu", "epochs": 30},
         "seed": 1729,
         "metrics": {"held_out_evaluations": [evaluation]},
-        "training_curves": [_artifact(curve_path, kind="training_curves")],
+        "training_curves": [artifact_record(curve_path, kind="training_curves")],
         "quality_acceptance": {
             "specification": {"held_out_split": "test"},
             "evaluations": [evaluation],
@@ -220,7 +202,7 @@ def _dataset_fixture(
             "methods": ["Gradient"],
             "params": {},
             "artifacts": [
-                _artifact(
+                artifact_record(
                     saliency_path,
                     kind="saliency",
                     source="application_service_saliency_render",
@@ -229,16 +211,12 @@ def _dataset_fixture(
             ],
         },
         "screenshots": [
-            _artifact(
-                capture_root / evaluation_shot["path"],
+            artifact_record(
+                capture_root / record["stages"][stage]["screenshot"]["path"],
                 kind="qt_screenshot",
-                stage="evaluation",
-            ),
-            _artifact(
-                capture_root / saliency_shot["path"],
-                kind="qt_screenshot",
-                stage="saliency",
-            ),
+                stage=stage,
+            )
+            for stage in ("evaluation", "saliency")
         ],
         "timings": {"total": 1.0},
         "command_trace": _trace(),
@@ -246,30 +224,8 @@ def _dataset_fixture(
         "resume": {"attempt": 1},
         "claim_boundary": ["Observed metrics are from one held-out split."],
     }
-    evidence_path = dataset_root / "journey-evidence.json"
-    evidence_path.write_text(json.dumps(journey), encoding="utf-8")
-
-    capture_dataset = {
-        "dataset_id": dataset_id,
-        "dataset_revision": dataset_revision(registry_dataset),
-        "exact_source": {
-            "status": "verified",
-            "plan_id": "plan-123",
-            "files": [source_record],
-        },
-        "execution": {
-            "profile": "showcase",
-            "status": "completed",
-            "evidence_path": evidence_path.relative_to(capture_root).as_posix(),
-            "evidence_sha256": file_sha256(evidence_path),
-            "quality_evidence_status": "complete",
-        },
-        "stages": capture_stages(
-            import_shot, evaluation_shot, saliency_shot, sample_count=20
-        ),
-        "limitations": ["Automated Qt capture is not Windows acceptance."],
-    }
-    return registry_dataset, capture_dataset
+    attach_execution(capture_root, record, journey)
+    return registry_dataset, record
 
 
 @pytest.fixture
@@ -372,17 +328,23 @@ def test_publication_digest_identifies_the_document_that_passed_review(
     )
 
 
-def test_publication_accepts_the_product_training_history(publication_fixture):
+def test_publication_accepts_the_product_training_history(
+    publication_fixture, tmp_path
+):
     from scripts.validation.moabb_user_journeys.evidence import persist_training_curves
+    from tests.unit.backend.training.plan_fixtures import tiny_cpu_plan
     from XBrainLab.backend.application.training_history import (
-        project_training_history_rows,
+        project_plan_history,
     )
 
     fixture = publication_fixture
     root = fixture["manifest_path"].parent
     path = root / fixture["capture"]["datasets"][0]["execution"]["evidence_path"]
     evidence = json.loads(path.read_bytes())
-    rows = project_training_history_rows([{"metrics": {"train": {"loss": [0.8, 0.5]}}}])
+    plan = tiny_cpu_plan(tmp_path, "training")
+    runs = plan.get_plans()
+    runs[0].train["loss"] = [0.8, 0.5]
+    rows = list(project_plan_history(plan, runs, 0, "TinyClassifier", active=False))
     curve = persist_training_curves(
         root / "actual.json", training_history={"rows": rows}
     )
@@ -633,6 +595,12 @@ def test_normal_site_validation_rehashes_published_receipts(
         return failures
 
     assert not validate(record)
+    assert any(
+        "bounded metrics disagree on observed_metrics" in error
+        for error in validate(
+            record | {"observations": record["observations"] | {"metrics": []}}
+        )
+    )
     stages = record["stages"]
     wrong_stage = stages | {"saliency": stages["evaluation"]}
     assert validate(record | {"stages": wrong_stage})
@@ -852,7 +820,9 @@ def _validate_recording(cached, *, size, checksum, sha256):
         "sha256": sha256,
         "expected_checksum": checksum,
     }
-    _validate_source_files([observed], [row], dataset_id="fixture")
+    _validate_source_files(
+        [observed], [row], dataset_id="fixture", measurements=CaptureMeasurements()
+    )
 
 
 def test_website_rejects_source_digests_from_two_different_files(
@@ -882,3 +852,101 @@ def test_website_checks_size_against_the_bytes_that_were_hashed(
         _validate_recording(
             cached, size=len(original), checksum=checksum, sha256=digest
         )
+
+
+def test_publication_reads_each_input_once_per_review(publication_fixture, monkeypatch):
+    fixture = publication_fixture
+    row = fixture["capture"]["datasets"][0]
+    root = fixture["manifest_path"].parent
+    reads = {
+        Path(row["exact_source"]["files"][0]["path"]): 0,
+        root / row["execution"]["evidence_path"]: 0,
+        **{root / stage["screenshot"]["path"]: 0 for stage in row["stages"].values()},
+    }
+    open_path = Path.open
+
+    def count(path, mode="r", *args, **kwargs):
+        if mode == "rb" and path in reads:
+            reads[path] += 1
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count)
+    for review in (1, 2):
+        _publish(fixture)
+        assert set(reads.values()) == {review}, reads
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "source",
+        "screenshot",
+        "duplicate",
+        "unexpected_stage",
+        "other_path",
+        "replacement",
+    ],
+)
+def test_publication_checks_each_execution_claim(
+    publication_fixture, monkeypatch, mutation
+):
+    fixture = publication_fixture
+    row = fixture["capture"]["datasets"][0]
+    path = fixture["manifest_path"].parent / row["execution"]["evidence_path"]
+    evidence = json.loads(path.read_bytes())
+    source = evidence["source_artifacts"][0]
+    original = Path(source["path"])
+    other = original.with_suffix(".other")
+    other.write_bytes(b"x" * original.stat().st_size)
+    if mutation == "replacement":
+        open_path = Path.open
+
+        def replace(candidate, mode="r", *args, **kwargs):
+            if candidate == path and mode == "rb" and other.exists():
+                other.replace(original)
+            return open_path(candidate, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", replace)
+    else:
+        if mutation == "other_path":
+            source["path"] = str(other)
+        elif mutation == "source":
+            source["sha256"] = "0" * 64
+        elif mutation == "duplicate":
+            shots = evidence["screenshots"]
+            shots.insert(0, shots[0] | {"sha256": "0" * 64})
+        elif mutation == "unexpected_stage":
+            shots = evidence["screenshots"]
+            shots.append(shots[0] | {"stage": "import_review"})
+        else:
+            evidence["screenshots"][0]["sha256"] = "0" * 64
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+        _rewrite_capture(fixture)
+    with pytest.raises(EvidencePublicationError):
+        _publish(fixture)
+    assert not fixture["docs_dir"].exists()
+
+
+def test_publication_rejects_unsupported_capture_checksum(publication_fixture):
+    fixture = publication_fixture
+    source = fixture["capture"]["datasets"][0]["exact_source"]["files"][0]
+    source["expected_checksum"]["algorithm"] = "shake_128"
+    _rewrite_capture(fixture)
+    with pytest.raises(EvidencePublicationError, match="checksum algorithm"):
+        _publish(fixture)
+
+
+def test_publication_checks_the_actual_copy(publication_fixture, monkeypatch):
+    copy = shutil.copyfile
+
+    def corrupt(source, target):
+        copy(source, target)
+        if source.suffix == ".png":
+            target.write_bytes(b"x" * target.stat().st_size)
+
+    monkeypatch.setattr(shutil, "copyfile", corrupt)
+    with pytest.raises(EvidencePublicationError, match="changed during publication"):
+        _publish(publication_fixture)
+    assert not any(
+        path.is_file() for path in publication_fixture["docs_dir"].rglob("*")
+    )

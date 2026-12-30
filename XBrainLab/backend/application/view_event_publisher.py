@@ -56,7 +56,6 @@ class ApplicationViewEventPublisher:
         self._deliver = deliver
         self._unobserved_delivery_policy = unobserved_delivery_policy
         self._state_lock = Lock()
-        self._delivery_lock = Lock()
         self._delivery_owner: int | None = None
         # The initial snapshot exists before a visible consumer is attached.  It
         # becomes delivered only after that consumer renders and acknowledges it.
@@ -77,59 +76,49 @@ class ApplicationViewEventPublisher:
                 return True
             if self._pending is None or publication.revision >= self._pending.revision:
                 self._pending = deepcopy(publication)
-            if self._delivery_owner == caller:
-                return True
+            if self._delivery_owner is not None:
+                # Reentrant calls are accepted. Concurrent writers can check
+                # acknowledgement later without waiting on a blocked observer.
+                return self._delivery_owner == caller
             if self._awaiting_ack_revision == self._pending.revision:
                 return False
+            self._delivery_owner = caller
+            target = self._pending
+            self._awaiting_ack_revision = target.revision
 
-        with self._delivery_lock:
-            with self._state_lock:
-                self._delivery_owner = caller
-            try:
-                return self._drain_pending()
-            except BaseException:
-                # A raised callback left no deferred renderer to acknowledge it.
-                with self._state_lock:
-                    self._awaiting_ack_revision = None
-                raise
-            finally:
-                with self._state_lock:
-                    self._delivery_owner = None
-
-    def _drain_pending(self) -> bool:
-        """Run callbacks without the state lock so renderers may reenter."""
+        failed = False
+        error: BaseException | None = None
         while True:
-            with self._state_lock:
-                target = self._pending
-                if target is None:
-                    return True
-                if self._awaiting_ack_revision == target.revision:
-                    return False
-                self._awaiting_ack_revision = target.revision
+            try:
+                delivery = self._deliver(deepcopy(target))
+            except BaseException as exc:
+                # A newer writer has already returned. Give its revision a
+                # turn before propagating the original observer failure.
+                if error is None:
+                    error = exc
+                delivery = False
 
-            delivery = self._deliver(deepcopy(target))
             with self._state_lock:
-                if delivery is ObserverDeliveryStatus.DEFERRED:
-                    if self._pending and self._pending.revision > target.revision:
-                        continue
-                    return self._delivered_revision >= target.revision
-
+                # Finish this attempt and claim any successor under one lock.
                 if delivery is ObserverDeliveryStatus.NO_SUBSCRIBERS:
                     delivery = (
                         self._unobserved_delivery_policy
                         is UnobservedDeliveryPolicy.ACKNOWLEDGE_WITHOUT_RENDER
                     )
-                if (
-                    delivery is not True
-                    and delivery is not ObserverDeliveryStatus.DELIVERED
-                ):
+                if delivery is True or delivery is ObserverDeliveryStatus.DELIVERED:
+                    if self._acknowledgement_owner is None:
+                        self._acknowledge_locked(target.revision)
+                elif delivery is not ObserverDeliveryStatus.DEFERRED:
                     self._awaiting_ack_revision = None
-                    return False
-                if self._acknowledgement_owner is not None:
-                    if self._delivered_revision < target.revision:
-                        return False
-                else:
-                    self._acknowledge_locked(target.revision)
+                    failed = True
+
+                if self._pending is None or self._pending.revision <= target.revision:
+                    self._delivery_owner = None
+                    if error is not None:
+                        raise error
+                    return not failed and self._delivered_revision >= target.revision
+                target = self._pending
+                self._awaiting_ack_revision = target.revision
 
     def require_acknowledging_subscriber(self, owner: object) -> None:
         """Claim sole acknowledgement ownership for the visible renderer."""

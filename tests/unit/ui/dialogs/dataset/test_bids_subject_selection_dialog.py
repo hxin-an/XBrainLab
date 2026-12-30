@@ -133,38 +133,30 @@ def test_one_subject_is_the_conservative_default_and_keyboard_operable(qtbot) ->
     assert dialog.selection_summary.text() == "Select at least one subject."
 
 
-def test_three_selected_subjects_show_compact_ids_files_and_runs(qtbot) -> None:
-    dialog = _dialog(
-        qtbot,
-        _subject("01", eeg_file_count=3, runs=["1", "2", "3"]),
-        _subject("02", eeg_file_count=2, runs=["1", "2"]),
-        _subject("10", eeg_file_count=1),
-    )
+@pytest.mark.parametrize(
+    ("subjects", "files"),
+    [
+        ([("01", 3), ("02", 2), ("10", 1)], 6),
+        ([("001", 3), ("002", 3), ("003", 3)], 9),
+    ],
+)
+def test_three_selected_subjects_show_compact_ids_files_and_runs(
+    qtbot, subjects, files
+):
+    def subject(name, count):
+        runs = ["1", "2", "3"][:count] if count > 1 else []
+        return _subject(name, eeg_file_count=count, runs=runs)
 
+    dialog = _dialog(qtbot, *(subject(*row) for row in subjects))
     _select_remaining(dialog)
-
-    assert dialog.get_result() == ["01", "02", "10"]
+    ids = [name for name, _ in subjects]
+    names = ", ".join(f"sub-{name}" for name in ids)
+    assert dialog.get_result() == ids
     assert dialog.selection_summary.text() == (
-        "3 subjects (sub-01, sub-02, sub-10) · 6 EEG files · Runs 1, 2, 3"
+        f"3 subjects ({names}) · {files} EEG files · Runs 1, 2, 3"
     )
     assert dialog.selection_summary.toolTip() == (
-        "Subjects: sub-01, sub-02, sub-10\nEEG files: 6\nRuns: 1, 2, 3"
-    )
-
-
-def test_three_standard_bids_subject_ids_remain_visible_in_summary(qtbot) -> None:
-    dialog = _dialog(
-        qtbot,
-        *(
-            _subject(name, eeg_file_count=3, runs=["1", "2", "3"])
-            for name in ("001", "002", "003")
-        ),
-    )
-
-    _select_remaining(dialog)
-
-    assert dialog.selection_summary.text() == (
-        "3 subjects (sub-001, sub-002, sub-003) · 9 EEG files · Runs 1, 2, 3"
+        f"Subjects: {names}\nEEG files: {files}\nRuns: 1, 2, 3"
     )
 
 

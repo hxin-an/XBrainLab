@@ -98,7 +98,6 @@ def _warning_study(
         training=probe,
         training_runtime=probe,
         dataset_generation=lambda: service.dataset_generation,
-        get_state=service.get_state,
     )
 
     def warning_preflight(
@@ -184,8 +183,7 @@ def _training_receipt_runtime(
         study,
         "start_training",
         {"confirmed": True},
-        availability=context.availability,
-        state=context.state,
+        context=context,
     )
     assert isinstance(first, ToolCommandResult)
     assert first.error_type == "confirmation_required", first
@@ -224,8 +222,7 @@ def _execute_training_replay(
         study,
         "start_training",
         params,
-        availability=context.availability,
-        state=context.state,
+        context=context,
     )
     assert isinstance(result, ToolCommandResult)
     return result

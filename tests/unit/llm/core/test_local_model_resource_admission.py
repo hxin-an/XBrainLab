@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -19,19 +19,6 @@ from XBrainLab.llm.core.model_catalog import (
     PRIMARY_LOCAL_MODEL_ID,
     local_model_spec,
 )
-
-
-@pytest.fixture
-def runtime():
-    torch = MagicMock()
-    torch.cuda.is_available.return_value = True
-    torch.zeros.return_value = object()
-    transformers = MagicMock()
-    tokenizer_loader = transformers.AutoTokenizer.from_pretrained
-    model_loader = transformers.AutoModelForCausalLM.from_pretrained
-    model_loader.return_value.to.return_value = model_loader.return_value
-    with patch.dict("sys.modules", torch=torch, transformers=transformers):
-        yield torch, tokenizer_loader, model_loader
 
 
 def _memory(available):
@@ -53,9 +40,8 @@ def _memory(available):
     ],
 )
 def test_every_cpu_activation_checks_memory_before_materialization(
-    runtime, available, acknowledged, risk
+    materialization, available, acknowledged, risk
 ):
-    _, tokenizer_loader, model_loader = runtime
     config = LLMConfig(device="cpu", local_runtime_notice_acknowledged=acknowledged)
     assert config.model_name == PRIMARY_LOCAL_MODEL_ID
     attempts = 2 if risk == "warning" else 1
@@ -67,8 +53,10 @@ def test_every_cpu_activation_checks_memory_before_materialization(
             if risk == "safe":
                 backend.load()
                 assert backend.is_loaded is True
-                tokenizer_loader.assert_called_once()
-                model_loader.assert_called_once()
+                assert [kind for kind, *_ in materialization.loads] == [
+                    "tokenizer",
+                    "model",
+                ]
                 continue
 
             with pytest.raises(PreconditionError) as raised:
@@ -86,8 +74,7 @@ def test_every_cpu_activation_checks_memory_before_materialization(
                 assert error.diagnostics["retryable"] is True
                 assert preflight["requires_confirmation"] is True
                 assert "Retry" in error.message
-            tokenizer_loader.assert_not_called()
-            model_loader.assert_not_called()
+            assert not materialization.loads
             assert backend.is_loaded is False
     assert query.call_count == attempts
 
@@ -96,9 +83,8 @@ def test_every_cpu_activation_checks_memory_before_materialization(
     "device,available_gb,oom", [(1, 1, False), (2, 20, False), (0, 20, True)]
 )
 def test_cuda_admission_and_partial_load_cleanup(
-    runtime, device, available_gb, oom, monkeypatch
+    materialization, device, available_gb, oom, monkeypatch
 ):
-    torch, tokenizer_loader, model_loader = runtime
     config = LLMConfig(
         device=f"cuda:{device}", local_runtime_notice_acknowledged=device != 2
     )
@@ -121,13 +107,13 @@ def test_cuda_admission_and_partial_load_cleanup(
     monkeypatch.setattr(
         ResourceChecker, "get_gpu_vram_status", staticmethod(gpu_status)
     )
-    model = model_loader.return_value
+    model = materialization.model
     if oom:
         model.to.side_effect = RuntimeError("CUDA out of memory")
     elif available_gb == 20:
         backend.load()
         assert queries == [device]
-        torch.zeros.assert_called_once_with(1, device=config.device)
+        materialization.probe.assert_called_once_with(1, device=config.device)
         model.to.assert_called_once_with(config.device)
         return
 
@@ -144,15 +130,13 @@ def test_cuda_admission_and_partial_load_cleanup(
         assert "resource_preflight" in raised.value.diagnostics
         assert "code" not in raised.value.diagnostics
         release_cache.assert_not_called()
-        tokenizer_loader.assert_not_called()
-        model_loader.assert_not_called()
+        assert not materialization.loads
         return
 
     assert raised.value.recoverable is True
     assert raised.value.diagnostics["code"] == "local_model_load_cuda_oom"
     assert "GPU memory" in raised.value.message
-    tokenizer_loader.assert_called_once()
-    model_loader.assert_called_once()
+    assert [kind for kind, *_ in materialization.loads] == ["tokenizer", "model"]
     assert backend.model is None
     assert backend.tokenizer is None
     collect.assert_called_once()

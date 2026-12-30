@@ -6,7 +6,6 @@ import contextlib
 import shutil
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from pathlib import Path
 from typing import Any, Protocol
 
 from PyQt6 import sip
@@ -20,7 +19,11 @@ from XBrainLab.llm.core.downloader import (
     ModelDownloadStatus,
     ModelDownloadTarget,
 )
-from XBrainLab.llm.core.model_catalog import model_snapshot_path, plan_model_download
+from XBrainLab.llm.core.model_catalog import (
+    cache_io_path,
+    model_snapshot_path,
+    plan_model_download,
+)
 
 MODEL_STATUS_PROBE_THREAD_NAME = "ModelStatusProbe"
 
@@ -219,35 +222,27 @@ def inspect_model_status(
     )
 
 
-def _delete_unstarted_qobject(obj: QObject | None) -> None:
-    """Synchronously destroy a QObject whose target thread never started."""
-    if obj is None:
-        return
-    with contextlib.suppress(RuntimeError):
-        if not sip.isdeleted(obj):
-            sip.delete(obj)
+class _ModelCacheCleanupThread(QThread):
+    """One background removal. The owner reads the result only on finished."""
 
-
-class _ModelCacheCleanupWorker(QObject):
-    """Run recursive deletion outside the GUI thread."""
-
-    completed = pyqtSignal(object)
-
-    def __init__(self, request: ModelCacheCleanupRequest) -> None:
-        super().__init__()
+    def __init__(self, request: ModelCacheCleanupRequest, parent: QObject) -> None:
+        super().__init__(parent)
         self.request = request
+        self.result: ModelCacheCleanupResult | None = None
 
     def run(self) -> None:
         removed: list[str] = []
         errors: list[str] = []
         try:
-            cache_root = Path(self.request.target.cache_dir).resolve(strict=False)
+            cache_root = cache_io_path(self.request.target.cache_dir).resolve(
+                strict=False
+            )
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
         else:
             for raw_path in self.request.target.cache_candidates:
-                candidate = Path(raw_path)
                 try:
+                    candidate = cache_io_path(raw_path)
                     candidate_parent = candidate.parent.resolve(strict=False)
                     if candidate_parent != cache_root:
                         errors.append(
@@ -268,9 +263,9 @@ class _ModelCacheCleanupWorker(QObject):
                             )
                             continue
                         shutil.rmtree(str(candidate))
-                    removed.append(str(candidate))
+                    removed.append(raw_path)
                 except Exception as exc:
-                    errors.append(f"{candidate}: {type(exc).__name__}: {exc}")
+                    errors.append(f"{raw_path}: {type(exc).__name__}: {exc}")
 
         result = ModelCacheCleanupResult(
             request=self.request,
@@ -283,20 +278,20 @@ class _ModelCacheCleanupWorker(QObject):
                 result.target.repo_id,
                 "; ".join(result.errors),
             )
-        self.completed.emit(result)
+        self.result = result
 
 
-class _ModelStatusInspectionWorker(QObject):
-    """Collect one model status snapshot outside the GUI thread."""
+class _ModelStatusInspectionThread(QThread):
+    """One status snapshot, with no event loop or intermediate callbacks."""
 
-    completed = pyqtSignal(object)
-
-    def __init__(self, request: ModelStatusInspectionRequest) -> None:
-        super().__init__()
+    def __init__(self, request: ModelStatusInspectionRequest, parent: QObject) -> None:
+        super().__init__(parent)
+        self.setObjectName(MODEL_STATUS_PROBE_THREAD_NAME)
         self.request = request
+        self.result: ModelStatusInspectionResult | None = None
 
     def run(self) -> None:
-        self.completed.emit(inspect_model_status(self.request))
+        self.result = inspect_model_status(self.request)
 
 
 class ModelDownloadLifecycleContract(Protocol):
@@ -368,14 +363,8 @@ class ModelDownloadLifecycle(QObject):
         self._downloader = downloader or ModelDownloader(self)
         self._shutdown_requested = False
         self._active_target: ModelDownloadTarget | None = None
-        self._cleanup_thread: QThread | None = None
-        self._cleanup_worker: _ModelCacheCleanupWorker | None = None
-        self._pending_cleanup_request: ModelCacheCleanupRequest | None = None
-        self._pending_cleanup_result: ModelCacheCleanupResult | None = None
-        self._inspection_thread: QThread | None = None
-        self._inspection_worker: _ModelStatusInspectionWorker | None = None
-        self._pending_inspection_request: ModelStatusInspectionRequest | None = None
-        self._pending_inspection_result: ModelStatusInspectionResult | None = None
+        self._cleanup_thread: _ModelCacheCleanupThread | None = None
+        self._inspection_thread: _ModelStatusInspectionThread | None = None
         self._queued_inspection_request: ModelStatusInspectionRequest | None = None
         self._downloader.progress.connect(self.progress.emit)
         self._downloader.terminal.connect(self._on_download_terminal)
@@ -476,40 +465,24 @@ class ModelDownloadLifecycle(QObject):
     def _start_worker(
         self, request: ModelCacheCleanupRequest | ModelStatusInspectionRequest
     ) -> bool:
-        thread = QThread(self)
+        thread: _ModelCacheCleanupThread | _ModelStatusInspectionThread
         if isinstance(request, ModelCacheCleanupRequest):
-            worker = _ModelCacheCleanupWorker(request)
+            thread = _ModelCacheCleanupThread(request, self)
             self._cleanup_thread = thread
-            self._cleanup_worker = worker
-            self._pending_cleanup_request = request
-            record = self._record_cleanup_result
-            finish = self._on_cleanup_thread_finished
+            thread.finished.connect(self._on_cleanup_thread_finished)
         else:
-            thread.setObjectName(MODEL_STATUS_PROBE_THREAD_NAME)
-            worker = _ModelStatusInspectionWorker(request)
+            thread = _ModelStatusInspectionThread(request, self)
             self._inspection_thread = thread
-            self._inspection_worker = worker
-            self._pending_inspection_request = request
-            record = self._record_inspection_result
-            finish = self._on_inspection_thread_finished
-
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.completed.connect(record)
-        worker.completed.connect(thread.quit)
-        worker.completed.connect(worker.deleteLater)
-        thread.finished.connect(finish)
+            thread.finished.connect(self._on_inspection_thread_finished)
         thread.finished.connect(thread.deleteLater)
         try:
             thread.start()
         except Exception as exc:
-            _delete_unstarted_qobject(worker)
-            _delete_unstarted_qobject(thread)
+            with contextlib.suppress(RuntimeError):
+                sip.delete(thread)
             error = f"{type(exc).__name__}: {exc}"
             if isinstance(request, ModelCacheCleanupRequest):
                 self._cleanup_thread = None
-                self._cleanup_worker = None
-                self._pending_cleanup_request = None
                 self._active_target = None
                 logger.error(
                     "Model cache cleanup thread start failed for %s: "
@@ -524,8 +497,6 @@ class ModelDownloadLifecycle(QObject):
                 )
             else:
                 self._inspection_thread = None
-                self._inspection_worker = None
-                self._pending_inspection_request = None
                 diagnostic = f"Model inspection QThread could not start: {error}"
                 logger.error(
                     "Model status inspection thread start failed for %s: %s",
@@ -542,54 +513,36 @@ class ModelDownloadLifecycle(QObject):
             return False
         return True
 
-    def _record_cleanup_result(self, result: object) -> None:
-        if isinstance(result, ModelCacheCleanupResult):
-            self._pending_cleanup_result = result
-
     def _on_cleanup_thread_finished(self) -> None:
-        request = self._pending_cleanup_request
-        result = self._pending_cleanup_result
+        thread = self._cleanup_thread
+        if thread is None or self.sender() is not thread:
+            return
         self._cleanup_thread = None
-        self._cleanup_worker = None
-        self._pending_cleanup_request = None
-        self._pending_cleanup_result = None
-        if result is None and request is not None:
-            result = ModelCacheCleanupResult(
-                request=request,
-                errors=("Cache cleanup worker stopped without a result.",),
-            )
         # A direct slot can inspect the cache or start a different removal.
         self._active_target = None
-        if result is None:
-            self.terminal.emit(
-                False,
-                "Model cleanup stopped unexpectedly. Try removing the model again.",
+        result = thread.result
+        if not isinstance(result, ModelCacheCleanupResult):
+            result = ModelCacheCleanupResult(
+                request=thread.request,
+                errors=("Cache cleanup worker stopped without a result.",),
             )
-            return
-
         self.cache_cleanup_finished.emit(result)
         self.terminal.emit(result.ok, result.public_message)
 
-    def _record_inspection_result(self, result: object) -> None:
-        if isinstance(result, ModelStatusInspectionResult):
-            self._pending_inspection_result = result
-
     def _on_inspection_thread_finished(self) -> None:
-        request = self._pending_inspection_request
-        result = self._pending_inspection_result
-        self._inspection_worker = None
-        self._pending_inspection_request = None
-        self._pending_inspection_result = None
-        if result is None and request is not None:
+        thread = self._inspection_thread
+        if thread is None or self.sender() is not thread:
+            return
+        result = thread.result
+        if not isinstance(result, ModelStatusInspectionResult):
             result = ModelStatusInspectionResult.unavailable(
-                request,
+                thread.request,
                 "Model status could not be checked. Try again.",
                 diagnostic_message="Model status worker stopped without a result.",
             )
         # Direct Qt slots may replace the queued request or shut down during delivery.
         try:
-            if result is not None:
-                self.inspection_finished.emit(result)
+            self.inspection_finished.emit(result)
         finally:
             self._inspection_thread = None
 

@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from XBrainLab.backend.load_data.choices import choice_strings
 from XBrainLab.backend.load_data.path_identity import (
     normalized_path_identity,
     path_basename,
+)
+
+WIZARD_STEPS = (
+    ("Choose EEG Data", "EEG"),
+    ("Load Labels", "Labels"),
+    ("Review Metadata", "Details"),
+    ("Match Labels", "Match"),
+    ("Review and Import", "Review"),
 )
 
 
@@ -104,7 +112,7 @@ class LabelSourceState:
     def source_rows(self) -> tuple[list[str], list[dict[str, Any]], list[str]]:
         """Preserve selection order without rescanning carriers for each source."""
         carriers = self.visible_carriers()
-        covered = _carriers_by_source(carriers)
+        covered = {key for row in carriers for key in _carrier_sources(row)}
         folders: list[str] = []
         unmatched: list[str] = []
         for source in self.extra_sources:
@@ -213,14 +221,3 @@ class LabelSourceState:
                 path for path in self.excluded_carriers if _source_key(path) in excluded
             ]
         return outcomes
-
-
-class WizardStepHost:
-    """Host attributes shared by step mixins composed into the Qt wizard."""
-
-    if TYPE_CHECKING:
-        _label_sources: LabelSourceState
-
-        def _set_skip_labels(self, skip: bool) -> None: ...
-        def _edited_choices(self) -> dict[str, Any]: ...
-        def __getattr__(self, name: str) -> Any: ...

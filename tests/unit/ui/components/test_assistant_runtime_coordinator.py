@@ -26,44 +26,30 @@ def _launch_spec(model_id: str) -> AssistantRuntimeLaunchSpec:
     return local_launch_spec(config, "Test runtime ready.")
 
 
-def test_runtime_coordinator_serializes_preflight_and_worker_transitions():
-    published: list[AssistantRuntimeSnapshot] = []
+@pytest.mark.parametrize("fallback", [False, True])
+def test_loading_publishes_ready_with_resolved_device(fallback):
+    published = []
     coordinator = AssistantRuntimeCoordinator(published.append)
     spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
-
+    if fallback:
+        spec = replace(
+            spec,
+            activation_id=17,
+            selection_detail="Local runtime ready on CPU.",
+            device_fallback_reason="CUDA is not available",
+        )
     coordinator.begin_loading(spec)
-    coordinator.accept_worker_snapshot(ready_local_runtime(spec.model_id))
-
+    coordinator.accept_worker_snapshot(
+        ready_local_runtime(spec.model_id, activation_id=spec.activation_id)
+    )
     assert [snapshot.phase for snapshot in published] == [
         AssistantRuntimePhase.LOADING,
         AssistantRuntimePhase.READY,
     ]
     assert coordinator.current is published[-1]
-
-
-def test_runtime_coordinator_preserves_explicit_execution_device() -> None:
-    published: list[AssistantRuntimeSnapshot] = []
-    coordinator = AssistantRuntimeCoordinator(published.append)
-    original = _launch_spec(TEST_ACTIVE_MODEL_ID)
-    spec = replace(
-        original,
-        selection_detail="Local runtime ready on CPU.",
-        device_fallback_reason="CUDA is not available",
-    )
-
-    coordinator.begin_loading(replace(spec, activation_id=17))
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode=spec.backend_mode,
-            model_id=spec.model_id,
-            activation_id=17,
-        )
-    )
-
-    assert coordinator.current.execution_device == spec.execution_device
-    assert coordinator.current.device_fallback_reason == "CUDA is not available"
+    if fallback:
+        assert coordinator.current.execution_device == spec.execution_device
+        assert coordinator.current.device_fallback_reason == "CUDA is not available"
 
 
 def test_runtime_coordinator_owns_preflight_failure_copy():
@@ -121,62 +107,38 @@ def test_runtime_coordinator_rejects_inconsistent_typed_snapshot(fields):
     assert published == []
 
 
-def test_runtime_coordinator_rejects_ready_snapshot_from_previous_model_request():
-    published: list[AssistantRuntimeSnapshot] = []
+@pytest.mark.parametrize(
+    "stale", ["different-model", "previous-activation", "untagged"]
+)
+def test_only_current_activation_can_publish_ready(stale):
+    published = []
     coordinator = AssistantRuntimeCoordinator(published.append)
-    stale_model = TEST_ACTIVE_MODEL_ID
-    target_model = TEST_TARGET_MODEL_ID
-    assert stale_model != target_model
-    target_spec = _launch_spec(target_model)
-
-    coordinator.begin_loading(target_spec)
-    coordinator.accept_worker_snapshot(ready_local_runtime(stale_model))
-
-    assert coordinator.current.phase is AssistantRuntimePhase.LOADING
-    assert coordinator.current.model_id == target_model
-    assert len(published) == 1
-
-    coordinator.accept_worker_snapshot(ready_local_runtime(target_model))
-
-    assert coordinator.current.phase is AssistantRuntimePhase.READY
-    assert coordinator.current.model_id == target_model
-    assert coordinator.current.requested_model_id == target_model
-    assert coordinator.current.selection_outcome is target_spec.outcome
-
-
-def test_runtime_coordinator_rejects_stale_same_model_activation_outcome() -> None:
-    published: list[AssistantRuntimeSnapshot] = []
-    coordinator = AssistantRuntimeCoordinator(published.append)
-    spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
-
-    coordinator.begin_loading(replace(spec, activation_id=41))
-    coordinator.begin_loading(replace(spec, activation_id=42))
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode=spec.backend_mode,
-            model_id=spec.model_id,
-            activation_id=41,
+    target = _launch_spec(TEST_TARGET_MODEL_ID)
+    if stale == "different-model":
+        earlier = ready_local_runtime(TEST_ACTIVE_MODEL_ID)
+    else:
+        target = replace(target, activation_id=42)
+        if stale == "previous-activation":
+            coordinator.begin_loading(replace(target, activation_id=41))
+        earlier = ready_local_runtime(
+            target.model_id, activation_id=41 if stale == "previous-activation" else 0
         )
-    )
-
+    coordinator.begin_loading(target)
+    count = len(published)
+    assert not coordinator.accept_worker_snapshot(earlier)
+    assert len(published) == count
     assert coordinator.current.phase is AssistantRuntimePhase.LOADING
-    assert coordinator.current.activation_id == 42
-    assert coordinator.expected_activation_id == 42
-
-    accepted_terminal = coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode=spec.backend_mode,
-            model_id=spec.model_id,
-            activation_id=42,
-        )
+    assert coordinator.current.model_id == target.model_id
+    assert coordinator.current.activation_id == target.activation_id
+    if target.activation_id:
+        assert coordinator.expected_activation_id == target.activation_id
+    assert coordinator.accept_worker_snapshot(
+        ready_local_runtime(target.model_id, activation_id=target.activation_id)
     )
-
-    assert accepted_terminal is True
     assert coordinator.current.phase is AssistantRuntimePhase.READY
+    assert coordinator.current.model_id == target.model_id
+    assert coordinator.current.requested_model_id == target.model_id
+    assert coordinator.current.selection_outcome is target.outcome
     assert coordinator.expected_activation_id is None
 
 
@@ -185,15 +147,7 @@ def test_failed_switch_retires_runtime_when_worker_reports_it_unloaded() -> None
     coordinator = AssistantRuntimeCoordinator(published.append)
     active = _launch_spec(TEST_ACTIVE_MODEL_ID)
     target = _launch_spec(TEST_TARGET_MODEL_ID)
-    coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode=active.backend_mode,
-            model_id=active.model_id,
-        )
-    )
-
+    coordinator.accept_worker_snapshot(ready_local_runtime(active.model_id))
     coordinator.begin_loading(replace(target, activation_id=73))
     accepted = coordinator.accept_worker_snapshot(
         AssistantRuntimeSnapshot(
@@ -219,28 +173,6 @@ def test_failed_switch_retires_runtime_when_worker_reports_it_unloaded() -> None
     assert coordinator.expected_activation_id is None
     assert coordinator.restore_active_runtime() is False
     assert coordinator.owns_local_runtime is False
-
-
-def test_runtime_coordinator_rejects_untagged_terminal_during_tagged_activation() -> (
-    None
-):
-    published: list[AssistantRuntimeSnapshot] = []
-    coordinator = AssistantRuntimeCoordinator(published.append)
-    spec = _launch_spec(TEST_ACTIVE_MODEL_ID)
-
-    coordinator.begin_loading(replace(spec, activation_id=42))
-    accepted = coordinator.accept_worker_snapshot(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode=spec.backend_mode,
-            model_id=spec.model_id,
-        )
-    )
-
-    assert accepted is False
-    assert coordinator.current.phase is AssistantRuntimePhase.LOADING
-    assert coordinator.expected_activation_id == 42
 
 
 def test_runtime_coordinator_timeout_cannot_fail_a_newer_activation() -> None:

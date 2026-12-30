@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
 from itertools import pairwise
 from math import ceil
 from pathlib import Path
@@ -25,6 +24,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.validation.capture_artifacts import (
+    artist_bounds,
+    qt_action_text,
+    qt_control_text,
+    qt_pixel_bounds,
+    qt_widget_rect,
+)
 from scripts.validation.human_like_walkthrough.contract import (
     MIN_CHAT_COMPOSER_CLEARANCE_PX,
 )
@@ -40,30 +46,21 @@ from XBrainLab.ui.chat.message_bubble import MessageBubble
 _TOLERANCE_PX = 2
 
 
-@dataclass(frozen=True)
-class VisibleMessage:
-    """A user-visible chat bubble captured from ChatPanel."""
+def visible_message_bubbles(panel: Any) -> list[MessageBubble]:
+    """Keep visible bubbles in layout order, including those without text."""
+    return [
+        bubble
+        for bubble in panel.transcript_view.message_bubbles()
+        if bubble.isVisible()
+    ]
 
-    sender: str
-    text: str
 
-
-def collect_visible_messages(panel: Any) -> list[VisibleMessage]:
-    """Collect visible chat bubbles in display order."""
-    messages: list[VisibleMessage] = []
-    for widget in panel.transcript_view.message_bubbles():
-        if not widget.isVisible():
-            continue
-        text = widget.get_text().strip()
-        if not text:
-            continue
-        messages.append(
-            VisibleMessage(
-                sender="user" if widget.is_user else "assistant",
-                text=text,
-            )
-        )
-    return messages
+def _visible_message_texts(panel: Any) -> list[str]:
+    return [
+        text
+        for bubble in visible_message_bubbles(panel)
+        if (text := bubble.get_text().strip())
+    ]
 
 
 def chat_panel_geometry(widget: QWidget) -> dict[str, Any]:
@@ -135,10 +132,6 @@ def assistant_main_window_handoff_evidence(
     }
 
 
-def _widget_rect_in(parent: QWidget, child: QWidget) -> QRect:
-    return QRect(child.mapTo(parent, QPoint(0, 0)), child.size())
-
-
 def _rect_inside(parent: QWidget, rect: QRect) -> bool:
     margin = _TOLERANCE_PX
     return parent.rect().adjusted(-margin, -margin, margin, margin).contains(rect)
@@ -147,6 +140,45 @@ def _rect_inside(parent: QWidget, rect: QRect) -> bool:
 def _rects_overlap(first: QRect, second: QRect) -> bool:
     intersection = first.intersected(second)
     return min(intersection.width(), intersection.height()) > _TOLERANCE_PX
+
+
+def _navigation_evidence(window: Any) -> dict[str, Any]:
+    """Measure the navigation controls in the active main window layout."""
+    visible_nav_buttons = [
+        button
+        for button in getattr(window, "nav_btns", [])
+        if isinstance(button, QAbstractButton) and button.isVisible()
+    ]
+    compact = getattr(window, "compact_nav_combo", None)
+    if compact is None or not isinstance(compact, QComboBox) or not compact.isVisible():
+        compact = None
+    text = qt_control_text(compact) if compact is not None else ""
+    nav_outside_window = [
+        qt_control_text(button)
+        for button in visible_nav_buttons
+        if not _rect_inside(window, qt_widget_rect(window, button))
+    ]
+    nav_text_overflow = [
+        qt_control_text(button)
+        for button in visible_nav_buttons
+        if button.fontMetrics().horizontalAdvance(button.text()) + 20
+        > button.contentsRect().width() + 2
+    ]
+    return {
+        "main_navigation_visible_count": len(visible_nav_buttons),
+        "main_navigation_outside_window": nav_outside_window,
+        "main_navigation_text_overflow": nav_text_overflow,
+        "compact_navigation_visible": compact is not None,
+        "compact_navigation_text": text,
+        "compact_navigation_inside_window": compact is None
+        or _rect_inside(window, qt_widget_rect(window, compact)),
+        "compact_navigation_text_fits": compact is None
+        or bool(
+            text
+            and compact.fontMetrics().horizontalAdvance(text) + 36
+            <= compact.contentsRect().width() + 2
+        ),
+    }
 
 
 def assistant_main_window_evidence(
@@ -170,17 +202,10 @@ def assistant_main_window_evidence(
     widgets = {
         key: item for key, item in candidates.items() if isinstance(item, QWidget)
     }
-    visible_nav_buttons = [
-        button
-        for button in getattr(window, "nav_btns", [])
-        if isinstance(button, QAbstractButton) and button.isVisible()
-    ]
-    compact = getattr(window, "compact_nav_combo", None)
-    compact_nav_widget = compact if isinstance(compact, QComboBox) else None
     if dock_state is None:
         dock_state = assistant_dock_evidence(dock, panel)
     rects = {
-        name: _widget_rect_in(window, widget)
+        name: qt_widget_rect(window, widget)
         for name, widget in widgets.items()
         if widget.isVisible()
     }
@@ -200,51 +225,7 @@ def assistant_main_window_evidence(
         and _rects_overlap(rects[first], rects[second])
     ]
 
-    composer_visible = "composer" in rects and "input" in rects
-    action_visible = "primary_action" in rects
-    composer_inside_dock = "composer" in widgets and _widget_inside(
-        dock, widgets["composer"]
-    )
-    action_inside_dock = "primary_action" in widgets and _widget_inside(
-        dock, widgets["primary_action"]
-    )
     primary_action = widgets.get("primary_action")
-    main_content_visible = "main_content" in rects
-    main_content_inside_window = (
-        main_content_visible and "main_content" not in out_of_window
-    )
-    if compact_nav_widget is not None and compact_nav_widget.isVisible():
-        compact_nav_visible = True
-        compact_nav_text = " ".join(str(compact_nav_widget.currentText() or "").split())
-        compact_nav_inside_window = _rect_inside(
-            window,
-            _widget_rect_in(window, compact_nav_widget),
-        )
-        compact_nav_text_fits = bool(
-            compact_nav_text
-            and compact_nav_widget.fontMetrics().horizontalAdvance(compact_nav_text)
-            + 36
-            <= compact_nav_widget.contentsRect().width() + 2
-        )
-    else:
-        compact_nav_visible = False
-        compact_nav_text = ""
-        compact_nav_inside_window = True
-        compact_nav_text_fits = True
-    nav_outside_window = [
-        " ".join(str(button.text() or "").split())
-        for button in visible_nav_buttons
-        if not _rect_inside(window, _widget_rect_in(window, button))
-    ]
-    nav_text_overflow = [
-        " ".join(str(button.text() or "").split())
-        for button in visible_nav_buttons
-        if button.fontMetrics().horizontalAdvance(button.text()) + 20
-        > button.contentsRect().width() + 2
-    ]
-    dock_is_floating = bool(getattr(dock, "isFloating", lambda: False)())
-    title_text = str(dock_state.get("title_text") or "")
-    title_text_fits = bool(dock_state.get("title_text_fits"))
     evidence = {
         "capture_target": "full_main_window",
         "state": state,
@@ -252,31 +233,28 @@ def assistant_main_window_evidence(
         "window_width": int(window.width()),
         "window_height": int(window.height()),
         "dock_visible": bool(dock.isVisible()),
-        "dock_floating": dock_is_floating,
+        "dock_floating": bool(getattr(dock, "isFloating", lambda: False)()),
         "dock_inside_window": "dock" not in out_of_window,
-        "title_text": title_text,
-        "title_text_fits": title_text_fits,
-        "composer_visible": composer_visible,
+        "title_text": str(dock_state.get("title_text") or ""),
+        "title_text_fits": bool(dock_state.get("title_text_fits")),
+        "composer_visible": "composer" in rects and "input" in rects,
         "composer_inside_window": "composer" not in out_of_window,
-        "composer_inside_dock": composer_inside_dock,
+        "composer_inside_dock": "composer" in widgets
+        and _widget_inside(dock, widgets["composer"]),
         "primary_action_text": (
             str(primary_action.text() or "")
             if primary_action is not None
             and isinstance(primary_action, QAbstractButton)
             else ""
         ),
-        "primary_action_visible": action_visible,
+        "primary_action_visible": "primary_action" in rects,
         "primary_action_inside_window": "primary_action" not in out_of_window,
-        "primary_action_inside_dock": action_inside_dock,
-        "main_content_visible": main_content_visible,
-        "main_content_inside_window": main_content_inside_window,
-        "main_navigation_visible_count": len(visible_nav_buttons),
-        "main_navigation_outside_window": nav_outside_window,
-        "main_navigation_text_overflow": nav_text_overflow,
-        "compact_navigation_visible": compact_nav_visible,
-        "compact_navigation_text": compact_nav_text,
-        "compact_navigation_inside_window": compact_nav_inside_window,
-        "compact_navigation_text_fits": compact_nav_text_fits,
+        "primary_action_inside_dock": primary_action is not None
+        and _widget_inside(dock, primary_action),
+        "main_content_visible": "main_content" in rects,
+        "main_content_inside_window": "main_content" in rects
+        and "main_content" not in out_of_window,
+        **_navigation_evidence(window),
         "out_of_window_widgets": out_of_window,
         "overlapping_widgets": overlaps,
     }
@@ -405,6 +383,40 @@ def _evaluation_scroll_reachability(
     }
 
 
+def _matrix_labels(figure, renderer) -> Iterator[dict[str, Any]]:
+    matrix = next(
+        (axis for axis in figure.axes if "confusion" in str(axis.get_title()).lower()),
+        figure.axes[0],
+    )
+    for role, labels in (
+        ("x_tick", matrix.get_xticklabels()),
+        ("y_tick", matrix.get_yticklabels()),
+        ("x_axis", (matrix.xaxis.label,)),
+        ("y_axis", (matrix.yaxis.label,)),
+        ("title", (matrix.title,)),
+    ):
+        for label in labels:
+            text = " ".join(str(label.get_text() or "").split())
+            if not text or not label.get_visible():
+                continue
+            bounds = label.get_window_extent(renderer=renderer)
+            x, y = label.get_transform().transform(label.get_position())
+            yield {
+                "text": text,
+                "role": role,
+                **artist_bounds(
+                    bounds,
+                    figure.bbox.width,
+                    figure.bbox.height,
+                    tolerance=0,
+                    precision=2,
+                ),
+                "anchor_x": round(float(x), 2),
+                "anchor_y": round(float(y), 2),
+                "rotation": round(float(label.get_rotation()), 2),
+            }
+
+
 def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
     """Measure responsive layout and all confusion-matrix decorations."""
     panel = getattr(window, "evaluation_panel", None)
@@ -420,16 +432,7 @@ def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
         }
 
     canvas.draw()
-    renderer = canvas.get_renderer()
-    matrix_axes = next(
-        (
-            axes
-            for axes in figure.axes
-            if "confusion" in str(axes.get_title() or "").lower()
-        ),
-        figure.axes[0] if figure.axes else None,
-    )
-    if matrix_axes is None:
+    if not figure.axes:
         return {
             "available": False,
             "fully_visible": False,
@@ -437,60 +440,26 @@ def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
             "labels": [],
         }
 
+    renderer = canvas.get_renderer()
     figure_width = float(figure.bbox.width)
     figure_height = float(figure.bbox.height)
-    rows: list[dict[str, Any]] = []
-
-    def record_label(label: Any, role: str) -> None:
-        text = " ".join(str(label.get_text() or "").split())
-        if not text or not label.get_visible():
-            return
-        bounds = label.get_window_extent(renderer=renderer)
-        anchor = label.get_transform().transform(label.get_position())
-        clipped = bool(
-            bounds.x0 < 0
-            or bounds.y0 < 0
-            or bounds.x1 > figure_width
-            or bounds.y1 > figure_height
-        )
-        rows.append(
-            {
-                "text": text,
-                "role": role,
-                "x0": round(float(bounds.x0), 2),
-                "x1": round(float(bounds.x1), 2),
-                "y0": round(float(bounds.y0), 2),
-                "y1": round(float(bounds.y1), 2),
-                "anchor_x": round(float(anchor[0]), 2),
-                "anchor_y": round(float(anchor[1]), 2),
-                "rotation": round(float(label.get_rotation()), 2),
-                "clipped": clipped,
-            }
-        )
-
-    for label in matrix_axes.get_xticklabels():
-        record_label(label, "x_tick")
-    for label in matrix_axes.get_yticklabels():
-        record_label(label, "y_tick")
-    record_label(matrix_axes.xaxis.label, "x_axis")
-    record_label(matrix_axes.yaxis.label, "y_axis")
-    record_label(matrix_axes.title, "title")
-
+    rows = list(_matrix_labels(figure, renderer))
     x_tick_rows = sorted(
         (row for row in rows if row["role"] == "x_tick"),
         key=lambda row: float(row["x0"]),
     )
     overlapping_x_ticks = _overlapping_x_tick_labels(x_tick_rows)
-    axes_outside_figure = []
-    for index, axes in enumerate(figure.axes):
-        bounds = axes.get_window_extent(renderer=renderer)
-        if (
-            bounds.x0 < -1
-            or bounds.y0 < -1
-            or bounds.x1 > figure_width + 1
-            or bounds.y1 > figure_height + 1
-        ):
-            axes_outside_figure.append(index)
+    axes_outside_figure = [
+        index
+        for index, axis in enumerate(figure.axes)
+        if artist_bounds(
+            axis.get_window_extent(renderer=renderer),
+            figure_width,
+            figure_height,
+            tolerance=1,
+            precision=2,
+        )["clipped"]
+    ]
 
     chart_tabs = getattr(panel, "chart_tabs", None)
     charts_container = getattr(panel, "charts_container", None)
@@ -509,13 +478,9 @@ def evaluation_plot_readability_evidence(window: Any) -> dict[str, Any]:
     content_readable = (
         bool(rows)
         and canvas_size_ok
-        and not (
-            clipped_labels
-            or overlapping_x_ticks
-            or axes_outside_figure
-            or not responsive_layout_ok
-            or not aggregate_info["fully_readable"]
-        )
+        and responsive_layout_ok
+        and aggregate_info["fully_readable"]
+        and not (clipped_labels or overlapping_x_ticks or axes_outside_figure)
     )
     # Figure bounds include content outside the visible scroll viewport. A
     # complete offscreen canvas is not proof of a complete screenshot.
@@ -709,7 +674,7 @@ def assistant_notice_evidence(panel: Any) -> dict[str, Any]:
             visible = bool(runtime_state.isVisible() and text)
             source = "inline_runtime"
     transcript = [
-        " ".join(message.text.split()) for message in collect_visible_messages(panel)
+        " ".join(message.split()) for message in _visible_message_texts(panel)
     ]
     duplicate = bool(
         visible
@@ -734,9 +699,7 @@ def assistant_notice_evidence(panel: Any) -> dict[str, Any]:
 
 def assistant_error_evidence(panel: Any) -> dict[str, Any]:
     """Prove a raw traceback reached the manager but not the transcript."""
-    messages = [message.text for message in collect_visible_messages(panel)]
-    visible = "\n".join(messages)
-    normalized = visible.casefold()
+    normalized = "\n".join(_visible_message_texts(panel)).casefold()
     return {
         "raw_error_injected": True,
         "raw_error_visible": "traceback" in normalized,
@@ -829,17 +792,15 @@ def icon_only_control_contrast_evidence(
     control: QToolButton,
 ) -> dict[str, Any]:
     """Measure whether an icon-only control paints visible icon detail."""
-    if control.toolButtonStyle() is not Qt.ToolButtonStyle.ToolButtonIconOnly:
+    applicable = control.toolButtonStyle() is Qt.ToolButtonStyle.ToolButtonIconOnly
+    if (
+        not applicable
+        or control.icon().isNull()
+        or not control.accessibleName().strip()
+    ):
         return {
-            "passed": True,
-            "applicable": False,
-            "luminance_span": 0,
-            "luminance_stddev": 0.0,
-        }
-    if control.icon().isNull() or not control.accessibleName().strip():
-        return {
-            "passed": False,
-            "applicable": True,
+            "passed": not applicable,
+            "applicable": applicable,
             "luminance_span": 0,
             "luminance_stddev": 0.0,
         }
@@ -851,13 +812,10 @@ def icon_only_control_contrast_evidence(
     local_y = max((control.height() - icon_height) // 2, 0)
     origin = control.mapTo(root, QPoint(local_x, local_y))
     with open_frame(screenshot) as captured:
-        scale_x = captured.width / max(root.width(), 1)
-        scale_y = captured.height / max(root.height(), 1)
-        left = round(origin.x() * scale_x)
-        top = round(origin.y() * scale_y)
-        right = round((origin.x() + icon_width) * scale_x)
-        bottom = round((origin.y() + icon_height) * scale_y)
-        crop = captured.crop((left, top, right, bottom)).convert("L")
+        icon_rect = QRect(origin.x(), origin.y(), icon_width, icon_height)
+        bounds = qt_pixel_bounds(captured, root, icon_rect)
+        left, top, right, bottom = bounds
+        crop = captured.crop(bounds).convert("L")
         occupied_bins = [value for value, count in enumerate(crop.histogram()) if count]
         low = occupied_bins[0] if occupied_bins else 0
         high = occupied_bins[-1] if occupied_bins else 0
@@ -1016,7 +974,7 @@ def assistant_dock_evidence(dock: QWidget, panel: Any) -> dict[str, Any]:
                 overflowing.append(f"title_bar/{name}")
         title_label = title_bar.findChild(QLabel, "AssistantDockTitle")
         if title_label is not None:
-            title_text = " ".join(str(title_label.text() or "").split())
+            title_text = qt_control_text(title_label)
             required_width = title_label.fontMetrics().horizontalAdvance(title_text)
             title_text_fits = bool(
                 title_text and required_width <= title_label.contentsRect().width() + 1
@@ -1035,7 +993,6 @@ def assistant_dock_evidence(dock: QWidget, panel: Any) -> dict[str, Any]:
     transcript_messages = (
         chat_content.findChildren(MessageBubble) if chat_content is not None else []
     )
-    visible_messages = collect_visible_messages(panel)
     panel_origin = panel.mapTo(dock, QPoint(0, 0))
     dock_content = dock.contentsRect()
     panel_left_gap = panel_origin.x() - dock_content.x()
@@ -1067,7 +1024,7 @@ def assistant_dock_evidence(dock: QWidget, panel: Any) -> dict[str, Any]:
             empty_state is not None and empty_state.isVisible()
         ),
         "transcript_message_count": len(transcript_messages),
-        "visible_message_count": len(visible_messages),
+        "visible_message_count": len(_visible_message_texts(panel)),
         "composer_placeholder": placeholder,
         "runtime_state": {
             "visible": runtime_visible,
@@ -1251,23 +1208,12 @@ def assistant_runtime_evidence(panel: Any) -> dict[str, Any]:
         "setup_action_visible": setup_action.isVisible(),
         "setup_action_enabled": setup_action.isEnabled(),
         "setup_action_text": setup_action.text(),
-        "setup_action_semantic_text": _semantic_action_text(setup_action),
+        "setup_action_semantic_text": qt_action_text(setup_action),
         "retry_action_visible": retry_action.isVisible(),
         "retry_action_enabled": retry_action.isEnabled(),
         "retry_action_text": retry_action.text(),
-        "retry_action_semantic_text": _semantic_action_text(retry_action),
+        "retry_action_semantic_text": qt_action_text(retry_action),
     }
-
-
-def _semantic_action_text(button: QAbstractButton) -> str:
-    """Read stable action identity without depending on native text elision."""
-    accessible_name = " ".join(button.accessibleName().split())
-    if accessible_name:
-        return accessible_name
-    full_label = button.property("assistantFullLabel")
-    if isinstance(full_label, str) and full_label.strip():
-        return " ".join(full_label.split())
-    return " ".join(button.text().split())
 
 
 def assistant_restored_state(

@@ -3,7 +3,6 @@
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import ClassVar, cast
 
@@ -249,26 +248,14 @@ class Saliency3DEngine:
             )
         # Training records usually store saliency by class index, while EEG files
         # often keep original event codes such as 769/770. Resolve both shapes.
-        saliency_store = render_data.saliency_by_class
-        label_key = self._resolve_saliency_label_key(
-            saliency_store,
-            render_data,
-            selected_event_name,
-            class_items=render_data.class_map,
+        label_key = self._resolve_saliency_label_key(render_data, selected_event_name)
+        saliency = mean_saliency_over_trials(
+            render_data.saliency_by_class[label_key], absolute=absolute
         )
-        saliency_raw = np.asarray(saliency_store[label_key])
-        if not has_saliency_data(saliency_raw):
-            raise KeyError(
-                "No saliency samples are available for EEG event "
-                f"{selected_event_name!r}. Select another trained class or "
-                "regenerate saliency after training.",
-            )
-        saliency = mean_saliency_over_trials(saliency_raw, absolute=absolute)
 
-        ch_pos = render_data.get_montage_position()
-        electrode = render_data.get_channel_names()
-
-        if ch_pos is None or len(ch_pos) == 0:
+        ch_pos = render_data.channel_positions
+        electrode = render_data.channel_names
+        if not ch_pos:
             raise ValueError("No montage positions found. Please set a montage first.")
         if saliency.ndim != 2:
             raise ValueError(
@@ -289,9 +276,11 @@ class Saliency3DEngine:
                 f"{details}. Set a matching montage or recompute saliency."
             )
 
-        time_axis_seconds = self._build_time_axis_seconds(
-            render_data,
-            sample_count=int(saliency.shape[1]),
+        sample_count = saliency.shape[1]
+        if sample_count < 1:
+            raise ValueError("3D saliency requires at least one time sample.")
+        time_axis_seconds = (
+            render_data.tmin + np.arange(sample_count, dtype=float) / render_data.sfreq
         )
 
         cmap_name, color_min, color_max = saliency_color_scale(
@@ -301,10 +290,7 @@ class Saliency3DEngine:
             normalized=render_data.normalized,
         )
 
-        # get electrode pos in 3d
-        pos_on_3d = []
-        # trans Cz to [0, 0, 0]
-        # Note: These values are tuned for the specific head model
+        # Translate Cz to the origin of the local head mesh.
         if self.model_error:
             raise RuntimeError(self.model_error)
         if self.head_mesh is None:
@@ -319,16 +305,8 @@ class Saliency3DEngine:
             dtype=float,
         )
 
-        for position in ch_pos:
-            center = self._translated_channel_position(position, trans)
-            if center[1] > 0:
-                center[2] += 0.007
-            pos_on_3d.append(center)
-
-        if not pos_on_3d:
-            raise ValueError("Failed to map any channels to 3D positions.")
-
-        channels = np.asarray(pos_on_3d)
+        channels = np.asarray(ch_pos, dtype=float) + trans
+        channels[channels[:, 1] > 0, 2] += 0.007
 
         if self.head_mesh is None or self.brain_mesh is None:
             raise RuntimeError("Meshes not loaded")
@@ -350,22 +328,6 @@ class Saliency3DEngine:
         self.saliency_cap = cap
         self._prepared_interpolation = interpolation
         return saliency.shape[0]
-
-    @staticmethod
-    def _build_time_axis_seconds(epoch_data, *, sample_count: int) -> np.ndarray:
-        """Build the epoch-relative seconds axis represented by saliency samples."""
-        if sample_count < 1:
-            raise ValueError("3D saliency requires at least one time sample.")
-        model_args = epoch_data.get_model_args()
-        sfreq = float(model_args["sfreq"])
-        if not np.isfinite(sfreq) or sfreq <= 0:
-            raise ValueError(
-                "Sampling frequency must be finite and positive for 3D saliency."
-            )
-        epoch_start = float(getattr(epoch_data, "tmin", 0.0))
-        if not np.isfinite(epoch_start):
-            raise ValueError("Epoch start time must be finite for 3D saliency.")
-        return epoch_start + np.arange(sample_count, dtype=float) / sfreq
 
     @property
     def time_range_seconds(self) -> tuple[float, float]:
@@ -406,27 +368,11 @@ class Saliency3DEngine:
         return insertion_index
 
     @staticmethod
-    def _translated_channel_position(position, translation):
-        """Return a numeric channel position after applying 3-D translation."""
-        return np.asarray(position, dtype=float) + np.asarray(translation, dtype=float)
-
-    @staticmethod
-    def _resolve_saliency_label_key(
-        saliency_store,
-        epoch_data,
-        selected_event_name,
-        *,
-        class_items=None,
-    ):
-        """Map an EEG event name/code to the saliency key used by training results."""
-        event_id = getattr(epoch_data, "event_id", {}) or {}
-        event_value = event_id.get(selected_event_name)
-        label_items = (
-            list(class_items)
-            if class_items is not None
-            else [(value, name) for name, value in event_id.items()]
-        )
-        identities = resolve_saliency_class_identities(saliency_store, label_items)
+    def _resolve_saliency_label_key(data: SaliencyRenderData, selected_event_name: str):
+        """Resolve original EEG event codes against the published class order."""
+        saliency_store = data.saliency_by_class
+        event_value = data.event_ids.get(selected_event_name)
+        identities = resolve_saliency_class_identities(saliency_store, data.class_map)
         matches = [
             identity
             for identity in identities
@@ -451,7 +397,7 @@ class Saliency3DEngine:
                 "this class."
             )
 
-        available = ", ".join(map(str, Saliency3DEngine._saliency_keys(saliency_store)))
+        available = ", ".join(map(str, saliency_store))
         raise KeyError(
             "Cannot map EEG event "
             f"{selected_event_name!r} "
@@ -470,15 +416,6 @@ class Saliency3DEngine:
         if selected_event_code is not None:
             return str(identity.event_code) == str(selected_event_code)
         return str(identity.saliency_key) == str(selected_event_name)
-
-    @staticmethod
-    def _saliency_keys(saliency_store) -> list[object]:
-        if isinstance(saliency_store, Mapping):
-            return list(saliency_store)
-        try:
-            return list(range(len(saliency_store)))
-        except TypeError:
-            return []
 
     def update_scalars(self, sample_index):
         """Interpolate a clamped time sample using the current cap geometry."""

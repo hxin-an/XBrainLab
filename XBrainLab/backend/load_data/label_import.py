@@ -11,6 +11,7 @@ from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
 from XBrainLab.backend.exceptions import (
     AtomicLabelApplyError,
+    AtomicLabelFailurePhase,
     AtomicLabelRollbackFailure,
     AtomicLabelStateUnknownError,
 )
@@ -110,7 +111,9 @@ class LabelImportService:
             for target, working in staged:
                 self._replace_raw_label_state(target, working)
         except Exception as exc:
-            phase = "commit" if snapshots is not None else "preparation"
+            phase: AtomicLabelFailurePhase = (
+                "commit" if snapshots is not None else "preparation"
+            )
             if snapshots is not None:
                 failures = self._rollback_label_states(snapshots)
                 if failures:
@@ -216,10 +219,7 @@ class LabelImportService:
 
         loader = EventLoader(data)
         loader.label_list = list(labels)
-        if is_timestamp_mode:
-            loader.create_event(mapping)
-        else:
-            loader.create_event(mapping, selected_event_ids=selected_ids)
+        loader.create_event(mapping, selected_event_ids=selected_ids)
 
         mark_gdf_rejected_trials(data)
         loader.apply()
@@ -251,15 +251,13 @@ class LabelImportService:
             key=lambda value: (value.casefold(), value),
         ):
             display_by_target.setdefault(display_value.casefold(), display_value)
-        normalized_targets = list(display_by_target)
         matches_by_target: dict[str, set[int]] = {
-            target: set() for target in normalized_targets
+            target: set() for target in display_by_target
         }
         for name, event_id in event_id_map.items():
-            aliases = _event_selection_aliases(name, event_id)
-            for target in normalized_targets:
-                if target in aliases:
-                    matches_by_target[target].add(event_id)
+            for alias in _event_selection_aliases(name, event_id):
+                if alias in matches_by_target:
+                    matches_by_target[alias].add(event_id)
 
         missing = [
             target for target, event_ids in matches_by_target.items() if not event_ids
@@ -285,11 +283,9 @@ class LabelImportService:
 
 
 def _event_selection_aliases(name: str, event_id: int) -> set[str]:
-    text = " ".join(str(name or "").strip().split())
-    aliases = {text.casefold(), str(event_id).casefold()}
-    if not text:
-        return aliases
+    text = " ".join(str(name or "").split())
     normalized = text.casefold()
+    aliases = {normalized, str(event_id).casefold()}
     if normalized.startswith(
         (
             "stimulus/s",
@@ -301,5 +297,5 @@ def _event_selection_aliases(name: str, event_id: int) -> set[str]:
     ):
         match = re.search(r"\b\d+\b", text)
         if match:
-            aliases.add(str(int(match.group(0))).casefold())
+            aliases.add(str(int(match.group(0))))
     return aliases

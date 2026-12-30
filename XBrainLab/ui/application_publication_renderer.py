@@ -259,6 +259,7 @@ class DesktopApplicationPublicationRenderer(QObject):
         self._render_failures = 0
         self._paused_for_shutdown = False
         self._disposed = False
+        self._render_in_progress = False
         self._delivery_owner = object()
         self._last_acknowledged_revision = 0
         self._retry_timer = QTimer(self)
@@ -324,22 +325,33 @@ class DesktopApplicationPublicationRenderer(QObject):
 
     def _attempt_pending_render(self) -> bool:
         """Acknowledge only after every materialized desktop surface rendered."""
-        if self._disposed or self._paused_for_shutdown:
+        if self._disposed or self._paused_for_shutdown or self._render_in_progress:
             return False
         publication = self._pending_publication
         if publication is None:
             return True
+        self._render_in_progress = True
         try:
             render_status = _render_status(
                 self._render_publication(publication),
                 none_status=ObserverDeliveryStatus.DEFERRED,
             )
         except Exception:
+            if self._disposed or self._paused_for_shutdown:
+                return False
             self._schedule_retry()
             self._record_render_failure(
                 publication,
                 render_exception=True,
             )
+            return False
+        finally:
+            self._render_in_progress = False
+        if self._disposed or self._paused_for_shutdown:
+            return False
+        # Inline widget updates may synchronously publish a newer revision.
+        if self._pending_publication is not publication:
+            self._retry_timer.start(0)
             return False
         if render_status is not ObserverDeliveryStatus.DELIVERED:
             self._schedule_retry()
@@ -350,9 +362,7 @@ class DesktopApplicationPublicationRenderer(QObject):
                 )
             return False
         try:
-            pending = self._pending_publication
-            if pending is None or pending.revision <= publication.revision:
-                self._pending_publication = None
+            self._pending_publication = None
             acknowledged = self._service.acknowledge_view_publication_delivery(
                 publication.revision,
                 owner=self._delivery_owner,

@@ -44,17 +44,6 @@ _CROSS_ATTEMPT_IDENTITY_FIELDS = tuple(
 )
 
 
-def _git_output(*args: str, root: Path) -> str:
-    completed = subprocess.run(  # noqa: S603 - fixed git query, no shell
-        ("git", *args),
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return completed.stdout.strip()
-
-
 def _event_pull_request_shas(event_path: str) -> tuple[str, str]:
     if not event_path:
         return "", ""
@@ -81,28 +70,27 @@ def build_ci_source_provenance(
         environ.get("GITHUB_EVENT_PATH", "").strip()
     )
     expected_head = pr_head if event_name == "pull_request" else github_sha
-    checked_head = _git_output("rev-parse", "HEAD", root=root)
-    checked_tree = _git_output("rev-parse", "HEAD^{tree}", root=root)
+    # Resolve one commit once. A branch move between queries must never pair an
+    # old head with a new tree.
+    checked_head, checked_tree = subprocess.run(
+        ("git", "show", "-s", "--no-show-signature", "--format=%H%n%T", "HEAD"),
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
 
     if not job_key.strip():
         raise ValueError("CI source provenance requires a non-empty job key.")
     if not expected_head:
         raise ValueError("CI source provenance cannot determine the expected head SHA.")
-    for label, value in (
-        ("github SHA", github_sha),
-        ("expected head SHA", expected_head),
-        ("checked-out head SHA", checked_head),
-        ("checked-out tree SHA", checked_tree),
-    ):
-        if _GIT_OBJECT_RE.fullmatch(value) is None:
-            raise ValueError(f"CI source provenance {label} is not a Git SHA.")
     if checked_head != expected_head:
         raise ValueError(
             "CI checkout does not match the expected event head "
             f"({checked_head} != {expected_head})."
         )
 
-    return {
+    payload = {
         "schema": CI_SOURCE_PROVENANCE_SCHEMA,
         "job_key": job_key.strip(),
         "event_name": event_name,
@@ -120,6 +108,9 @@ def build_ci_source_provenance(
         "checked_out_head_sha": checked_head,
         "checked_out_tree_sha": checked_tree,
     }
+    if failure := _source_identity_error(payload):
+        raise ValueError(failure)
+    return payload
 
 
 def validate_ci_source_provenance(
@@ -156,6 +147,8 @@ def _source_identity_error(payload: Mapping[str, Any]) -> str | None:
             return f"CI source provenance field {field!r} is malformed."
     if re.fullmatch(r"[1-9][0-9]*", payload["run_attempt"]) is None:
         return "CI source provenance run attempt is invalid."
+    if not payload["github_sha"]:
+        return "CI source provenance GitHub SHA is missing."
     if not payload["expected_head_sha"]:
         return "CI source provenance expected head is missing."
     for field in _SHA_FIELDS:
@@ -171,6 +164,8 @@ def _source_identity_error(payload: Mapping[str, Any]) -> str | None:
             return "CI pull-request provenance head is inconsistent."
         if not payload["pull_request_base_sha"]:
             return "CI pull-request provenance base is missing."
+    elif payload["github_sha"] != payload["expected_head_sha"]:
+        return "CI source provenance event head is inconsistent."
     return None
 
 
@@ -186,16 +181,9 @@ def verify_linux_source_provenance(
     expected_directories = {
         f"{LINUX_PROVENANCE_ARTIFACT_PREFIX}{job_key}" for job_key in expected_job_keys
     }
-    actual_directories = (
-        {path.name for path in root.iterdir() if path.is_dir()}
-        if root.is_dir()
-        else set()
-    )
-    root_files = (
-        {path.name for path in root.iterdir() if path.is_file()}
-        if root.is_dir()
-        else set()
-    )
+    entries = list(root.iterdir()) if root.is_dir() else []
+    actual_directories = {path.name for path in entries if path.is_dir()}
+    root_files = {path.name for path in entries} - actual_directories
     failures: list[str] = []
     if actual_directories != expected_directories or root_files:
         failures.append(
@@ -218,15 +206,11 @@ def verify_linux_source_provenance(
     for job_key in expected_job_keys:
         artifact_dir = root / f"{LINUX_PROVENANCE_ARTIFACT_PREFIX}{job_key}"
         expected_file = artifact_dir / f"{LINUX_PROVENANCE_PREFIX}{job_key}.json"
-        contained_files = (
-            {
-                path.relative_to(artifact_dir).as_posix()
-                for path in artifact_dir.rglob("*")
-                if path.is_file()
-            }
-            if artifact_dir.is_dir()
-            else set()
-        )
+        contained_files = {
+            path.relative_to(artifact_dir).as_posix()
+            for path in artifact_dir.rglob("*")
+            if path.is_file()
+        }
         if contained_files != {expected_file.name}:
             failures.append(
                 f"{job_key}: provenance artifact contents differ "

@@ -8,12 +8,8 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QScrollArea, QVBoxLayout, QWidget
 
 from tests.unit.ui.button_pixels import assert_result_popup
+from tests.unit.ui.evaluation_results import EvaluationResults, detached_render
 from tests.unit.ui.panel_support import table_item
-from tests.unit.ui.test_evaluation_panel_redesign import (
-    _detached_render,
-    _evaluation_panel,
-    _install_evaluation_read_side,
-)
 from XBrainLab.backend.application import EvaluationPlanIdentity
 from XBrainLab.ui.panels.evaluation.panel import EvaluationPanel
 
@@ -32,13 +28,13 @@ def panel_parent(qtbot):
 
 
 def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
-    qtbot, motor_imagery_names, monkeypatch, panel_parent
+    qtbot, motor_imagery_names, panel_parent
 ):
-    runtime = _install_evaluation_read_side(monkeypatch, second_run_finished=True)
+    runtime = EvaluationResults(second_run_finished=True)
     names = motor_imagery_names
 
     def render(request):
-        result = _detached_render(request)
+        result = detached_render(request)
         return replace(
             result,
             data=replace(
@@ -53,9 +49,9 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
             ),
         )
 
-    monkeypatch.setattr(runtime.evaluation_render, "render", render)
+    runtime.render = render
     parent = panel_parent
-    panel = _evaluation_panel(runtime, parent)
+    panel = runtime.panel(parent)
     layout = QVBoxLayout(parent)
     layout.addWidget(panel)
     parent.resize(1280, 920)
@@ -96,14 +92,10 @@ def test_long_labels_use_full_width_chart_tabs_and_restore_parallel_layout(
 
 
 @pytest.mark.parametrize("second_finished", [False, True])
-def test_summary_requires_multiple_completed_runs(
-    qtbot, monkeypatch, second_finished, panel_parent
-):
-    runtime = _install_evaluation_read_side(
-        monkeypatch, second_run_finished=second_finished
-    )
+def test_summary_requires_multiple_completed_runs(qtbot, second_finished, panel_parent):
+    runtime = EvaluationResults(second_run_finished=second_finished)
     parent = panel_parent
-    panel = _evaluation_panel(runtime, parent)
+    panel = runtime.panel(parent)
     panel.update_panel()
     qtbot.waitUntil(panel.evaluation_background_work_idle, timeout=2000)
     expected = ["Run 1", "Run 2", "Summary"] if second_finished else ["Run 1"]

@@ -362,74 +362,44 @@ class Raw:
         return self._detected_events_cache
 
     def get_event_summary(self, *, allow_scan: bool = True) -> dict[str, Any]:
-        """Return event counts for UI summaries without forcing a scan by default."""
+        """Prefer known event sources. Scan raw signals only when requested."""
         if self.raw_event_id is not None and self.raw_events is not None:
-            return self._event_summary_from_values(
-                self.raw_events,
-                self.raw_event_id,
-                source="attached_labels" if self.labels_imported else "stored_events",
-                scanned=True,
-            )
-        if self._detected_events_cache is not None:
+            events, event_id = self.raw_events, self.raw_event_id
+            source = "attached_labels" if self.labels_imported else "stored_events"
+        elif self._detected_events_cache is not None:
             events, event_id = self._detected_events_cache
-            return self._event_summary_from_values(
-                events,
-                event_id,
-                source="detected_events",
-                scanned=True,
-            )
-        if not self.is_raw():
+            source = "detected_events"
+        elif not self.is_raw():
             events = getattr(self.mne_data, "events", np.array([]))
             event_id = getattr(self.mne_data, "event_id", {})
-            return self._event_summary_from_values(
-                events,
-                event_id,
-                source="epochs",
-                scanned=True,
-            )
+            source = "epochs"
+        else:
+            annotations = getattr(self.mne_data, "annotations", None)
+            if annotations is not None and len(annotations) > 0:
+                return {
+                    "available": True,
+                    "count": len(annotations),
+                    "labels": sorted({str(item) for item in annotations.description}),
+                    "source": "annotations",
+                    "scanned": True,
+                }
+            if not allow_scan:
+                return {
+                    "available": False,
+                    "count": None,
+                    "labels": [],
+                    "source": "not_scanned",
+                    "scanned": False,
+                }
+            events, event_id = self.get_event_list()
+            source = "detected_events"
 
-        annotations = getattr(self.mne_data, "annotations", None)
-        if annotations is not None and len(annotations) > 0:
-            labels = sorted({str(item) for item in annotations.description})
-            return {
-                "available": True,
-                "count": len(annotations),
-                "labels": labels,
-                "source": "annotations",
-                "scanned": True,
-            }
-
-        if not allow_scan:
-            return {
-                "available": False,
-                "count": None,
-                "labels": [],
-                "source": "not_scanned",
-                "scanned": False,
-            }
-
-        events, event_id = self.get_event_list()
-        return self._event_summary_from_values(
-            events,
-            event_id,
-            source="detected_events",
-            scanned=True,
-        )
-
-    @staticmethod
-    def _event_summary_from_values(
-        events: np.ndarray,
-        event_id: dict[str, int],
-        *,
-        source: str,
-        scanned: bool,
-    ) -> dict[str, Any]:
         return {
             "available": bool(event_id),
             "count": len(events) if events is not None else 0,
             "labels": sorted(str(label) for label in event_id),
             "source": source,
-            "scanned": scanned,
+            "scanned": True,
         }
 
     def has_event(self) -> bool:

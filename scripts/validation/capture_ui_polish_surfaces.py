@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, TypeVar, cast
 from unittest.mock import patch
 
@@ -53,6 +52,7 @@ from scripts.validation.app_polish_capture_contract import (
     INTERNAL_EPOCH_SCREENSHOT,
     MANIFEST_NAME,
     build_app_polish_evidence,
+    button_visual,
     data_split_state_error,
     training_history_state_error,
     validate_app_polish_evidence,
@@ -60,16 +60,22 @@ from scripts.validation.app_polish_capture_contract import (
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
+    capture_widget_scope,
     collect_source_identity,
-    dispose_capture_widget,
     publish_capture_files,
+    qt_action_text,
     qt_control_bounds,
     qt_control_text,
+    qt_pixel_bounds,
     qt_reference_image,
+    qt_widget_rect,
     save_capture_png,
     write_capture_manifest,
 )
-from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_config import (
+    capture_application,
+    isolated_capture_config,
+)
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block,
     assert_region_matches_reference,
@@ -103,8 +109,7 @@ from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivityPhase,
 )
 from XBrainLab.ui.application_capabilities import (
-    application_ui_runtime,
-    training_transient_ui_port,
+    ApplicationUiRuntime,
 )
 from XBrainLab.ui.chat.message_bubble import MessageBubble
 from XBrainLab.ui.chat.panel import ChatPanel
@@ -158,8 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
 
     with isolated_capture_config():
-        instance = QApplication.instance()
-        app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+        app = capture_application()
         if not source_identity_at_start.get("source_digest"):
             raise RuntimeError("App-polish capture requires an initial source digest.")
         _apply_capture_application_theme(app)
@@ -544,17 +548,13 @@ def _fit_training_history_capture(panel: TrainingPanel) -> None:
 
 
 def _training_history_panel(count: int, *, running: bool) -> TrainingPanel:
-    context = SimpleNamespace(study=Study())
-    runtime = application_ui_runtime(context)
-    transient_port = training_transient_ui_port(context)
-    if runtime is None or transient_port is None:
-        raise RuntimeError("Training polish capture requires explicit Study ports.")
+    runtime = ApplicationUiRuntime(Study())
     panel = TrainingPanel(
         parent=None,
         query_port=runtime,
         publication_port=runtime,
         action_port=runtime,
-        transient_port=transient_port,
+        transient_port=runtime.training_progress,
     )
     panel.destroyed.connect(lambda *_args: runtime.close())
     dataset_row = {
@@ -673,15 +673,12 @@ def capture_surface(
     app: QApplication, output: Path, factory: Callable[[], QWidget]
 ) -> dict[str, Any]:
     """Capture the same settled geometry and pixels for focused and baseline runs."""
-    widget = factory()
-    try:
+    with capture_widget_scope(app, factory()) as widget:
         widget.show()
         _settle_capture_widget(app, widget)
         _assert_capture_geometry(output.name, widget)
         frame = _capture(widget, output)
         return _surface_contract(output.name, widget, frame_readiness=frame)
-    finally:
-        dispose_capture_widget(app, widget)
 
 
 def _capture(widget: QWidget, output_path: Path) -> dict[str, object]:
@@ -750,22 +747,18 @@ def match_control_references(
     focused_review: bool = False,
 ) -> list[dict[str, object]]:
     """Compare each live control against the same decoded screenshot."""
-    scale_x = captured.width / max(widget.width(), 1)
-    scale_y = captured.height / max(widget.height(), 1)
     matches = []
     for surface_name, control in required.items():
         if not focused_review and not control.isVisibleTo(widget):
             raise RuntimeError(
-                f"{surface_name} is hidden in {Path(os.fsdecode(captured.filename)).name}."
+                f"{surface_name} is hidden in {Path(os.fsdecode(captured.filename or '<capture>')).name}."
             )
-        top_left = control.mapTo(widget, QPoint(0, 0))
-        if focused_review and not widget.rect().contains(
-            QRect(top_left, control.size())
-        ):
+        rect = qt_widget_rect(widget, control)
+        if focused_review and not widget.rect().contains(rect):
             raise RuntimeError(
                 f"{surface_name} is clipped outside the captured widget."
             )
-        bounds = qt_control_bounds(top_left, control, scale_x, scale_y)
+        bounds = qt_pixel_bounds(captured, widget, rect)
         assert_region_has_no_unpainted_block(
             captured,
             bounds,
@@ -789,7 +782,7 @@ def match_control_references(
                 maximum_changed_pixel_ratio=1.0,
                 content_inset=inset,
             )
-            reference = widget.grab(QRect(top_left, control.size()))
+            reference = widget.grab(rect)
         matches.append(
             assert_region_matches_reference(
                 captured,
@@ -874,7 +867,7 @@ def _assistant_reference_controls(widget: ChatPanel) -> dict[str, QWidget]:
             widget.runtime_actions.findChildren(QAbstractButton)
         ):
             if action.isVisibleTo(widget):
-                label = _semantic_control_text(action) or type(action).__name__
+                label = qt_action_text(action) or type(action).__name__
                 controls[f"Assistant runtime action {index}: {label}"] = action
     if widget.is_processing:
         controls["Assistant activity feedback"] = widget.turn_activity_widget
@@ -884,8 +877,7 @@ def _assistant_reference_controls(widget: ChatPanel) -> dict[str, QWidget]:
 
 
 def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> bool:
-    top_left = control.mapTo(widget, QPoint(0, 0))
-    if not widget.rect().contains(QRect(top_left, control.size())):
+    if not widget.rect().contains(qt_widget_rect(widget, control)):
         return False
     if not control.visibleRegion().contains(control.rect()):
         return False
@@ -900,33 +892,11 @@ def _control_is_fully_visible_in_capture(widget: QWidget, control: QWidget) -> b
             ):
                 viewport = parent.viewport()
                 if viewport is None or not viewport.rect().contains(
-                    QRect(control.mapTo(viewport, QPoint()), control.size())
+                    qt_widget_rect(viewport, control)
                 ):
                     return False
         parent = parent.parentWidget()
     return True
-
-
-def _semantic_control_text(control: QWidget) -> str:
-    if isinstance(control, QAbstractButton):
-        accessible_name = " ".join(control.accessibleName().split())
-        if accessible_name:
-            return accessible_name
-        full_label = control.property("assistantFullLabel")
-        if isinstance(full_label, str) and full_label.strip():
-            return " ".join(full_label.split())
-    return qt_control_text(control)
-
-
-def _pixel_bounds(
-    image: Image.Image, owner: QWidget, rect: QRect
-) -> tuple[int, int, int, int]:
-    return qt_control_bounds(
-        rect.topLeft(),
-        rect,
-        image.width / max(owner.width(), 1),
-        image.height / max(owner.height(), 1),
-    )
 
 
 def _training_history_matches(
@@ -955,7 +925,7 @@ def _training_history_matches(
         )
 
     def chrome(name: str, owner: QWidget, rendered: Image.Image, rect: QRect):
-        reference = rendered.crop(_pixel_bounds(rendered, owner, rect))
+        reference = rendered.crop(qt_pixel_bounds(rendered, owner, rect))
         return check(f"Training History chrome {name}", owner, rect, reference)
 
     plots = panel.plots_group
@@ -1298,9 +1268,6 @@ def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
         for row in range(table.rowCount())
         if (item := table.item(row, 3)) is not None
     ]
-    key_columns_fit = True
-    all_visible_text_fits = True
-    padding = table.KEY_COLUMN_PADDING
     header = _require_qt_value(
         table.horizontalHeader(),
         "Training History horizontal header",
@@ -1313,28 +1280,20 @@ def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
         table.verticalScrollBar(),
         "Training History vertical scroll bar",
     )
-    header_metrics = header.fontMetrics()
-    for column in range(table.columnCount()):
-        header_item = table.horizontalHeaderItem(column)
-        if header_item is None or table.columnWidth(column) < (
-            header_metrics.horizontalAdvance(header_item.text()) + table.HEADER_PADDING
-        ):
-            all_visible_text_fits = False
-    for row in range(table.rowCount()):
-        for column in range(table.columnCount()):
-            item = table.item(row, column)
-            if item is None:
-                all_visible_text_fits = False
-                if column in (0, 1, 2, 3):
-                    key_columns_fit = False
-                continue
-            required_width = (
-                table.fontMetrics().horizontalAdvance(item.text()) + padding
-            )
-            if table.columnWidth(column) < required_width:
-                all_visible_text_fits = False
-                if column in (0, 1, 2, 3):
-                    key_columns_fit = False
+    headers_fit = all(
+        (title := table.horizontalHeaderItem(column)) is not None
+        and table.columnWidth(column)
+        >= header.fontMetrics().horizontalAdvance(title.text()) + table.HEADER_PADDING
+        for column in range(table.columnCount())
+    )
+    clipped_columns = {
+        column
+        for row in range(table.rowCount())
+        for column in range(table.columnCount())
+        if (cell := table.item(row, column)) is None
+        or table.columnWidth(column)
+        < table.fontMetrics().horizontalAdvance(cell.text()) + table.KEY_COLUMN_PADDING
+    }
     return {
         "row_count": table.rowCount(),
         "visible_row_capacity": table.MAX_VISIBLE_ROWS,
@@ -1345,8 +1304,8 @@ def _training_history_semantics(panel: TrainingPanel) -> dict[str, Any]:
         "summary_has_data": panel.sidebar.info_panel.has_data,
         "start_visual": _control_visual_signature(panel.sidebar.btn_start),
         "stop_visual": _control_visual_signature(panel.sidebar.btn_stop),
-        "key_columns_fit": key_columns_fit,
-        "all_visible_text_fits": all_visible_text_fits,
+        "key_columns_fit": clipped_columns.isdisjoint(range(4)),
+        "all_visible_text_fits": headers_fit and not clipped_columns,
         "horizontal_scroll_maximum": horizontal_scroll.maximum(),
         "horizontal_scroll_visible": horizontal_scroll.isVisible(),
         "all_columns_visible_without_scroll": (
@@ -1365,12 +1324,7 @@ def _control_visual_signature(control: QWidget) -> dict[str, object]:
     if inset:
         image = image.crop((inset, inset, image.width - inset, image.height - inset))
     mean_rgb = [round(value, 3) for value in ImageStat.Stat(image).mean[:3]]
-    luminance = mean_rgb[0] * 0.2126 + mean_rgb[1] * 0.7152 + mean_rgb[2] * 0.0722
-    return {
-        "mean_rgb": mean_rgb,
-        "luminance": round(luminance, 3),
-        "color_span": round(max(mean_rgb) - min(mean_rgb), 3),
-    }
+    return button_visual(mean_rgb)
 
 
 def _assert_epoching_dialog_contract(

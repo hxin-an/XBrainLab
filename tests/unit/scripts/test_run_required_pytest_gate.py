@@ -72,24 +72,6 @@ def test_os_specific_skip_contracts_are_explicitly_marked() -> None:
     assert offenders == []
 
 
-def test_required_gate_main_preserves_pytest_failure(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(pytest, "main", lambda _args, *, plugins: 3)
-
-    result_path = tmp_path / "failure-result.json"
-    assert (
-        gate.main(
-            [
-                "--result-json",
-                str(result_path),
-                "--",
-                "tests/integration/io/test_public_bids_fixture.py",
-            ]
-        )
-        == 3
-    )
-    assert json.loads(result_path.read_text(encoding="utf-8"))["exit_code"] == 3
-
-
 def _record_pass(observer, name, *, collected):
     observer.pytest_collection_finish(
         SimpleNamespace(items=[object() for _ in range(collected)])
@@ -106,77 +88,69 @@ def _record_pass(observer, name, *, collected):
     )
 
 
-def test_required_gate_writes_clean_completion_attestation(
-    monkeypatch, tmp_path
-) -> None:
+@pytest.mark.parametrize(
+    ("target", "collected", "pytest_exit", "expected_exit"),
+    [
+        pytest.param(
+            ["tests/integration/io/test_public_bids_fixture.py"],
+            0,
+            3,
+            3,
+            id="pytest-failure",
+        ),
+        pytest.param(["tests/test_clean.py", "-q"], 0, 3, 3, id="mutated-args"),
+        pytest.param(["tests/test_clean.py"], 2, 0, 1, id="missing-terminal-outcome"),
+        pytest.param(["tests/test_clean.py", "-q"], 1, 0, 0, id="clean"),
+    ],
+)
+def test_required_gate_attests_original_args_and_outcome(
+    monkeypatch, tmp_path, target, collected, pytest_exit, expected_exit
+):
     def fake_main(args, *, plugins):
-        _assert_pytest_args(args, "tests/test_clean.py")
-        _record_pass(plugins[0], "test_clean", collected=1)
-        return 0
+        if collected:
+            if collected == 1:
+                _assert_pytest_args(args, target[0])
+            _record_pass(plugins[0], "test_clean", collected=collected)
+        elif "-q" in target:
+            _assert_pytest_args(args, target[0])
+            args[:0] = ["-ra", "-v"]
+        return pytest_exit
 
     monkeypatch.setattr(pytest, "main", fake_main)
-    result_path = tmp_path / "clean-result.json"
-
+    result_path = tmp_path / "result.json"
     assert (
-        gate.main(
-            ["--result-json", str(result_path), "--", "tests/test_clean.py", "-q"]
-        )
-        == 0
+        gate.main(["--result-json", str(result_path), "--", *target]) == expected_exit
     )
     payload = json.loads(result_path.read_text(encoding="utf-8"))
     assert payload["runner"] == "xbrainlab.required-pytest-gate"
-    assert payload["command_args"] == ["tests/test_clean.py", "-q"]
+    assert payload["command_args"] == target
+    assert payload["exit_code"] == expected_exit
     assert payload["counts"] == {
-        "collected": 1,
+        "collected": collected,
         "deselected": 0,
         "errors": 0,
-        "executed": 1,
+        "executed": int(bool(collected)),
         "failed": 0,
-        "passed": 1,
+        "passed": int(bool(collected)),
         "skipped": 0,
         "xfailed": 0,
         "xpassed": 0,
     }
 
 
-def test_required_gate_attests_original_args_when_pytest_mutates_its_list(
-    monkeypatch, tmp_path
-) -> None:
-    def fake_main(args, *, plugins):
-        del plugins
-        args[:0] = ["-ra", "-v"]
-        return 3
-
-    monkeypatch.setattr(pytest, "main", fake_main)
-    result_path = tmp_path / "mutated-args-result.json"
-
-    assert (
-        gate.main(
-            ["--result-json", str(result_path), "--", "tests/test_clean.py", "-q"]
-        )
-        == 3
+def _run_gate(root, args, *, allow_optional=False):
+    result_path = root / "result.json"
+    command = [sys.executable, gate.__file__, "--result-json", str(result_path)]
+    if allow_optional:
+        command.extend(("--allow-skip-marker", "optional_public_fixture"))
+    completed = subprocess.run(  # noqa: S603 - test-owned runner and file.
+        [*command, "--", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["command_args"] == ["tests/test_clean.py", "-q"]
-
-
-def test_required_gate_fails_when_collected_case_has_no_terminal_outcome(
-    monkeypatch, tmp_path
-) -> None:
-    def fake_main(_args, *, plugins):
-        _record_pass(plugins[0], "test_reported", collected=2)
-        return 0
-
-    monkeypatch.setattr(pytest, "main", fake_main)
-    result_path = tmp_path / "incomplete-result.json"
-
-    assert (
-        gate.main(["--result-json", str(result_path), "--", "tests/test_clean.py"]) == 1
-    )
-    payload = json.loads(result_path.read_text(encoding="utf-8"))
-    assert payload["exit_code"] == 1
-    assert payload["counts"]["collected"] == 2
-    assert payload["counts"]["executed"] == 1
+    return completed, result_path
 
 
 def test_early_process_exit_cannot_forge_completion_attestation(
@@ -189,26 +163,7 @@ def test_early_process_exit_cannot_forge_completion_attestation(
         "    os._exit(0)\n",
         encoding="utf-8",
     )
-    result_path = child_test_project / "must-not-exist.json"
-    runner = Path(gate.__file__).resolve()
-
-    completed = subprocess.run(  # noqa: S603 - exact test-owned interpreter and file.
-        [
-            sys.executable,
-            str(runner),
-            "--result-json",
-            str(result_path),
-            "--",
-            "-s",
-            "-q",
-            str(test_file),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
+    completed, result_path = _run_gate(child_test_project, ["-s", "-q", str(test_file)])
     assert completed.returncode == 0
     assert "1 passed in 0.01s" in completed.stdout
     assert not result_path.exists()
@@ -238,19 +193,10 @@ def test_required_gate_checks_real_pytest_skips(
         f"import pytest\n\n{decorator}def test_missing():\n    {body}\n",
         encoding="utf-8",
     )
-    result_path = child_test_project / "result.json"
-    command = [sys.executable, gate.__file__, "--result-json", str(result_path)]
-    if allow_optional:
-        command.extend(("--allow-skip-marker", "optional_public_fixture"))
     args = [str(test_file), "-q"]
-    completed = subprocess.run(  # noqa: S603 - test-owned runner and file.
-        [*command, "--", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
+    completed, result_path = _run_gate(
+        child_test_project, args, allow_optional=allow_optional
     )
-
     assert completed.returncode == exit_code, completed.stderr
     payload = json.loads(result_path.read_text(encoding="utf-8"))
     assert payload["completed"] is True

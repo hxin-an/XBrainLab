@@ -2,149 +2,58 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QSignalBlocker, QSize, Qt, QTimer
-from PyQt6.QtGui import QColor, QPalette, QStandardItem, QStandardItemModel, QWheelEvent
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
-    QComboBox,
-    QFileDialog,
-    QFrame,
-    QGridLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QHeaderView,
-    QLabel,
-    QLayout,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
-    QStackedWidget,
-    QTreeWidget,
-    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from XBrainLab.backend.event_semantics import nonblank_class_map
-from XBrainLab.backend.load_data.choices import selected_event_roles
-from XBrainLab.backend.load_data.pairing import (
-    resolve_label_file_pairing,
-    reviewed_target_paths,
-)
-from XBrainLab.backend.load_data.path_identity import (
-    bind_file_choices,
-    file_choice_keys,
-)
-from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
-    EventValueDecisionEditor,
-)
-from XBrainLab.ui.dialogs.dataset.internal_event_step import InternalEventStepMixin
-from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
-from XBrainLab.ui.dialogs.dataset.label_placement_step import LabelPlacementStepMixin
-from XBrainLab.ui.dialogs.dataset.load_labels_step import LoadLabelsStepMixin
+from XBrainLab.ui.dialogs.dataset.load_labels_step import LoadLabelsStep
 from XBrainLab.ui.dialogs.dataset.recording_metadata_table import RecordingMetadataTable
-from XBrainLab.ui.dialogs.dataset.review_import_presenter import (
-    adapt_serialized_validation_decision,
-)
-from XBrainLab.ui.dialogs.dataset.review_import_step import (
-    ReviewImportStepMixin,
-)
 from XBrainLab.ui.dialogs.dataset.smart_parser_dialog import SmartParserDialog
+from XBrainLab.ui.dialogs.dataset.source_summary import SourceSummary
+from XBrainLab.ui.dialogs.dataset.wizard_frame import ImportWizardFrame
 from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
-from XBrainLab.ui.styles.import_wizard import IMPORT_WIZARD_STYLE
-from XBrainLab.ui.styles.theme import Theme
-from XBrainLab.ui.table_sizing import scaled_column_widths
+from XBrainLab.ui.dialogs.dataset.wizard_tables import (
+    configure_tree,
+    fit_columns,
+    fit_compact_height,
+)
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import (
+    card,
+    panel_header,
+    wizard_column,
+    wizard_label,
+)
+
+from .match_labels_step import MatchLabelsStep
+from .review_import_step import ReviewImportStep
 
 
-class _CurrentStepStackedWidget(QStackedWidget):
-    """Stacked widget whose scroll size follows only the visible step."""
-
-    def sizeHint(self) -> QSize:  # noqa: N802
-        current = self.currentWidget()
-        return current.sizeHint() if current is not None else super().sizeHint()
-
-    def minimumSizeHint(self) -> QSize:  # noqa: N802
-        current = self.currentWidget()
-        if current is None:
-            return super().minimumSizeHint()
-        return current.minimumSizeHint()
-
-
-class _StepScrollArea(QScrollArea):
-    """Scroll area that ignores wheel input when the current step fits."""
-
-    def wheelEvent(self, event: QWheelEvent | None) -> None:  # noqa: N802
-        if event is None:
-            super().wheelEvent(event)
-            return
-        if self.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
-            scrollbar = self.verticalScrollBar()
-            if scrollbar is not None:
-                scrollbar.setValue(0)
-            event.accept()
-            return
-        super().wheelEvent(event)
-
-
-class DataInterpretationPreviewDialog(
-    InternalEventStepMixin,
-    LabelPlacementStepMixin,
-    LoadLabelsStepMixin,
-    ReviewImportStepMixin,
-    BaseDialog,
-):
+class DataInterpretationPreviewDialog(ImportWizardFrame):
     """Show scan, metadata, warning, and validation details before apply."""
 
     def __init__(
         self,
-        parent=None,
+        parent: QWidget | None = None,
         scan_result: dict[str, Any] | None = None,
         preview: dict[str, Any] | None = None,
         validation_decision: dict[str, Any] | None = None,
         initial_step: str | None = None,
         choices: dict[str, Any] | None = None,
-    ):
+    ) -> None:
         self.scan_result = dict(scan_result or {})
-        self.preview = dict(preview or {})
-        self._recipe_remaps = self._replacement_options(
-            self.preview.get("recipe_reload_summary")
-        )
-        self._recording_keys = file_choice_keys(self._selected_eeg_paths())
         self.validation_decision = dict(validation_decision or {})
-        self._validation_review = adapt_serialized_validation_decision(
-            self.validation_decision
-        )
         self._initial_choices = dict(choices or {})
-        self._saved_class_names = self._nonblank_mapping(
-            self._initial_choices.get("class_map")
+        self.source = SourceSummary(
+            self.scan_result, dict(preview or {}), self._initial_choices
         )
         self._initial_step = str(initial_step or "")
         self._resume_step_after_accept = ""
-        self._working_step_height: int | None = None
-        self.event_value_editor: EventValueDecisionEditor | None = None
-        self.label_values_card_title: QLabel | None
-        self._carrier_plans: dict[str, CarrierPlacementDraft] = {}
-        self._eeg_label_widgets: dict[str, QComboBox] = {}
-        self._eeg_label_status_widgets: dict[str, QLabel] = {}
-        self._eeg_file_remap_widgets: dict[str, QComboBox] = {}
-        self._label_carrier_remap_widgets: dict[str, QComboBox] = {}
-        self._review_summary_value_labels: dict[str, QLabel] = {}
-        self._event_role_items: list[tuple[QComboBox, str, str]] = []
-        self._original_class_names: dict[str, str] = {}
-        self._class_editors: dict[str, QComboBox] = {}
-        self._internal_event_user_roles = (
-            self._staged_internal_event_roles_from_choices(self._initial_choices)
-        )
-        self._internal_class_name_edits: dict[str, str] = {}
-        # An empty selection explicitly clears all targets. None follows defaults.
-        self._target_event_code_selection: list[str] | None = None
-        self._time_model_rule_touched = False
-        self._label_rule_controls_changed = False
-        self._save_recipe_preference: bool | None = None
         self._label_sources = LabelSourceState.from_review(
             self.scan_result,
             self.preview,
@@ -159,244 +68,97 @@ class DataInterpretationPreviewDialog(
         )
 
     @property
+    def preview(self) -> dict[str, Any]:
+        return self.source.preview
+
+    @property
     def decision(self) -> str:
         """Return the validation decision string."""
         return str(self.validation_decision.get("decision", "unknown"))
 
-    def _set_skip_labels(self, skip: bool) -> None:
-        self._label_sources.skip_labels = skip
-        self._sync_skip_labels_action()
-
-    def _sync_skip_labels_action(self) -> None:
-        self.skip_labels_btn.setText(
-            "Use labels"
-            if self._label_sources.skip_labels
-            else "Continue without labels"
-        )
-        self.skip_labels_btn.setToolTip(
-            "Use the selected label sources."
-            if self._label_sources.skip_labels
-            else "Continue without labels; supervised workflows may be limited."
-        )
-
     def init_ui(self) -> None:
-        self.setStyleSheet(IMPORT_WIZARD_STYLE)
-        self.setObjectName("DataImportWizardDialog")
-        root_layout = QVBoxLayout(self)
-        root_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        root_layout.setContentsMargins(20, 18, 20, 16)
-        root_layout.setSpacing(14)
-
-        stepper_layout = QHBoxLayout()
-        stepper_layout.setContentsMargins(0, 0, 0, 0)
-        stepper_layout.setSpacing(8)
-        steps = (
-            ("Choose EEG Data", "EEG", self._build_source_step),
-            ("Load Labels", "Labels", self._build_load_labels_step),
-            ("Review Metadata", "Details", self._build_metadata_step),
-            ("Match Labels", "Match", self._build_match_labels_step),
-            ("Review and Import", "Review", self._build_review_step),
+        self.labels = LoadLabelsStep(
+            self,
+            self._label_sources,
+            self.preview,
+            bids=self.source.is_bids,
+            reviewed_skip=bool(self._initial_choices.get("skip_labels")),
         )
-        self._step_titles = [title for title, _, _ in steps]
-        self._compact_step_titles = [compact for _, compact, _ in steps]
-        self.step_labels: list[QLabel] = []
-        for index, title in enumerate(self._step_titles, start=1):
-            step_label = QLabel(f"{index}. {title}")
-            step_label.setObjectName("DataImportStepLabel")
-            step_label.setAlignment(
-                Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
-            )
-            step_label.setMinimumHeight(34)
-            stepper_layout.addWidget(step_label, stretch=1)
-            self.step_labels.append(step_label)
-        root_layout.addLayout(stepper_layout)
-
-        self.step_stack = _CurrentStepStackedWidget(self)
-        self.step_stack.setObjectName("DataImportWizardSteps")
-        self._review_target_indices: dict[str, int] = {}
-        for title, _, build in steps:
-            panel = QWidget()
-            panel.setObjectName("DataImportStepPanel")
-            layout = QVBoxLayout(panel)
-            layout.setContentsMargins(0, 2, 0, 0)
-            layout.setSpacing(14)
-            build(title, layout)
-            layout.addStretch()
-            self._review_target_indices[title] = self.step_stack.addWidget(panel)
-
-        self.scroll_area = _StepScrollArea(self)
-        self.scroll_area.setObjectName("DataImportStepScrollArea")
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        self.labels.skipped.connect(self._go_next_step)
+        self.labels.restore_requested.connect(self._restore_label_preview)
+        self.labels.resized.connect(self._sync_scroll_policy)
+        self.file_tree = RecordingMetadataTable(
+            self.preview.get("metadata_preview"),
+            list(self.source.recordings),
+            self._initial_choices.get("metadata_overrides"),
         )
-        self.scroll_area.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+
+        self.match = MatchLabelsStep(
+            self, self.source, self._label_sources, self._initial_choices
         )
-        self.scroll_area.setWidget(self.step_stack)
-        root_layout.addWidget(self.scroll_area, stretch=1)
-
-        separator = QFrame()
-        separator.setObjectName("DataImportFooterSeparator")
-        separator.setFrameShape(QFrame.Shape.HLine)
-        separator.setFrameShadow(QFrame.Shadow.Sunken)
-        root_layout.addWidget(separator)
-
-        footer_frame = QFrame()
-        footer_frame.setObjectName("DataImportFooter")
-        footer_layout = QHBoxLayout(footer_frame)
-        footer_layout.setContentsMargins(0, 0, 0, 0)
-        footer_layout.setSpacing(8)
-        self.back_button = QPushButton("Back")
-        self.back_button.setObjectName("DataImportSecondaryButton")
-        self.back_button.setStyleSheet(self._secondary_button_style())
+        self.match.restore_labels.connect(self.labels.restore_labels)
+        self.match.load_labels.connect(
+            lambda: self._go_to_step(self._review_target_indices["Load Labels"])
+        )
+        self.match.resized.connect(self._sync_scroll_policy)
+        self.match.changed.connect(self._sync_apply_state)
+        self.match.rule_changed.connect(self._sync_next_button_state)
+        self.review = ReviewImportStep(
+            self,
+            self.match,
+            self.file_tree,
+            self.validation_decision,
+        )
+        self.review.navigate.connect(self._go_to_review_target)
+        self.review.resized.connect(self._settle_review_step_layout)
+        self.review.remapped.connect(
+            lambda: self._sync_apply_state(refresh_review=True)
+        )
+        self.labels.changed.connect(self.review.clear_label_remaps)
+        self.labels.changed.connect(self.match.refresh_sources)
+        builders = (
+            self.source.build,
+            self.labels.build,
+            self._build_metadata_step,
+            self.match.build,
+            self.review.build,
+        )
+        self._build_frame(
+            builders,
+            remap=self.review.remap_required,
+            fit_trees=self._fit_step_trees,
+            fit_review=lambda: self.review.review_grid.fit_rows(),
+        )
         self.back_button.clicked.connect(self._go_previous_step)
-        self.next_button = QPushButton("Next")
-        self.next_button.setObjectName("DataImportNextButton")
-        self.next_button.setStyleSheet(self._primary_button_style())
         self.next_button.clicked.connect(self._go_next_step)
-
-        self.apply_button = QPushButton(
-            "Apply Remap"
-            if self.decision == "blocked" and self._recipe_remaps
-            else "Confirm and Import"
-        )
-        self.apply_button.setObjectName("DataImportConfirmButton")
-        self.apply_button.setStyleSheet(self._primary_button_style())
-        self.apply_button.clicked.connect(self.accept)
-        self.cancel_button = QPushButton("Cancel")
-        self.cancel_button.setObjectName("DataImportSecondaryButton")
-        self.cancel_button.setStyleSheet(self._secondary_button_style())
-        self.cancel_button.clicked.connect(self.reject)
-        footer_layout.addWidget(self.cancel_button)
-        footer_layout.addStretch()
-        footer_layout.addWidget(self.back_button)
-        footer_layout.addWidget(self.next_button)
-        footer_layout.addWidget(self.apply_button)
-        root_layout.addWidget(footer_frame)
-        self._apply_initial_step()
+        index = self._review_target_indices.get(self._initial_step)
+        if index is not None:
+            self.step_stack.setCurrentIndex(index)
         self._sync_step_state(initial=True)
 
-    def _build_source_step(self, title: str, layout: QVBoxLayout) -> None:
-        source_path = str(self.scan_result.get("source_path", ""))
-        layout.addWidget(self._panel_header(title))
-        source_overview_layout = QGridLayout()
-        source_overview_layout.setContentsMargins(0, 0, 0, 0)
-        source_overview_layout.setHorizontalSpacing(8)
-        source_overview_layout.setVerticalSpacing(6)
-        source_overview_layout.addWidget(
-            self._metric_card(
-                "Selected scope",
-                self._source_selection_text(),
-                self._source_file_preview_text(),
-            ),
-            0,
-            0,
-            1,
-            2,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("Scan location", source_path or "Unknown source"),
-            0,
-            2,
-            1,
-            2,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("EEG files", str(self._file_count())),
-            1,
-            0,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("Label carriers", str(self._label_carrier_count())),
-            1,
-            1,
-        )
-        source_overview_layout.addWidget(
-            self._metric_card("BIDS", self._bids_status()),
-            1,
-            2,
-            1,
-            2,
-        )
-        layout.addLayout(source_overview_layout)
-        if self._is_bids_source():
-            bids_source_card, bids_source_layout = self._card("BIDS folder import")
-            self._build_bids_source_card(bids_source_layout)
-            layout.addWidget(bids_source_card)
-
-    def _build_load_labels_step(self, title: str, layout: QVBoxLayout) -> None:
-        self.skip_labels_btn = QPushButton()
-        self.skip_labels_btn.setObjectName("DataImportTertiaryButton")
-        self._sync_skip_labels_action()
-        self.skip_labels_btn.clicked.connect(self._toggle_skip_labels)
-        layout.addWidget(self._panel_header(title, action=self.skip_labels_btn))
-        label_sources_card, label_sources_layout = self._card(
-            "BIDS events.tsv" if self._is_bids_source() else "Label files"
-        )
-        label_button_layout = QHBoxLayout()
-        label_button_layout.setContentsMargins(0, 0, 0, 0)
-        label_button_layout.setSpacing(8)
-        self.add_label_file_btn = QPushButton("Load label file")
-        self.add_label_file_btn.setObjectName("DataImportToolButton")
-        self.add_label_file_btn.setToolTip("Load a label file from another location.")
-        self.add_label_file_btn.clicked.connect(self._add_label_file)
-        self.add_label_folder_btn = QPushButton("Load label folder")
-        self.add_label_folder_btn.setObjectName("DataImportToolButton")
-        self.add_label_folder_btn.setToolTip(
-            "Load a folder of label files from another location.",
-        )
-        self.add_label_folder_btn.clicked.connect(self._add_label_folder)
-        label_button_layout.addWidget(self.add_label_file_btn)
-        label_button_layout.addWidget(self.add_label_folder_btn)
-        label_button_layout.addStretch()
-        label_sources_layout.addLayout(label_button_layout)
-        self.add_label_file_btn.setVisible(not self._is_bids_source())
-        self.add_label_folder_btn.setVisible(not self._is_bids_source())
-        self.label_detection_label = self._wrapped_label("")
-        label_sources_layout.addWidget(self.label_detection_label)
-        self._refresh_label_detection()
-        self.label_sources_label = QLabel(self._label_sources_status_text())
-        self.label_sources_label.setObjectName("DataImportStatusLabel")
-        self.label_sources_label.setWordWrap(True)
-        label_sources_layout.addWidget(self.label_sources_label)
-        self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
-        self.label_source_rows_widget = QWidget()
-        self.label_source_rows_widget.setObjectName("DataImportSourceRows")
-        self.label_source_rows_layout = QVBoxLayout(self.label_source_rows_widget)
-        self.label_source_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.label_source_rows_layout.setSpacing(8)
-        label_sources_layout.addWidget(self.label_source_rows_widget)
-        self._refresh_label_source_rows()
-        layout.addWidget(label_sources_card)
+    def _restore_label_preview(self) -> None:
+        self._resume_step_after_accept = "Load Labels"
+        self.accept()
 
     def _build_metadata_step(self, title: str, layout: QVBoxLayout) -> None:
-        layout.addWidget(self._panel_header(title))
+        layout.addWidget(panel_header(title))
         self.smart_parse_btn = QPushButton(
-            "Adjust parsing" if self._is_bids_source() else "Smart Parse metadata"
+            "Adjust parsing" if self.source.is_bids else "Smart Parse metadata"
         )
         self.smart_parse_btn.setObjectName("DataImportToolButton")
         self.smart_parse_btn.clicked.connect(self._run_smart_parse)
-        self.file_tree = RecordingMetadataTable(
-            self.preview.get("metadata_preview"),
-            self.preview.get("selected_eeg_files", self.scan_result.get("eeg_files"))
-            or [],
-            self._initial_choices.get("metadata_overrides"),
+        configure_tree(self.file_tree)
+        fit_compact_height(self.file_tree, min_height=86)
+        metadata_tool_holder, metadata_tool_layout = wizard_column(
+            "MetadataToolHolder", spacing=0, margins=(0, 3, 0, 0)
         )
-        self._configure_tree(self.file_tree)
-        self._fit_compact_tree_height(self.file_tree, min_height=86)
-        metadata_tool_holder = QFrame()
-        metadata_tool_holder.setObjectName("DataImportMetadataToolHolder")
-        metadata_tool_layout = QVBoxLayout(metadata_tool_holder)
-        metadata_tool_layout.setContentsMargins(0, 3, 0, 0)
-        metadata_tool_layout.setSpacing(0)
         metadata_tool_layout.addWidget(self.smart_parse_btn)
-        metadata_table_card, metadata_table_layout = self._card(
+        metadata_table_card, metadata_table_layout = card(
             "Metadata", action=metadata_tool_holder
         )
-        metadata_summary = QLabel(self.file_tree.metadata_caption())
-        metadata_summary.setObjectName("DataImportSummaryValue")
+        metadata_summary = wizard_label(
+            "SummaryValue", self.file_tree.metadata_caption()
+        )
         metadata_summary.setWordWrap(False)
         metadata_summary.setSizePolicy(
             QSizePolicy.Policy.Expanding,
@@ -406,670 +168,33 @@ class DataInterpretationPreviewDialog(
         metadata_table_layout.addWidget(self.file_tree)
         layout.addWidget(metadata_table_card)
 
-    def _build_match_labels_step(self, title: str, layout: QVBoxLayout) -> None:
-        self.match_advanced_toggle = QPushButton("Advanced details")
-        self.match_advanced_toggle.setObjectName("DataImportTertiaryButton")
-        self.match_advanced_toggle.setCheckable(True)
-        self.match_advanced_toggle.setChecked(False)
-        self.match_advanced_toggle.setToolTip("Show event roles and source evidence.")
-        self.match_advanced_toggle.toggled.connect(self._set_match_advanced_visible)
-        layout.addWidget(
-            self._panel_header(
-                title,
-                action=self.match_advanced_toggle,
-            )
-        )
-        self._index_target_events()
-        self._load_carrier_plans()
-
-        label_source_card, label_source_layout = self._card("Label source")
-        self._build_label_source_mode_card(label_source_layout)
-        layout.addWidget(label_source_card)
-
-        self.internal_event_card, internal_event_layout = self._card(
-            "Events inside EEG files"
-        )
-        self._build_internal_event_card(internal_event_layout)
-        layout.addWidget(self.internal_event_card)
-
-        self.pairing_card, pairing_layout = self._card("File pairing")
-        self._build_pairing_card(pairing_layout)
-        layout.addWidget(self.pairing_card)
-
-        self.label_table_fallback_card = self._label_table_fallback_card()
-        layout.addWidget(self.label_table_fallback_card)
-
-        self.label_values_card, label_values_layout = self._card(
-            "Label values and placement"
-        )
-        self.label_values_card_title = self.label_values_card.findChild(
-            QLabel,
-            "DataImportCardTitle",
-        )
-        self._build_label_values_card(label_values_layout)
-        self.event_value_editor = EventValueDecisionEditor(
-            self._event_value_carrier_plans(),
-            self.label_values_card,
-        )
-        self.event_value_editor.decisions_changed.connect(
-            self._handle_event_value_decisions_changed
-        )
-        label_values_layout.addWidget(self.event_value_editor)
-        self._build_placement_card(label_values_layout)
-        layout.addWidget(self.label_values_card)
-
-        self.event_group = QGroupBox("Class names and event use")
-        self.event_group.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Preferred,
-        )
-        self.event_layout = QVBoxLayout(self.event_group)
-        self.event_layout.setContentsMargins(12, 10, 12, 12)
-        self.event_layout.setSpacing(6)
-        self.event_tree = QTreeWidget()
-        self.event_tree.setHeaderLabels(["Label or EEG event", "Use as", "Class name"])
-        self.event_tree.setEditTriggers(
-            QAbstractItemView.EditTrigger.DoubleClicked
-            | QAbstractItemView.EditTrigger.EditKeyPressed,
-        )
-        self.event_layout.addWidget(self.event_tree)
-        layout.addWidget(self.event_group)
-        self._refresh_label_source_mode()
-        self._set_match_advanced_visible(False)
-
-    def _build_review_step(self, title: str, layout: QVBoxLayout) -> None:
-        self.confirmation_label = QLabel(self._confirmation_text())
-        self.confirmation_label.setObjectName("InterpretationConfirmation")
-        self.confirmation_label.setWordWrap(True)
-        self.save_recipe_check = QPushButton("Save recipe")
-        self.save_recipe_check.setObjectName("DataImportReviewAction")
-        self.save_recipe_check.setCheckable(True)
-        self.save_recipe_check.clicked.connect(self._remember_save_recipe_preference)
-        self.save_recipe_check.setToolTip(
-            "Save the selected EEG files, metadata, label source, and label mapping."
-        )
-
-        layout.addWidget(self._panel_header(title))
-        layout.addWidget(self.confirmation_label)
-        self.review_actions_panel = QWidget()
-        self.review_actions_panel.setObjectName("DataImportActionItemsPanel")
-        self.review_actions_layout = QVBoxLayout(self.review_actions_panel)
-        self.review_actions_layout.setContentsMargins(0, 0, 0, 0)
-        self.review_actions_layout.setSpacing(10)
-        layout.addWidget(self.review_actions_panel)
-
-        self.import_review_card, import_review_layout = self._card("Import review")
-        self._build_review_import_summary(import_review_layout)
-        layout.addWidget(self.import_review_card)
-
-    def _register_match_advanced_widget(self, widget: QWidget) -> None:
-        widget.setProperty("advancedEvidence", True)
-        widget.setVisible(self.match_advanced_toggle.isChecked())
-
-    def _set_match_advanced_visible(self, visible: bool) -> None:
-        # Detached event tables are deleted on the next Qt turn. Only update
-        # descendants of the current tables, without keeping old wrappers.
-        for panel in (self.placement_detail_stack, self.event_group):
-            for label in panel.findChildren(QLabel):
-                if label.property("advancedEvidence"):
-                    label.setVisible(visible)
-        if self.event_value_editor is not None:
-            self.event_value_editor.set_advanced_visible(visible)
-        self._sync_scroll_policy()
-
-    def _apply_initial_step(self) -> None:
-        if not self._initial_step or not hasattr(self, "step_stack"):
-            return
-        index = self._review_target_indices.get(self._initial_step)
-        if index is not None:
-            self.step_stack.setCurrentIndex(index)
-
-    def _panel_header(
-        self,
-        title: str,
-        *,
-        action: QWidget | None = None,
-    ) -> QFrame:
-        header = QFrame()
-        header.setObjectName("DataImportPanelHeader")
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportPanelTitle")
-        layout.addWidget(title_label, 1)
-        if action is not None:
-            layout.addWidget(action, 0, Qt.AlignmentFlag.AlignTop)
-        return header
-
-    @staticmethod
-    def _card(
-        title: str, *, action: QWidget | None = None
-    ) -> tuple[QFrame, QVBoxLayout]:
-        card = QFrame()
-        card.setObjectName("DataImportCard")
-        card.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Maximum,
-        )
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10 if action is None else 8)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportCardTitle")
-        if action is None:
-            layout.addWidget(title_label)
-        else:
-            header = QHBoxLayout()
-            header.setContentsMargins(0, 0, 0, 0)
-            header.setSpacing(10)
-            header.addWidget(title_label, alignment=Qt.AlignmentFlag.AlignTop)
-            header.addStretch()
-            header.addWidget(action)
-            layout.addLayout(header)
-        return card, layout
-
-    def _metric_card(self, title: str, value: str, detail: str = "") -> QFrame:
-        card = QFrame()
-        card.setObjectName("DataImportMetricCard")
-        card.setSizePolicy(
-            QSizePolicy.Policy.Preferred,
-            QSizePolicy.Policy.Maximum,
-        )
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(2)
-        title_label = QLabel(title)
-        title_label.setObjectName("DataImportMetricTitle")
-        value_label = QLabel(value)
-        value_label.setObjectName("DataImportMetricValue")
-        value_label.setWordWrap(True)
-        value_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        layout.addWidget(title_label)
-        layout.addWidget(value_label)
-        if detail:
-            detail_label = QLabel(detail)
-            detail_label.setObjectName("DataImportMetricDetail")
-            detail_label.setWordWrap(True)
-            detail_label.setTextInteractionFlags(
-                Qt.TextInteractionFlag.TextSelectableByMouse
-            )
-            layout.addWidget(detail_label)
-        return card
-
-    def _build_label_source_mode_card(self, layout: QVBoxLayout) -> None:
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(10)
-        self.label_source_mode_combo = self._rule_combo(
-            self._label_source_mode_choices(),
-            self._default_label_source_mode(),
-            "Choose whether labels come from the EEG files or from loaded label files.",
-        )
-        row.addWidget(self._label_source_mode_control())
-        row.addStretch(1)
-        layout.addLayout(row)
-        self.label_source_mode_combo.currentIndexChanged.connect(
-            self._handle_label_source_mode_changed
-        )
-        self.label_source_mode_combo.activated.connect(self._restore_skipped_source)
-
-    def _label_source_mode_choices(self) -> list[tuple[str, str]]:
-        loaded_label = (
-            "BIDS events.tsv" if self._is_bids_source() else "Loaded label files"
-        )
-        choices = [
-            ("Labels inside EEG files", "internal_events"),
-            (loaded_label, "loaded_label_files"),
-        ]
-        if self._carrier_plans:
-            return [choices[1], choices[0]]
-        return choices
-
-    def _default_label_source_mode(self) -> str:
-        if str(self._initial_choices.get("label_carrier") or "").strip() == (
-            "embedded_events"
-        ):
-            return "internal_events"
-        return "loaded_label_files" if self._carrier_plans else "internal_events"
-
-    def _label_source_mode(self) -> str:
-        value = self.label_source_mode_combo.currentData()
-        return str(value or self._default_label_source_mode())
-
-    def _label_source_mode_control(self) -> QFrame:
-        frame = QFrame()
-        frame.setObjectName("DataImportLabelSourceModeControl")
-        frame.setFixedWidth(280)
-        frame.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        layout = QHBoxLayout(frame)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(7)
-        title = QLabel("Source")
-        title.setObjectName("DataImportLabelSourceChoiceLabel")
-        title.setFixedWidth(48)
-        title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        layout.addWidget(title, alignment=Qt.AlignmentFlag.AlignVCenter)
-        self.label_source_mode_combo.setMinimumContentsLength(24)
-        self.label_source_mode_combo.setMinimumWidth(225)
-        self.label_source_mode_combo.setMaximumWidth(225)
-        self.label_source_mode_combo.setSizePolicy(
-            QSizePolicy.Policy.Fixed,
-            QSizePolicy.Policy.Fixed,
-        )
-        layout.addWidget(
-            self.label_source_mode_combo,
-            alignment=Qt.AlignmentFlag.AlignVCenter,
-        )
-        return frame
-
-    def _refresh_label_source_mode(self) -> None:
-        self._refresh_event_detail_view()
-        external = self._label_source_mode() == "loaded_label_files"
-        bids = self._is_bids_source()
-        reason = self._label_table_fallback_reason()
-        fallback = external and bool(reason)
-        show_values = external and not fallback
-        self.pairing_status_label.setText(self._pairing_summary_text(reason))
-        self.pairing_card.setVisible(external and not bids)
-        self.label_values_card.setVisible(show_values)
-        if self.event_value_editor is not None:
-            self.event_value_editor.setVisible(
-                show_values and self.event_value_editor.has_rows()
-            )
-        self.placement_card.setVisible(show_values and not bids)
-        if self.label_values_card_title is not None:
-            self.label_values_card_title.setText(
-                "BIDS label values" if bids else "Label values and placement"
-            )
-        self._refresh_label_table_fallback(reason)
-
-        details = self._event_role_items or self._original_class_names
-        self.internal_event_card.setVisible(
-            not external
-            and not details
-            and not any(self._internal_events(self._internal_event_preview_payload()))
-        )
-        self.event_group.setVisible(
-            (bool(details) or self.event_layout.count() > 1)
-            and not fallback
-            and (not external or bool(self._original_class_names))
-        )
-        self._sync_scroll_policy()
-
-    def _restore_skipped_source(self) -> None:
-        # A user may choose the current item to undo Skip. A changed index
-        # has already rebuilt the editors and cleared Skip before activation.
-        if self._label_sources.skip_labels:
-            self._handle_label_source_mode_changed()
-
-    def _handle_label_source_mode_changed(self) -> None:
-        if self._label_sources.skip_labels:
-            self._set_skip_labels(False)
-            if hasattr(self, "label_sources_label"):
-                self.label_sources_label.setText("")
-                self.label_sources_label.setVisible(False)
-        self._refresh_label_source_mode()
-        self._sync_apply_state()
-
-    def _refresh_event_detail_view(self) -> None:
-        self._clear_layout(self.event_layout, keep=self.event_tree)
-        self._event_role_items.clear()
-        self._original_class_names.clear()
-        self._class_editors.clear()
-        # QTreeWidget.clear() destroys embedded editors synchronously and can emit
-        # callbacks. Drop Python-side ownership first so those callbacks cannot
-        # observe deleted Qt wrappers.
-        self.event_tree.clear()
-        mode = self._label_source_mode()
-        internal = mode == "internal_events"
-        unread_bids = (
-            internal
-            and self._is_bids_source()
-            and not self._internal_event_preview_payload()
-        )
-        value_editor = (
-            mode == "loaded_label_files"
-            and self.event_value_editor is not None
-            and self.event_value_editor.has_rows()
-        )
-        rows = self._internal_event_rows() if internal and not unread_bids else None
-        if not value_editor and not unread_bids:
-            names = self._class_map_for_current_label_source()
-            if names:
-                self._original_class_names = dict(
-                    sorted(names.items(), key=lambda item: item[0].casefold())
-                )
-            elif rows is None or not rows[0]:
-                # The role tree is only used if there are no training rows.
-                self._populate_event_tree()
-        self._configure_tree(self.event_tree)
-        self._fit_event_tree_height()
-        self.event_tree.setVisible(bool(self._event_role_items))
-        if rows is not None:
-            self._build_internal_event_rules_view(*rows)
-            # Newly inserted rows enter the layout on the next Qt event turn.
-            if self.isVisible():
-                QTimer.singleShot(0, self._sync_scroll_policy)
-        elif self._original_class_names:
-            self.event_group.setTitle("")
-            self._add_event_section_title("Class names")
-            class_map_rows_widget = self._build_class_map_rows_widget()
-            self.event_layout.addWidget(class_map_rows_widget)
-            class_map_rows_widget.setVisible(True)
-            self.event_group.setMaximumHeight(
-                class_map_rows_widget.sizeHint().height() + 68,
-            )
-        else:
-            self.event_group.setMaximumHeight(16777215)
-        self.internal_event_status_label.setText(self._internal_event_status_text())
-
-    def _build_pairing_card(self, layout: QVBoxLayout) -> None:
-        header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(10)
-        self.pairing_status_label = QLabel()
-        self.pairing_status_label.setObjectName("DataImportPairingSummary")
-        self.pairing_status_label.setWordWrap(True)
-        header.addWidget(self.pairing_status_label, stretch=1)
-        layout.addLayout(header)
-
-        self.label_pairing_rows_widget = QWidget()
-        self.label_pairing_rows_widget.setObjectName("DataImportPairingRows")
-        self.label_pairing_rows_layout = QVBoxLayout(self.label_pairing_rows_widget)
-        self.label_pairing_rows_layout.setContentsMargins(0, 0, 0, 0)
-        self.label_pairing_rows_layout.setSpacing(5)
-        self._populate_pairing_rows()
-        layout.addWidget(self.label_pairing_rows_widget)
-
-    def _populate_pairing_rows(self) -> None:
-        for selector in self._eeg_label_widgets.values():
-            selector.blockSignals(True)
-        self._eeg_label_widgets.clear()
-        self._eeg_label_status_widgets.clear()
-        self._clear_layout(self.label_pairing_rows_layout)
-        if not self._carrier_plans:
-            self.label_pairing_rows_layout.addWidget(
-                self._empty_state(
-                    "No loaded label files. This import will use internal EEG "
-                    "events only if they can be interpreted.",
-                )
-            )
-            return
-        eeg_files = self._recording_keys.values()
-        if not eeg_files:
-            self.label_pairing_rows_layout.addWidget(
-                self._empty_state(
-                    "No selected EEG files are available for label matching.",
-                )
-            )
-            return
-        header = self._pairing_header_row()
-        self.label_pairing_rows_layout.addWidget(header)
-        # Options belong to this set of rows. Only the selection is per recording.
-        options = QStandardItemModel(header)
-        keys = file_choice_keys(self._carrier_plans)
-        placeholder = QStandardItem("Choose label file")
-        placeholder.setData("", Qt.ItemDataRole.UserRole)
-        options.appendRow(placeholder)
-        for key, draft in self._carrier_plans.items():
-            name = key if keys[key] == key else self._label_file_display(draft.original)
-            option = QStandardItem(name)
-            option.setData(key, Qt.ItemDataRole.UserRole)
-            options.appendRow(option)
-        indices = self._pairing_indices()
-        for eeg_file in eeg_files:
-            self.label_pairing_rows_layout.addWidget(
-                self._pairing_row(eeg_file, options, indices.get(eeg_file, 0))
-            )
-        unassigned_labels = self._unassigned_label_files()
-        if unassigned_labels:
-            unassigned = QLabel(
-                "Unused label file(s): "
-                + ", ".join(
-                    self._label_file_display(row) for row in unassigned_labels[:4]
-                )
-                + (
-                    f" +{len(unassigned_labels) - 4} more"
-                    if len(unassigned_labels) > 4
-                    else ""
-                )
-            )
-            unassigned.setObjectName("DataImportPairingNotice")
-            unassigned.setWordWrap(True)
-            self.label_pairing_rows_layout.addWidget(unassigned)
-
-    def _pairing_header_row(self) -> QFrame:
-        header = QFrame()
-        header.setObjectName("DataImportPairingHeader")
-        layout = QHBoxLayout(header)
-        layout.setContentsMargins(10, 2, 10, 2)
-        layout.setSpacing(10)
-        layout.addWidget(self._pairing_header_label("EEG file"), stretch=3)
-        layout.addWidget(self._pairing_header_label("Label file"), stretch=3)
-        layout.addWidget(self._pairing_header_label("Status", 92))
-        return header
-
-    def _pairing_header_label(self, text: str, width: int | None = None) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("DataImportPairingHeaderLabel")
-        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        label.setSizePolicy(
-            QSizePolicy.Policy.Expanding if width is None else QSizePolicy.Policy.Fixed,
-            QSizePolicy.Policy.Minimum,
-        )
-        if width is not None:
-            label.setFixedWidth(width)
-        return label
-
-    def _pairing_row(
-        self, eeg_file: str, options: QStandardItemModel, index: int
-    ) -> QFrame:
-        row = QFrame()
-        row.setObjectName("DataImportPairingRow")
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(10, 5, 10, 5)
-        layout.setSpacing(10)
-
-        eeg_label = QLabel(eeg_file)
-        eeg_label.setObjectName("DataImportPairingFile")
-        eeg_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(eeg_label, stretch=3)
-
-        selector = QComboBox(self.label_pairing_rows_widget)
-        self._prepare_table_combo(selector)
-        selector.setToolTip("Choose the label file that applies to this EEG file.")
-        selector.setModel(options)
-        selector.setCurrentIndex(index)
-        self._eeg_label_widgets[eeg_file] = selector
-        selector.currentIndexChanged.connect(
-            lambda _index, eeg=eeg_file, widget=selector: self._assign_label_to_eeg(
-                eeg,
-                widget,
-            )
-        )
-        layout.addWidget(selector, stretch=3)
-
-        badge = QLabel()
-        badge.setObjectName("DataImportPairingBadge")
-        badge.setFixedWidth(92)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._eeg_label_status_widgets[eeg_file] = badge
-        layout.addWidget(badge)
-        return row
-
-    def _pairing_indices(self) -> dict[str, int]:
-        # Index zero is the placeholder. Preserve the first matching file.
-        indices: dict[str, int] = {}
-        for index, draft in enumerate(self._carrier_plans.values(), 1):
-            if draft.target:
-                indices.setdefault(draft.target, index)
-        return indices
-
-    def _assign_label_to_eeg(self, eeg_file: str, selector: QComboBox) -> None:
-        selected_key = str(selector.currentData() or "")
-        for key, draft in self._carrier_plans.items():
-            if key == selected_key:
-                draft.target = eeg_file
-            elif draft.target == eeg_file:
-                draft.target = ""
-        self._refresh_pairing_status()
-
-    @staticmethod
-    def _label_file_display(original: dict[str, Any]) -> str:
-        return str(original.get("name") or Path(str(original.get("path") or "")).name)
-
-    def _refresh_pairing_status(self) -> None:
-        indices = self._pairing_indices()
-        for eeg_file, selector in self._eeg_label_widgets.items():
-            index = indices.get(eeg_file, 0)
-            if selector.currentIndex() != index:
-                with QSignalBlocker(selector):
-                    selector.setCurrentIndex(index)
-        reason = self._label_table_fallback_reason()
-        self.pairing_status_label.setText(self._pairing_summary_text(reason))
-        self._refresh_label_rule_status(reason)
-
-    def _refresh_pairing_badges(self, fallback: str) -> None:
-        paired = ("Needs setup", "review") if fallback else ("Paired", "matched")
-        for eeg_file, selector in self._eeg_label_widgets.items():
-            badge = self._eeg_label_status_widgets[eeg_file]
-            text, state = (
-                paired if selector.currentData() else ("Needs label", "review")
-            )
-            if badge.text() != text:
-                badge.setText(text)
-            if badge.property("pairingState") != state:
-                badge.setProperty("pairingState", state)
-                style = badge.style()
-                if style is not None:
-                    style.unpolish(badge)
-                    style.polish(badge)
-
-    def _pairing_summary_text(self, fallback_reason: str) -> str:
-        if not self._carrier_plans:
-            return "No label files loaded."
-        total = len(self._recording_keys)
-        matched = self._matched_eeg_pair_count()
-        needs_review = total - matched
-        unassigned = len(self._unassigned_label_files())
-        parts = [f"{matched}/{total} EEG files paired"]
-        if needs_review:
-            parts.append(f"{needs_review} need label")
-        if unassigned:
-            parts.append(f"{unassigned} unused label file(s)")
-        if fallback_reason:
-            parts.append("label format needs conversion")
-        elif len(parts) == 1:
-            parts.append("ready to place on EEG")
-        return " · ".join(parts)
-
-    def _matched_eeg_pair_count(self) -> int:
-        # One selector per recording, with index zero reserved for the placeholder.
-        return sum(
-            selector.currentIndex() > 0 for selector in self._eeg_label_widgets.values()
-        )
-
-    def _unassigned_label_files(self) -> list[dict[str, Any]]:
-        return [
-            draft.original
-            for draft in self._carrier_plans.values()
-            if draft.target not in self._eeg_label_widgets
-        ]
-
-    @staticmethod
-    def _primary_button_style() -> str:
-        return f"""
-            QPushButton {{
-                background-color: {Theme.BLUE_PRIMARY};
-                color: #e8e8e8;
-                border: 1px solid {Theme.BLUE_HOVER};
-                border-radius: 4px;
-                padding: 6px 14px;
-                min-height: 20px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{ background-color: {Theme.BLUE_HOVER}; }}
-            QPushButton:pressed {{ background-color: {Theme.BLUE_PRESSED}; }}
-            QPushButton:disabled {{
-                background-color: {Theme.BTN_DISABLED_BG};
-                color: {Theme.BTN_DISABLED_TEXT};
-                border: 1px solid {Theme.BTN_DISABLED_BORDER};
-            }}
-        """
-
-    @staticmethod
-    def _secondary_button_style() -> str:
-        return f"""
-            QPushButton {{
-                background-color: {Theme.BACKGROUND_MID};
-                color: {Theme.TEXT_MUTED};
-                border: 1px solid {Theme.BACKGROUND_LIGHT};
-                border-radius: 4px;
-                padding: 6px 12px;
-                min-height: 20px;
-            }}
-            QPushButton:hover {{
-                color: #e8e8e8;
-                border-color: {Theme.ACCENT_PRIMARY};
-                background-color: {Theme.BACKGROUND_LIGHT};
-            }}
-            QPushButton:disabled {{
-                color: {Theme.BTN_DISABLED_TEXT};
-                background-color: {Theme.BTN_DISABLED_BG};
-                border: 1px solid {Theme.BTN_DISABLED_BORDER};
-            }}
-        """
-
     def _go_next_step(self) -> None:
-        self._sync_next_button_state()
+        refresh = self._sync_next_button_state()
         if not self.next_button.isEnabled():
             return
-        if self._label_sources_need_rescan_before_matching():
-            self._resume_step_after_accept = "Review Metadata"
-            self.accept()
-            return
         current = self.step_stack.currentIndex()
-        if current == self._review_target_indices["Match Labels"]:
-            if self._label_preview_requires_backend_refresh():
-                self._resume_step_after_accept = "Match Labels"
-                self.accept()
-                return
-            if self._match_labels_need_fresh_review():
-                self._resume_step_after_accept = "Review and Import"
-                self.accept()
-                return
-        self._go_to_step(current + 1)
+        targets = self._review_target_indices
+        if current == targets["Load Labels"] and self._label_sources.changed:
+            self._resume_step_after_accept = "Review Metadata"
+        elif refresh:
+            self._resume_step_after_accept = "Match Labels"
+        elif current == targets["Match Labels"] and self.review.all_actions_edited():
+            self._resume_step_after_accept = "Review and Import"
+        else:
+            self._go_to_step(current + 1)
+            return
+        self.accept()
 
     def _go_previous_step(self) -> None:
         self._go_to_step(self.step_stack.currentIndex() - 1)
 
     def _go_to_step(self, index: int) -> None:
         bounded_index = max(0, min(index, self.step_stack.count() - 1))
-        if bounded_index == self.step_stack.currentIndex():
-            self._reset_step_scroll_position()
-            self._sync_step_state()
-            self.step_stack.updateGeometry()
-            self._sync_scroll_policy()
-            QTimer.singleShot(0, self._reset_step_scroll_position)
-            return
         self.step_stack.setCurrentIndex(bounded_index)
         self.step_stack.updateGeometry()
         self._reset_step_scroll_position()
         self._sync_step_state()
         QTimer.singleShot(0, self._reset_step_scroll_position)
-
-    def _reset_step_scroll_position(self) -> None:
-        if not hasattr(self, "scroll_area"):
-            return
-        horizontal = self.scroll_area.horizontalScrollBar()
-        vertical = self.scroll_area.verticalScrollBar()
-        if horizontal is not None:
-            horizontal.setValue(horizontal.minimum())
-        if vertical is not None:
-            vertical.setValue(vertical.minimum())
 
     def _sync_step_state(self, *, initial: bool = False) -> None:
         if not hasattr(self, "step_stack"):
@@ -1080,19 +205,17 @@ class DataInterpretationPreviewDialog(
         self.back_button.setEnabled(current > 0)
         final_step = current == total - 1
         self.next_button.setVisible(not final_step)
-        if not final_step and current + 1 < total:
-            self.next_button.setText(f"Next: {self._step_titles[current + 1]}")
         self.apply_button.setVisible(final_step)
         self._fit_step_trees()
         # Populate the review only once all replacement selectors are mounted.
         # It also updates Next, Apply and Save from the same submission facts.
         if initial or final_step:
-            self._sync_edited_review()
+            self._sync_apply_state(refresh_review=True)
         else:
             self._sync_next_button_state()
         if not final_step:
-            self.confirmation_label.hide()
-            self.save_recipe_check.hide()
+            self.review.confirmation_label.hide()
+            self.review.save_recipe_check.hide()
         # Settle the final-step window size before returning to the event loop.
         # Deferring this resize paints one frame at the previous step's height.
         self._sync_step_dialog_geometry()
@@ -1107,208 +230,15 @@ class DataInterpretationPreviewDialog(
             or self.step_stack.currentIndex() != self.step_stack.count() - 1
         ):
             return
-        self._sync_review_import_row_heights()
+        self.review.review_grid.fit_rows()
         self._sync_step_dialog_geometry()
         self._sync_scroll_policy()
 
-    def _sync_step_dialog_geometry(self) -> None:
-        """Fit short pages to their content and restore the working height on return."""
-        if not self.isVisible() or not hasattr(self, "scroll_area"):
-            return
-        restore_height = self._working_step_height
-        if (
-            self.step_stack.currentIndex()
-            == self._review_target_indices["Match Labels"]
-        ):
-            if restore_height is not None:
-                self._working_step_height = None
-                self.resize_preserving_center(QSize(self.width(), restore_height))
-            return
-
-        if restore_height is None:
-            restore_height = self.height()
-            self._working_step_height = restore_height
-        current_page = self.step_stack.currentWidget()
-        viewport = self.scroll_area.viewport()
-        if current_page is None or viewport is None or viewport.height() <= 0:
-            return
-        original_height = self.height()
-        original_viewport_height = viewport.height()
-        page_layout = current_page.layout()
-        if page_layout is not None:
-            page_layout.activate()
-        content_height = self._step_content_height(current_page)
-        chrome_height = max(self.height() - viewport.height(), 150)
-        target_height = min(content_height + chrome_height, restore_height)
-        if target_height != original_height:
-            projected_height = max(
-                1, original_viewport_height + target_height - original_height
-            )
-            self._sync_scroll_policy_for_height(projected_height)
-            self.resize_preserving_center(QSize(self.width(), target_height))
-            self._sync_scroll_policy_for_height(projected_height)
-
-    def _step_content_height(self, current_page: QWidget) -> int:
-        """Return the settled content height for scroll and window sizing."""
-        final_page = (
-            hasattr(self, "step_stack")
-            and self.step_stack.count() > 0
-            and current_page is self.step_stack.widget(self.step_stack.count() - 1)
-        )
-        if final_page:
-            self._sync_review_import_row_heights()
-            page_layout = current_page.layout()
-            if page_layout is not None:
-                page_layout.activate()
-            return current_page.minimumSizeHint().height()
-        if current_page.hasHeightForWidth() and current_page in (
-            self.step_stack.widget(0),
-            self.step_stack.widget(1),
-            self.step_stack.widget(2),
-        ):
-            return max(
-                current_page.minimumSizeHint().height(),
-                current_page.heightForWidth(current_page.width()),
-            )
-        return max(
-            current_page.sizeHint().height(),
-            current_page.minimumSizeHint().height(),
-        )
-
-    def _sync_step_labels(self, current: int) -> None:
-        if not hasattr(self, "step_labels"):
-            return
-        self._sync_step_label_text()
-        for index, label in enumerate(self.step_labels):
-            if index < current:
-                state = "done"
-            elif index == current:
-                state = "active"
-            else:
-                state = "upcoming"
-            label.setProperty("stepState", state)
-            style = label.style()
-            if style is not None:
-                style.unpolish(label)
-                style.polish(label)
-            label.updateGeometry()
-            label.repaint()
-
-    def _sync_step_label_text(self) -> None:
-        if not hasattr(self, "step_labels"):
-            return
-        spacing = 8 * max(len(self._step_titles) - 1, 0)
-        available_width = max(self.width() - 40 - spacing, 0)
-        full_cell_widths = [
-            label.fontMetrics().horizontalAdvance(f"{index}. {title}") + 20
-            for index, (label, title) in enumerate(
-                zip(self.step_labels, self._step_titles, strict=True),
-                start=1,
-            )
-        ]
-        full_width = max(full_cell_widths, default=0) * len(full_cell_widths)
-        self._set_step_titles(compact=full_width > available_width)
-        # Native font metrics can settle after the first layout pass.
-        QTimer.singleShot(0, self._compact_clipped_step_labels)
-
-    def _set_step_titles(self, *, compact: bool) -> None:
-        for index, (label, title) in enumerate(
-            zip(self.step_labels, self._step_titles, strict=True)
-        ):
-            caption = self._compact_step_titles[index] if compact else title
-            text = f"{index + 1}. {caption}"
-            label.setText(self._elide_step_label_text(label, text) if compact else text)
-            label.setToolTip(title if compact else "")
-
-    @staticmethod
-    def _elide_step_label_text(label: QLabel, text: str) -> str:
-        """Fit one compact step label to its styled native content rectangle."""
-        available_width = label.contentsRect().width()
-        if available_width <= 0:
-            return text
-        metrics = label.fontMetrics()
-        if metrics.horizontalAdvance(text) <= available_width:
-            return text
-        for elide_width in range(available_width, -1, -1):
-            fitted = metrics.elidedText(
-                text,
-                Qt.TextElideMode.ElideRight,
-                elide_width,
-            )
-            if metrics.horizontalAdvance(fitted) <= available_width:
-                return fitted
-        return ""
-
-    def _compact_clipped_step_labels(self) -> None:
-        """Use compact step titles when native layout allocation clips text."""
-        if not hasattr(self, "step_labels"):
-            return
-        clipped = any(
-            label.contentsRect().width() > 0
-            and label.fontMetrics().horizontalAdvance(label.text())
-            > label.contentsRect().width() + 1
-            for label in self.step_labels
-        )
-        if clipped:
-            self._set_step_titles(compact=True)
-            for label in self.step_labels:
-                label.updateGeometry()
-
-    def resizeEvent(self, event):  # noqa: N802
-        super().resizeEvent(event)
-        self._sync_step_label_text()
-        if hasattr(self, "scroll_area"):
-            self._fit_step_trees()
-            self._sync_scroll_policy()
-
-    def showEvent(self, event):  # noqa: N802
-        super().showEvent(event)
-        self._sync_step_dialog_geometry()
-        QTimer.singleShot(0, self._fit_step_trees)
-        QTimer.singleShot(0, self._sync_step_dialog_geometry)
-        QTimer.singleShot(0, self._sync_scroll_policy)
-
-    def _sync_scroll_policy(self) -> None:
-        if not hasattr(self, "scroll_area") or not hasattr(self, "step_stack"):
-            return
-        current = self.step_stack.currentWidget()
-        if current is None:
-            return
-        viewport = self.scroll_area.viewport()
-        if viewport is None:
-            return
-        viewport_height = viewport.height()
-        if viewport_height <= 0:
-            return
-        self._sync_scroll_policy_for_height(viewport_height)
-
-    def _sync_scroll_policy_for_height(self, viewport_height: int) -> None:
-        """Apply scrolling against an actual or projected viewport height."""
-        if not hasattr(self, "scroll_area") or not hasattr(self, "step_stack"):
-            return
-        current = self.step_stack.currentWidget()
-        if current is None or viewport_height <= 0:
-            return
-        content_height = self._step_content_height(current)
-        needs_scroll = content_height > viewport_height + 4
-        target_height = content_height if needs_scroll else viewport_height
-        if self.step_stack.minimumHeight() != target_height:
-            self.step_stack.setFixedHeight(target_height)
-        policy = (
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
-            if needs_scroll
-            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        if self.scroll_area.verticalScrollBarPolicy() != policy:
-            self.scroll_area.setVerticalScrollBarPolicy(policy)
-        if policy == Qt.ScrollBarPolicy.ScrollBarAlwaysOff:
-            scrollbar = self.scroll_area.verticalScrollBar()
-            if scrollbar is not None:
-                scrollbar.setValue(0)
-
     def get_result(self) -> dict[str, Any]:
-        choices = self._edited_choices()
-        submission = self._review_render(choices).submission
+        choices = self.review.edited_choices(
+            restore_labels=self._resume_step_after_accept == "Load Labels"
+        )
+        submission = self.review.render(choices).submission
         if self._label_sources.skip_labels or self._initial_choices.get("skip_labels"):
             choices["skip_labels"] = self._label_sources.skip_labels
             if self._resume_step_after_accept and self._label_sources.excluded_carriers:
@@ -1317,7 +247,7 @@ class DataInterpretationPreviewDialog(
                 )
         result: dict[str, Any] = {
             "confirmed": submission.can_submit_for_backend_review,
-            "save_recipe": self.save_recipe_check.isChecked(),
+            "save_recipe": self.review.save_recipe_check.isChecked(),
             "choices": choices,
         }
         if self._label_sources.changed:
@@ -1326,108 +256,6 @@ class DataInterpretationPreviewDialog(
         if self._resume_step_after_accept:
             result["resume_step"] = self._resume_step_after_accept
         return result
-
-    @staticmethod
-    def _wrapped_label(text: str) -> QLabel:
-        label = QLabel(text)
-        label.setWordWrap(True)
-        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        return label
-
-    def _label_detection_text(self) -> str:
-        if (
-            self._label_sources.skip_labels
-            or self._label_sources.extra_sources
-            or self._label_sources.visible_carriers()
-        ):
-            return ""
-        if self._has_internal_event_evidence():
-            return "Events are available inside the EEG files."
-        if self._is_bids_source():
-            return (
-                "No events.tsv is selected. Continue without labels for "
-                "inspection and preprocessing, or choose a source with labels."
-            )
-        return "No label file selected."
-
-    def _label_sources_status_text(self) -> str:
-        if self._label_sources.skip_labels:
-            return (
-                "Skipped labels for now. Supervised dataset generation and "
-                "training remain limited until labels or events are added."
-            )
-        return ""
-
-    def _label_sources_need_rescan_before_matching(self) -> bool:
-        if not hasattr(self, "step_stack"):
-            return False
-        load_labels_index = self._review_target_indices["Load Labels"]
-        return (
-            self.step_stack.currentIndex() == load_labels_index
-            and self._label_sources.changed
-        )
-
-    def _add_label_file(self) -> None:
-        paths, _selected_filter = QFileDialog.getOpenFileNames(
-            self,
-            "Load label file",
-            "",
-            "Label/Event Files (*.mat *.csv *.tsv *.txt);;All Files (*)",
-        )
-        self._add_label_sources(paths)
-
-    def _add_label_folder(self) -> None:
-        path = QFileDialog.getExistingDirectory(
-            self,
-            "Load label folder",
-            "",
-        )
-        self._add_label_sources([path] if path else [], folder=True)
-
-    def _add_label_sources(self, paths: list[str], *, folder: bool = False) -> None:
-        outcomes = self._label_sources.add_sources(paths, folder=folder)
-        skipped_duplicate = "duplicate" in outcomes
-        restored_source = "restored" in outcomes
-        changed = (
-            restored_source
-            or "added" in outcomes
-            or (skipped_duplicate and self._label_sources.skip_labels)
-        )
-        if changed:
-            if (
-                self._label_sources.skip_labels
-                and self._initial_choices.get("skip_labels")
-                and not self._label_sources.changed
-            ):
-                self._toggle_skip_labels()
-                return
-            self._refresh_label_sources(
-                "Label source restored."
-                if restored_source
-                else "Already included sources were skipped."
-                if skipped_duplicate
-                else "",
-                select_loaded=True,
-            )
-            return
-        if skipped_duplicate:
-            self.label_sources_label.setText(
-                "Already included. No new label source added."
-            )
-            self.label_sources_label.setVisible(True)
-        self._sync_scroll_policy()
-
-    def _toggle_skip_labels(self) -> None:
-        self._set_skip_labels(not self._label_sources.skip_labels)
-        self._refresh_label_detection()
-        self.label_sources_label.setText(self._label_sources_status_text())
-        self.label_sources_label.setVisible(bool(self.label_sources_label.text()))
-        if self._label_sources.skip_labels:
-            self._go_next_step()
-        elif self._initial_choices.get("skip_labels"):
-            # A validated skip preview has no carrier plans to restore locally.
-            self._resume_step_after_accept = "Load Labels"
-            self.accept()
 
     def _run_smart_parse(self) -> None:
         filepaths = self.file_tree.recording_paths()
@@ -1441,729 +269,73 @@ class DataInterpretationPreviewDialog(
             return
         self.file_tree.apply_parsed_values(results)
 
-    def _configure_tree(self, tree: QTreeWidget) -> None:
-        tree.setTextElideMode(Qt.TextElideMode.ElideRight)
-        tree.setWordWrap(False)
-        tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        tree.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._apply_tree_palette(tree)
-        header = tree.header()
-        if header is None:
-            return
-        header.setMinimumSectionSize(56)
-        header.setDefaultAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self._fit_tree_columns_to_viewport(tree)
-
     def _fit_all_tree_columns_to_viewport(self) -> None:
-        for name in ("file_tree", "event_tree"):
-            if isinstance(tree := getattr(self, name, None), QTreeWidget):
-                self._fit_tree_columns_to_viewport(tree)
-
-    def _fit_tree_columns_to_viewport(self, tree: QTreeWidget) -> None:
-        metadata = tree is self.file_tree
-        widths = (260, 110, 120, 150, 70) if metadata else (220, 150, 420)
-        viewport = tree.viewport()
-        if viewport is None:
-            return
-        header = tree.header()
-        min_width = header.minimumSectionSize() if header is not None else 56
-        scaled = scaled_column_widths(
-            widths,
-            viewport.width(),
-            min_width=min_width,
-        )
-        if not metadata and self._event_role_items:
-            # Only the final event column contains embedded selectors. Reserve
-            # their current captions, borrowing from the widest column first.
-            needed = max(
-                widget.fontMetrics().horizontalAdvance(widget.currentText()) + 42
-                for widget, _, _ in self._event_role_items
-            )
-            if scaled[2] < needed <= viewport.width() - 2 * min_width:
-                deficit = needed - scaled[2]
-                for index in sorted((0, 1), key=scaled.__getitem__, reverse=True):
-                    shrink = min(scaled[index] - min_width, deficit)
-                    scaled[index] -= shrink
-                    deficit -= shrink
-                scaled[2] = needed
-        for column, width in enumerate(scaled):
-            tree.setColumnWidth(column, width)
-        scrollbar = tree.horizontalScrollBar()
-        if scrollbar is not None:
-            scrollbar.setRange(0, 0)
+        fit_columns(self.file_tree)
+        fit_columns(self.match.internal.event_tree, self.match.internal.events.roles)
 
     def _fit_step_trees(self) -> None:
-        self._fit_compact_tree_height(self.file_tree, min_height=90, row_height_extra=2)
+        fit_compact_height(self.file_tree, min_height=90, row_height_extra=2)
         self._fit_all_tree_columns_to_viewport()
-        self._fit_event_tree_height()
-
-    def _fit_event_tree_height(self) -> None:
-        if not hasattr(self, "event_tree"):
-            return
-        self._fit_compact_tree_height(
-            self.event_tree,
-            min_height=72,
-            row_height_extra=1,
-        )
-        if hasattr(self, "event_group"):
-            if self.event_tree.isVisible() and self.event_layout.count() == 1:
-                self.event_group.setMaximumHeight(self.event_tree.maximumHeight() + 36)
-            else:
-                self.event_group.setMaximumHeight(16777215)
-                self.event_group.updateGeometry()
-
-    @staticmethod
-    def _fit_compact_tree_height(
-        tree: QTreeWidget,
-        *,
-        min_height: int,
-        row_height_extra: int = 0,
-    ) -> None:
-        tree.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        row_count = max(1, tree.topLevelItemCount())
-        heights = (tree.sizeHintForRow(i) for i in range(row_count))
-        row_height = max((h for h in heights if h > 0), default=23) + row_height_extra
-        header = tree.header()
-        header_height = header.height() if header is not None else 28
-        frame_padding = tree.frameWidth() * 2
-        target_height = header_height + (row_count * row_height) + frame_padding + 4
-        tree.setFixedHeight(max(target_height, min_height))
-
-    @staticmethod
-    def _apply_tree_palette(tree: QTreeWidget) -> None:
-        palette = tree.palette()
-        base = QColor("#202020")
-        palette.setColor(QPalette.ColorRole.Base, base)
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor("#242424"))
-        palette.setColor(QPalette.ColorRole.Window, base)
-        palette.setColor(QPalette.ColorRole.Button, base)
-        palette.setColor(QPalette.ColorRole.Text, QColor(Theme.TEXT_MUTED))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor(Theme.TABLE_SELECTION))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(Theme.TEXT_MUTED))
-        tree.setPalette(palette)
-        viewport = tree.viewport()
-        if viewport is not None:
-            viewport.setPalette(palette)
-            viewport.setAutoFillBackground(True)
-
-    def _file_count(self) -> int:
-        preview_count = self.preview.get("file_count")
-        if preview_count is not None:
-            return int(preview_count or 0)
-        files = self.scan_result.get("eeg_files", []) or []
-        if isinstance(files, list):
-            return len(files)
-        return 0
-
-    def _label_carrier_count(self) -> int:
-        preview_count = self.preview.get("label_carrier_count")
-        if preview_count is not None:
-            return int(preview_count or 0)
-        carriers = self.scan_result.get("label_carriers", []) or []
-        if isinstance(carriers, list):
-            return len(carriers)
-        return 0
-
-    def _source_file_preview_text(self) -> str:
-        files = list(self._recording_keys.values())
-        if not files:
-            return "No EEG files discovered yet."
-        visible = files[:3]
-        suffix = (
-            f" +{len(files) - len(visible)} more" if len(files) > len(visible) else ""
-        )
-        return ", ".join(visible) + suffix
-
-    def _selected_eeg_paths(self) -> list[str]:
-        selected_files = self.preview.get("selected_eeg_files")
-        if isinstance(selected_files, list) and selected_files:
-            return [str(path) for path in selected_files if str(path).strip()]
-
-        scan_files = [
-            str(path)
-            for path in self.scan_result.get("eeg_files", []) or []
-            if str(path).strip()
-        ]
-        metadata_preview = self.preview.get("metadata_preview")
-        if isinstance(metadata_preview, list) and metadata_preview:
-            names = [
-                str(item.get("file") or "").strip()
-                for item in metadata_preview
-                if isinstance(item, dict) and str(item.get("file") or "").strip()
-            ]
-            if names:
-                matched = reviewed_target_paths(names, scan_files)
-                return [matched.get(name, name) for name in names]
-
-        file_count = self.preview.get("file_count")
-        selection = str(self.preview.get("source_selection") or "").lower()
-        if (
-            isinstance(file_count, int)
-            and file_count >= 0
-            and "selected" in selection
-            and file_count < len(scan_files)
-        ):
-            return scan_files[:file_count]
-        return scan_files
-
-    def _source_selection_text(self) -> str:
-        selection = str(self.preview.get("source_selection") or "").strip()
-        if selection:
-            return selection
-        source_kind = str(self.scan_result.get("source_kind") or "").lower()
-        if source_kind == "file":
-            return "Single file"
-        if source_kind == "bids":
-            return "BIDS folder"
-        if source_kind == "folder":
-            return "Folder"
-        return source_kind or "Unknown source"
-
-    def _bids_status(self) -> str:
-        bids = self.scan_result.get("bids") or {}
-        if not isinstance(bids, dict) or not bids.get("is_bids"):
-            return "Not detected"
-        return f"{self._bids_entities_summary_text()} · {self._bids_event_count_text()}"
-
-    def _populate_event_tree(self) -> None:
-        self.event_group.setTitle("Event use")
-        event_roles = self.preview.get("event_roles") or {}
-        if isinstance(event_roles, dict):
-            staged_roles = self._nonblank_mapping(
-                self._initial_choices.get("event_roles")
-            )
-            for name, role in event_roles.items():
-                staged_role = staged_roles.get(str(name), str(role))
-                tree_item = QTreeWidgetItem(
-                    [self._event_role_display_name(str(name)), "event use", str(role)]
-                )
-                tree_item.setToolTip(0, f"Source event field: {name}")
-                self.event_tree.addTopLevelItem(tree_item)
-                selector = self._install_event_role_selector(tree_item, staged_role)
-                self._event_role_items.append((selector, str(name), str(role)))
-
-        if self.event_tree.topLevelItemCount() == 0:
-            has_carriers = bool(self.scan_result.get("label_carriers") or [])
-            item_text = (
-                "No additional event choices"
-                if has_carriers
-                else "No label/event carrier detected"
-            )
-            meaning = (
-                "Label files are already matched above."
-                if has_carriers
-                else "Supervised labels require events or a later label import."
-            )
-            self.event_tree.addTopLevelItem(
-                QTreeWidgetItem(
-                    [
-                        item_text,
-                        "recording only",
-                        meaning,
-                    ],
-                ),
-            )
-
-    def _class_map_for_current_label_source(self) -> dict[str, str]:
-        class_map = self.preview.get("class_map") or {}
-        if not isinstance(class_map, dict) or not class_map:
-            return {}
-        class_map_source = str(self.preview.get("class_map_source") or "").strip()
-        if (
-            hasattr(self, "label_source_mode_combo")
-            and self._label_source_mode() == "internal_events"
-            and class_map_source in {"label_carriers", "value_decisions"}
-        ):
-            return {}
-        return self._nonblank_mapping(class_map)
-
-    @staticmethod
-    def _nonblank_mapping(values: Any) -> dict[str, str]:
-        return nonblank_class_map(values) if isinstance(values, dict) else {}
-
-    @staticmethod
-    def _staged_internal_event_roles_from_choices(
-        choices: dict[str, Any],
-    ) -> dict[str, str]:
-        roles: dict[str, str] = {}
-        raw_selection = choices.get("internal_event_selection")
-        selection = raw_selection if isinstance(raw_selection, dict) else {}
-        for code in selection.get("label_event_codes", []) or []:
-            code_text = str(code).strip()
-            if code_text:
-                roles[code_text] = "class label"
-        for code in selection.get("not_label_event_codes", []) or []:
-            code_text = str(code).strip()
-            if code_text:
-                roles[code_text] = "not a label"
-        raw_roles = choices.get("event_roles")
-        if isinstance(raw_roles, dict):
-            for code, role in raw_roles.items():
-                code_text = str(code).strip()
-                role_text = str(role).strip().lower()
-                if code_text and role_text in {"class label", "not a label"}:
-                    roles[code_text] = role_text
-        return roles
-
-    def _build_class_map_rows_widget(self) -> QWidget:
-        container = QFrame()
-        container.setObjectName("DataImportClassMapTable")
-        container.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Fixed,
-        )
-        container.setMinimumHeight(34 + max(len(self._original_class_names), 1) * 30)
-        grid = QGridLayout(container)
-        grid.setContentsMargins(10, 7, 10, 8)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(6)
-
-        code_header = QLabel("Code")
-        code_header.setObjectName("DataImportPairingHeaderLabel")
-        grid.addWidget(code_header, 0, 0)
-        name_header = QLabel("Class name")
-        name_header.setObjectName("DataImportPairingHeaderLabel")
-        grid.addWidget(name_header, 0, 1)
-
-        for index, code in enumerate(self._original_class_names):
-            code_label = QLabel(code)
-            code_label.setObjectName("DataImportPairingFile")
-            code_label.setMinimumHeight(24)
-            grid.addWidget(code_label, index + 1, 0)
-
-            visible_selector = self._class_name_editor(code, container)
-            visible_selector.setMinimumHeight(24)
-            grid.addWidget(visible_selector, index + 1, 1)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 6)
-        return container
-
-    def _load_carrier_plans(self) -> None:
-        carriers = self._label_sources.visible_carriers()
-        suggestions = self._label_carrier_pairing_suggestions(carriers)
-        previous = self._carrier_plans
-        self._carrier_plans = {}
-        saved = self._initial_choices.get("label_carrier_choices")
-        saved = (
-            bind_file_choices(
-                saved,
-                (
-                    str(row.get("path") or row.get("name") or "").strip()
-                    for row in self._label_sources.all_carriers
-                ),
-            )
-            if isinstance(saved, dict)
-            else {}
-        )
-        edits = (
-            self.event_value_editor.changed_decisions_by_carrier()
-            if self.event_value_editor
-            else {}
-        )
-        for carrier in carriers:
-            key = str(carrier.get("path") or carrier.get("name") or "").strip()
-            if not key:
-                continue
-            if key in previous:
-                draft = previous[key]
-                draft.overlay_value_decisions(edits.get(key))
-            else:
-                choices = saved.get(key)
-                draft = CarrierPlacementDraft.from_review(
-                    carrier,
-                    choices if isinstance(choices, dict) else {},
-                    suggestions.get(key, ""),
-                    self._recording_keys,
-                )
-            self._carrier_plans[key] = draft
-        self._carrier_label_rows = self._active_label_row_count()
-        self._carrier_target_codes = self._default_event_order_target_codes()
-
-    def _edited_choices(self) -> dict[str, Any]:
-        choices: dict[str, Any] = {}
-        metadata_overrides = self.file_tree.edited_fields()
-        if metadata_overrides:
-            choices["metadata_overrides"] = metadata_overrides
-        eeg_file_remap = self._remap_choices(self._eeg_file_remap_widgets)
-        if eeg_file_remap:
-            choices["eeg_file_remap"] = eeg_file_remap
-        if (
-            self._label_sources.skip_labels
-            or self._resume_step_after_accept == "Load Labels"
-        ):
-            return choices
-        internal_event_selection = None
-        event_roles = self._event_role_overrides()
-        internal = self._label_source_mode() == "internal_events"
-        # Older reviews can carry only a class map. Once an event changes
-        # role, replace both buckets so a prior selection cannot survive merge.
-        if internal and (
-            self._internal_event_preview_payload()
-            or (
-                self._internal_event_user_roles
-                and self._class_map_for_current_label_source()
-            )
-        ):
-            internal_event_selection = self._current_internal_event_selection()
-            class_map = dict(internal_event_selection["class_map"])
-            event_roles.update(selected_event_roles(internal_event_selection))
-        else:
-            class_map = self._class_map_overrides()
-        if class_map:
-            choices["class_map"] = class_map
-        if event_roles:
-            choices["event_roles"] = event_roles
-        if self._label_sources.excluded_carriers:
-            choices["excluded_label_carriers"] = list(
-                self._label_sources.excluded_carriers
-            )
-        if internal and (
-            internal_event_selection is not None or self._has_embedded_event_evidence()
-        ):
-            choices["label_carrier"] = "embedded_events"
-            if internal_event_selection is not None:
-                choices["internal_event_selection"] = internal_event_selection
-            run_mappings = self._initial_choices.get("run_event_mappings")
-            if isinstance(run_mappings, dict) and run_mappings:
-                choices["run_event_mappings"] = dict(run_mappings)
-        else:
-            required = self._initial_choices.get("required_label_carriers")
-            if isinstance(required, list) and required:
-                choices["required_label_carriers"] = list(required)
-            label_carriers = self._label_carrier_choices()
-            if label_carriers:
-                choices["label_carrier_choices"] = label_carriers
-        label_carrier_remap = self._remap_choices(self._label_carrier_remap_widgets)
-        if label_carrier_remap:
-            choices["label_carrier_remap"] = label_carrier_remap
-        return choices
-
-    def _has_embedded_event_evidence(self) -> bool:
-        """Check for recording or role evidence without a selection table."""
-        event_roles = self.preview.get("event_roles")
-        return bool(self._recording_keys) or (
-            isinstance(event_roles, dict)
-            and "internal_events" in {str(key) for key in event_roles}
-        )
-
-    def _class_map_overrides(self) -> dict[str, str]:
-        names = self._current_class_names()
-        if names == self._original_class_names:
-            return {}
-        return {code: name for code, name in names.items() if name}
-
-    def _class_name_editor(self, code: str, parent: QWidget) -> QComboBox:
-        current_value = self._initial_class_name(code)
-        selector = QComboBox(parent)
-        self._prepare_table_combo(selector)
-        selector.setEditable(True)
-        selector.setPlaceholderText("Optional class name")
-        selector.setToolTip("Edit the class label used for training and recipe replay.")
-        if not current_value:
-            selector.addItem("", "")
-        for display, value in self._class_label_choices(current_value):
-            selector.addItem(display, value)
-        current_index = selector.findData(current_value)
-        if current_index >= 0:
-            selector.setCurrentIndex(current_index)
-        elif current_value:
-            selector.setEditText(self._label_choice_display(current_value))
-        self._class_editors[code] = selector
-        if self._label_source_mode() == "internal_events":
-            # Restore the text over the original choices. Creating a new suggestion
-            # from a draft would lowercase custom names when switching sources.
-            if code in self._internal_class_name_edits:
-                selector.setEditText(self._internal_class_name_edits[code])
-            selector.currentTextChanged.connect(
-                lambda text: self._internal_class_name_edits.update({code: text})
-            )
-        selector.currentTextChanged.connect(self._handle_event_value_decisions_changed)
-        return selector
-
-    def _initial_class_name(self, code: str) -> str:
-        return self._saved_class_names.get(code, self._original_class_names[code])
-
-    def _current_class_names(self) -> dict[str, str]:
-        return {code: self._class_name(code) for code in self._original_class_names}
-
-    def _class_name(self, code: str) -> str:
-        selector = self._class_editors.get(code)
-        if selector is None:
-            return self._initial_class_name(code).strip()
-        current_text = selector.currentText().strip()
-        original_text = self._original_class_names[code].strip()
-        if current_text == original_text:
-            return original_text
-        matching_index = selector.findText(
-            current_text,
-            Qt.MatchFlag.MatchFixedString,
-        )
-        if matching_index >= 0:
-            data = selector.itemData(matching_index)
-            if isinstance(data, str) and data.strip():
-                return data.strip()
-        return current_text.replace("_", " ").strip()
-
-    def _event_role_overrides(self) -> dict[str, str]:
-        current = {
-            name: role
-            for selector, name, _original in self._event_role_items
-            if (role := self._combo_current_data(selector))
-        }
-        if any(
-            current.get(name, "") != original
-            for _, name, original in self._event_role_items
-        ):
-            return current
-        return {}
-
-    def _install_event_role_selector(
-        self,
-        item: QTreeWidgetItem,
-        current_value: str,
-    ) -> QComboBox:
-        choices = [
-            ("Class cue", "class cue"),
-            ("Class label candidate", "class label candidate"),
-            ("Time anchor", "time anchor"),
-            ("Trial start", "trial start"),
-            ("Response", "response"),
-            ("Artifact", "artifact"),
-            ("Boundary", "boundary"),
-            ("Run marker", "run marker"),
-            ("Ignored", "ignored"),
-        ]
-        selector = self._rule_combo(
-            choices,
-            current_value,
-            "Choose how this event should be used in the recipe.",
-        )
-        self.event_tree.setItemWidget(item, 2, selector)
-        return selector
-
-    def _label_carrier_choices(self) -> dict[str, dict[str, Any]]:
-        choices: dict[str, dict[str, Any]] = {}
-        value_decisions = (
-            self.event_value_editor.changed_decisions_by_carrier()
-            if self.event_value_editor is not None
-            else {}
-        )
-        global_rules = {
-            "label_field": self._combo_current_data(self.rule_label_field_combo),
-            "granularity": self._label_granularity,
-            "role": self._combo_current_data(self.rule_use_as_combo),
-        }
-        placement = self._placement_method
-        duration_field = self._combo_current_data(self.interval_duration_combo)
-        if placement != "eeg_event" or self._target_event_code_selection is not None:
-            global_rules["anchor"] = self._placement_alignment()
-        defaults = (
-            self._event_order_target_codes()
-            if placement == "eeg_event" and self._target_choices
-            else []
-        )
-        rule = global_rules if self._label_rule_controls_changed else {}
-        explicit_time = (
-            self._combo_current_data(self.rule_time_model_combo)
-            if placement == "time_field"
-            else ""
-        )
-        for key, draft in self._carrier_plans.items():
-            codes: list[str] = []
-            if placement == "eeg_event":
-                codes = draft.event_targets(self._target_event_code_selection, defaults)
-            fallback = (
-                str(draft.original.get("time_model") or "").strip() or "trial_order"
-            )
-            time_model = explicit_time or fallback
-            if placement != "eeg_event" and not explicit_time:
-                time_model = CarrierPlacementDraft.anchor_time_model(
-                    global_rules["anchor"], draft.original, fallback=fallback
-                )
-            changes = draft.edited_choices(
-                rule,
-                placement=placement,
-                duration_field=duration_field,
-                time_model=time_model,
-                target_codes=codes,
-                decisions=value_decisions.get(key),
-            )
-            if changes:
-                choices[key] = changes
-        return choices
-
-    @staticmethod
-    def _combo_current_data(selector: QComboBox) -> str:
-        value = selector.currentData()
-        return str(value).strip() if value is not None else ""
-
-    @staticmethod
-    def _remap_choices(selectors: dict[str, QComboBox]) -> dict[str, str]:
-        choices: dict[str, str] = {}
-        for saved, selector in selectors.items():
-            value = selector.currentData()
-            if value is not None and str(value):
-                choices[saved] = str(value)
-        return choices
-
-    def _event_value_decisions_ready_for_recheck(self) -> bool:
-        editor = self.event_value_editor
-        return bool(editor is not None and editor.is_complete() and editor.has_edits())
-
-    def _match_labels_need_fresh_review(self) -> bool:
-        """Return whether visible edits cover every current actionable review item."""
-        review = self._validation_review
-        actionable_targets = {item.target_step for item in review.actionable_items}
-        if not review.is_valid or not actionable_targets:
-            return False
-        choices = self._edited_choices()
-        if not actionable_targets.issubset(self._edited_action_targets(choices)):
-            return False
-        selection = choices.get("internal_event_selection")
-        return not self._has_unresolved_required_decisions(
-            self._label_placement_needs_review(selection=selection)
-        )
-
-    def _event_value_carrier_plans(self) -> list[dict[str, Any]]:
-        return [draft.reviewed for draft in self._carrier_plans.values()]
-
-    def _handle_event_value_decisions_changed(self) -> None:
-        if (
-            hasattr(self, "apply_button")
-            and self.step_stack.currentIndex() == self.step_stack.count() - 1
-        ):
-            self._sync_edited_review()
-        else:
-            self._sync_apply_state()
-
-    def _sync_edited_review(self) -> None:
-        self._sync_apply_state(refresh_review=True)
+        self.match.internal.fit_tree()
 
     def _sync_apply_state(self, *, refresh_review: bool = False) -> None:
         if not hasattr(self, "apply_button"):
             self._sync_next_button_state()
             return
-        render = self._review_render()
-        self._sync_next_button_state(render.placement_needs_review)
+        final_step = self.step_stack.currentIndex() == self.step_stack.count() - 1
+        render = self.review.render()
+        self._sync_next_button_state(render.placement.needs_review)
         can_submit = render.submission.can_submit_for_backend_review
-        checked = can_submit and bool(self._save_recipe_preference)
-        with QSignalBlocker(self.save_recipe_check):
-            self.save_recipe_check.setChecked(checked)
-        self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
-        if refresh_review:
-            self._refresh_review(render)
+        self.review.sync_save(can_submit)
+        if refresh_review or final_step:
+            self.review.refresh(render, final_step=final_step)
 
         # EnabledChange can synchronously edit a mapping and refresh both buttons.
         self.apply_button.setEnabled(can_submit)
-        self.save_recipe_check.setEnabled(self.apply_button.isEnabledTo(self))
+        self.review.save_recipe_check.setEnabled(self.apply_button.isEnabledTo(self))
 
-    def _sync_next_button_state(self, needs_review: bool | None = None) -> None:
-        if not hasattr(self, "next_button") or not hasattr(self, "step_stack"):
-            return
-        if self.step_stack.currentIndex() != self._review_target_indices.get(
-            "Match Labels"
-        ):
-            self.next_button.setEnabled(True)
-            self.next_button.setToolTip("")
-            return
-
-        needs_backend_refresh = self._label_preview_requires_backend_refresh()
-        if needs_review is None:
-            needs_review = self._label_placement_needs_review()
-        self.next_button.setEnabled(not needs_review or needs_backend_refresh)
-        if needs_backend_refresh:
+    def _sync_next_button_state(self, needs_review: bool | None = None) -> bool:
+        """Render Next and report whether it requests a backend refresh."""
+        if not hasattr(self, "next_button"):
+            return False
+        current = self.step_stack.currentIndex()
+        matching = current == self._review_target_indices["Match Labels"]
+        refresh = matching and self.match.requires_refresh()
+        if matching and not refresh and needs_review is None:
+            needs_review = self.match.review().needs_review
+        blocked = matching and not refresh and bool(needs_review)
+        self.next_button.setEnabled(not blocked)
+        tooltip = ""
+        if refresh:
             self.next_button.setText("Refresh label preview")
-            self.next_button.setToolTip(
-                "Refresh the preview using the selected label source and field."
+            tooltip = "Refresh the preview using the selected label source and field."
+        elif current + 1 < len(self._step_titles):
+            self.next_button.setText(f"Next: {self._step_titles[current + 1]}")
+            if blocked:
+                tooltip = (
+                    "Resolve label matching before continuing to Review and Import."
+                )
+        self.next_button.setToolTip(tooltip)
+        return refresh
+
+    def _go_to_review_target(self, target_step: str) -> None:
+        index = self._review_target_indices.get(target_step)
+        if index is None:
+            return
+        self._go_to_step(index)
+        self._focus_review_target(target_step)
+
+    def _focus_review_target(self, target_step: str) -> None:
+        if target_step == "Review Metadata" and hasattr(self, "file_tree"):
+            self.file_tree.setFocus(Qt.FocusReason.OtherFocusReason)
+            item = self.file_tree.topLevelItem(0)
+            if item is not None:
+                self.file_tree.setCurrentItem(item)
+            return
+        if target_step == "Match Labels":
+            self.match.placement.placement_card.setFocus(
+                Qt.FocusReason.OtherFocusReason
             )
-        elif needs_review:
-            self.next_button.setText("Next: Review and Import")
-            self.next_button.setToolTip(
-                "Resolve label matching before continuing to Review and Import."
-            )
-        else:
-            self.next_button.setText("Next: Review and Import")
-            self.next_button.setToolTip("")
-
-    def _remember_save_recipe_preference(self, checked: bool) -> None:
-        self._save_recipe_preference = bool(checked)
-        self.save_recipe_check.setText(self._pending_recipe_action_text(checked))
-        self._refresh_review_import_summary()
-
-    @staticmethod
-    def _replacement_options(summary: Any) -> dict[str, list[dict[str, Any]]]:
-        """Bind the selectors and their required counts to the same reviewed options."""
-        if not isinstance(summary, dict):
-            return {}
-        result = {}
-        for kind in ("eeg_file", "label_carrier"):
-            options = summary.get(f"{kind}_remap_options") or []
-            rows = [item for item in options if isinstance(item, dict)]
-            if rows:
-                result[kind] = rows
-        return result
-
-    @staticmethod
-    def _label_choice_display(value: str) -> str:
-        cleaned = value.replace("_", " ").strip()
-        return cleaned[:1].upper() + cleaned[1:] if cleaned else value
-
-    @staticmethod
-    def _class_label_choices(current_value: str) -> list[tuple[str, str]]:
-        common_values = [
-            "left",
-            "left hand",
-            "right hand",
-            "feet",
-            "tongue",
-            "rest",
-            "target",
-            "non-target",
-        ]
-        normalized_current = current_value.replace("_", " ").strip().lower()
-        values = (
-            [normalized_current, *common_values]
-            if normalized_current and normalized_current not in common_values
-            else common_values
-        )
-        return [
-            (DataInterpretationPreviewDialog._label_choice_display(value), value)
-            for value in values
-            if value
-        ]
-
-    @staticmethod
-    def _event_role_display_name(value: str) -> str:
-        if value == "label_carrier":
-            return "External label source"
-        if value == "internal_events":
-            return "Internal EEG events"
-        return DataInterpretationPreviewDialog._label_choice_display(value)
-
-    def _label_carrier_pairing_suggestions(
-        self,
-        carriers: list[dict[str, Any]],
-    ) -> dict[str, str]:
-        pairing = resolve_label_file_pairing(
-            carriers,
-            list(self._recording_keys),
-        )
-        return {
-            carrier_path: self._recording_keys[eeg_file]
-            for eeg_file, carrier_path in pairing.file_mapping.items()
-        }
-
-    @staticmethod
-    def _prepare_table_combo(selector: QComboBox) -> None:
-        selector.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        selector.setMinimumContentsLength(1)
-        selector.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Fixed,
-        )
+            return
+        if target_step == "Load Labels":
+            self.labels.add_label_file_btn.setFocus(Qt.FocusReason.OtherFocusReason)

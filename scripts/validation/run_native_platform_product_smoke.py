@@ -45,7 +45,6 @@ REQUIRED_ISOLATED_ENV = tuple(_RELATIVE_PATHS)
 PANEL_NAMES = ("dataset", "preprocess", "training", "evaluation", "visualization")
 PANEL_TIMEOUT_MS = 20_000
 MAX_PANEL_TIMEOUT_MS = 60_000
-SHUTDOWN_TIMEOUT_MS = 20_000
 
 
 def _resolved_child(path: str | Path, root: Path) -> Path:
@@ -127,7 +126,7 @@ def run_native_product_smoke(
     isolated_environment = validate_isolated_environment(expected_isolated_root)
     isolated_root = Path(expected_isolated_root).expanduser().resolve()
 
-    from PyQt6.QtCore import QEventLoop, QSettings, QTimer
+    from PyQt6.QtCore import QSettings
     from PyQt6.QtGui import QGuiApplication
     from PyQt6.QtWidgets import QApplication
 
@@ -144,14 +143,16 @@ def run_native_product_smoke(
     app = QApplication.instance()
     if not isinstance(app, QApplication):
         app = QApplication([sys.argv[0]])
-    app.setQuitOnLastWindowClosed(False)
     qt_platform = QGuiApplication.platformName()
     if qt_platform != expected_platform:
         raise RuntimeError(
             f"Expected native Qt platform {expected_platform!r}, got {qt_platform!r}."
         )
 
-    from scripts.validation.ui_navigation import open_workflow_panel
+    from scripts.validation.ui_navigation import (
+        observe_window_close,
+        open_workflow_panel,
+    )
     from XBrainLab.backend.application import (
         CommandName,
         NewSessionCommand,
@@ -166,7 +167,6 @@ def run_native_product_smoke(
     study = Study()
     service = get_application_service(study)
     window: MainWindow | None = None
-    shutdown_snapshots: list[dict[str, Any]] = []
     materialized_panels: list[dict[str, str]] = []
     try:
         initial_publication = service.get_view_publication()
@@ -180,7 +180,6 @@ def run_native_product_smoke(
             )
 
         window = MainWindow(study)
-        window.shutdown_completed.connect(shutdown_snapshots.append)
         window.show()
         app.processEvents()
 
@@ -208,23 +207,8 @@ def run_native_product_smoke(
                         "ApplicationService shutdown did not complete."
                     )
             else:
-                shutdown_loop = QEventLoop()
-
-                window.shutdown_completed.connect(shutdown_loop.quit)
-                shutdown_timer = QTimer()
-                shutdown_timer.setSingleShot(True)
-                shutdown_timer.timeout.connect(shutdown_loop.quit)
-                shutdown_timer.start(SHUTDOWN_TIMEOUT_MS)
-                QTimer.singleShot(0, window.close)
-                try:
-                    shutdown_loop.exec()
-                finally:
-                    shutdown_timer.stop()
-                    window.shutdown_completed.disconnect(shutdown_loop.quit)
-                app.processEvents()
-                if not shutdown_snapshots or not shutdown_snapshot_is_clean(
-                    shutdown_snapshots[-1]
-                ):
+                shutdown = observe_window_close(app, window)
+                if not shutdown["ok"]:
                     raise RuntimeError(  # noqa: TRY301 - preserve primary failure
                         "MainWindow did not publish a clean terminal shutdown snapshot."
                     )
@@ -256,7 +240,7 @@ def run_native_product_smoke(
         "initial_generation": initial_publication.generation,
         "final_generation": final_publication.generation,
         "new_session_ok": new_session_result.ok,
-        "shutdown": shutdown_snapshots[-1],
+        "shutdown": shutdown["snapshot"],
     }
 
 

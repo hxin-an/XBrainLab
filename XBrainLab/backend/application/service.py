@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import replace
+from copy import copy
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
-from threading import Lock
-from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from threading import current_thread
+from typing import TYPE_CHECKING, Any, TypeGuard
+from weakref import ref
 
 from XBrainLab.backend.application.saliency_state import (
     VisualizationProductPort,
@@ -31,34 +32,52 @@ from XBrainLab.backend.utils.public_diagnostics import (
     public_exception_message,
     safe_exception_type_name,
 )
-from XBrainLab.scripting.projection import check_script_recipe, project_python_script
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
+from XBrainLab.scripting.projection import check_script_recipe
 
+from . import evaluation_work, saliency_render_work
+from . import synchronous_training_lifecycle as synchronous
 from .application_publication_lifecycle import ApplicationPublicationLifecycle
 from .application_shutdown_lifecycle import (
     ApplicationShutdownLifecycleCoordinator,
 )
-from .bids_montage_coordinator import BidsMontagePreparationCoordinator
 from .bids_montage_preparation import MontagePreparationSnapshot
 from .capabilities import (
-    RECOVERY_COMMAND_NAMES,
     CapabilityPolicy,
+    active_work_blocker,
 )
-from .command_gate import CommandAccess, command_access, ensure_command_allowed
+from .command_gate import (
+    CommandAccess,
+    command_access,
+    ensure_command_allowed,
+    validated_command_name,
+)
 from .commands import (
     ApplyInterpretationCommand,
     ApplyMontageCommand,
+    ClearDatasetsCommand,
+    ClearTrainingHistoryCommand,
     Command,
     CommandName,
+    ConfigureTrainingCommand,
     CreateEpochCommand,
+    DiscardTrainingPreparationCommand,
     EvaluateCommand,
+    NewSessionCommand,
     PreprocessCommand,
     QueryStateCommand,
     ReloadInterpretationRecipeCommand,
+    RemoveFilesCommand,
+    ResetPreprocessCommand,
+    ResetSessionCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
+    SaveDatasetSplitCommand,
+    SaveInterpretationRecipeCommand,
     StopTrainingCommand,
     TableEdit,
     TrainCommand,
+    UpdateMetadataCommand,
     VisualizeCommand,
     command_name,
 )
@@ -66,7 +85,6 @@ from .data_interpretation_discovery_preparation import (
     DiscoveryCommand,
     InterpretationDiscoveryPlan,
 )
-from .data_table_service import DataTableCommandService
 from .dataset_split_preview import (
     DatasetSplitContextPublication,
     DatasetSplitContextRequest,
@@ -88,8 +106,6 @@ from .evaluation_render import (
     EvaluationRenderPublisher,
     EvaluationRenderRequest,
 )
-from .evaluation_work import EvaluationWorkController
-from .lifecycle_service import LifecycleCommandService
 from .montage_preparation_lifecycle import MontagePreparationWork
 from .owned_work import (
     OwnedOperationCancelledError,
@@ -102,10 +118,8 @@ from .owned_work import (
     owned_operation_diagnostics,
     owned_work_checkpoint,
 )
-from .pipeline_transaction import PipelineStateTransaction
 from .preprocess_preparation import (
     PreprocessMutationPlan,
-    preprocess_boundary_matches,
     reviewed_channel_selection_matches,
     uses_prepared_preprocess,
 )
@@ -114,7 +128,6 @@ from .preprocess_render import (
     PreprocessRenderPublisher,
     PreprocessRenderRequest,
 )
-from .preprocess_service import PreprocessCommandService
 from .query_state_service import QueryStateCommandService
 from .resource_guard import (
     TrainingResourcePreviewContext,
@@ -126,40 +139,26 @@ from .results import (
     CommandResult,
     ErrorType,
     HandlerResult,
+    copy_json_diagnostic_fields,
     rejected_precondition,
     unpack_handler_result,
 )
-from .saliency_coverage import SaliencyCoverageProjector
 from .saliency_render import (
     SaliencyRenderPublication,
     SaliencyRenderPublisher,
     SaliencyRenderRequest,
 )
-from .saliency_render_work import SaliencyRenderWorkController
 from .state import (
     ApplicationStateSnapshot,
-    DatasetStateSnapshot,
-    ErrorSnapshot,
-    InterpretationStateSnapshot,
     PreparedCommandBoundary,
     only_montage_preparation_status_changed,
 )
-from .state_read_models import TrainingStateReadModel
-from .state_service import StateSnapshotService
-from .synchronous_training_lifecycle import (
-    SynchronousTrainingLifecycleCoordinator,
-)
+from .study_session import SCRIPT_CHANGED, _StudySession
 from .training_operation_monitor import TrainingOperationMonitor
-from .training_recommendation import (
-    TrainingRecommendation,
-    TrainingRecommendationService,
-)
+from .training_recommendation import TrainingRecommendation
 from .training_resource_preview_coordinator import (
     TrainingResourcePreviewCoordinator,
     TrainingResourcePreviewTicket,
-)
-from .training_runtime import (
-    StudyTrainingRuntime,
 )
 from .training_snapshot import (
     model_signal_context_snapshot as build_model_signal_context_snapshot,
@@ -170,7 +169,6 @@ from .view_event_publisher import (
 )
 from .view_publication import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-    ApplicationViewCoordinator,
     ApplicationViewPublication,
     InterpretationReviewIdentity,
     training_change_diagnostics,
@@ -178,6 +176,8 @@ from .view_publication import (
 )
 
 if TYPE_CHECKING:
+    from XBrainLab.backend.evaluation.results import EvaluationSummaryIdentity
+
     from .analysis_service import AnalysisCommandService
     from .data_interpretation_apply_preparation import InterpretationApplyPlan
     from .data_interpretation_service import DataInterpretationCommandService
@@ -194,6 +194,7 @@ if TYPE_CHECKING:
         | CreateEpochCommand
     )
 
+_BUSY_MESSAGE = "Wait for the active operation to finish."
 _CLOSING_MESSAGE = (
     "XBrainLab is closing. Wait for shutdown to finish or cancel closing."
 )
@@ -234,6 +235,16 @@ def _preparation_stages(command: _PreparedCommand) -> tuple[str, str, str]:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _Admission:
+    """One locked execution. A reentrant read may see newer state than the view."""
+
+    name: CommandName
+    access: CommandAccess
+    before: ApplicationStateSnapshot
+    publication: ApplicationViewPublication
+
+
 class ApplicationService(Observable):
     """Command spine composed from Study-owned domain ports."""
 
@@ -241,137 +252,95 @@ class ApplicationService(Observable):
         super().__init__()
         self.study = study if study is not None else Study()
         self._command_lock = self.study._application_command_lock
-        self.training_runtime = StudyTrainingRuntime(self.study)
         self.dataset = self.study.dataset_state_service
         self.preprocess: PreprocessProductPort = self.study.preprocess_state_service
         self.training: TrainingProductPort = self.study.training_state_service
         self.visualization: VisualizationProductPort = (
             self.study.visualization_state_service
         )
-        self.training_state = TrainingStateReadModel(self.training_runtime)
-        self._last_error: ErrorSnapshot | None = None
-        self._command_admission_lock = Lock()
         self.owned_work = OwnedWorkRegistry()
-        self._synchronous_training_lifecycle_lock = (
-            self.study._synchronous_training_lifecycle_lock
-        )
-        self._mutation_in_progress = False
-        self._publication_delivery_fence_depth = 0
+        with self.study._application_service_lock:
+            current = self.study._application_session
+            session = current() if current else None
+            peers = session.peers() if session else ()
+            if not peers or session is None:
+                session = _StudySession(self.study)
+            else:
+                # A direct Study change may predate attachment. Never sample a
+                # writer's staged data or wait on it with the runtime cache locked.
+                with try_lock(self._command_lock) as acquired:
+                    if (
+                        acquired
+                        and not self.study._publication_deferred
+                        and not self.study._application_writer.locked()
+                    ):
+                        session.views.refresh_opportunistic()
+            self._session = session
+            self._configure_handle(session)
+            # A peer can finish closing during attachment. Its subscriptions
+            # remain ours until we release this lock. Use the same membership.
+            self._configure_lifecycles(
+                peers[0].publication_lifecycle if peers else None
+            )
+            # Subscription can synchronously publish. All callbacks must be ready.
+            self._session.members = tuple(ref(other) for other in (*peers, self))
+            try:
+                self.publication_lifecycle.start()
+            except BaseException:
+                self._session.members = tuple(ref(other) for other in peers)
+                raise
+            self.study._application_session = ref(self._session)
 
-        self._configure_commands()
-        self._configure_views()
-        self._configure_lifecycles()
-        # Subscription can synchronously publish. All callbacks must be ready.
-        self.publication_lifecycle.start()
+    @property
+    def _peers(self) -> tuple[ApplicationService, ...]:
+        return self._session.peers()
 
-    def _configure_commands(self) -> None:
-        self.pipeline_transaction = PipelineStateTransaction(
-            self.study,
-            training_runtime=self.training_runtime,
-        )
-        self.data_table = DataTableCommandService(dataset=self.dataset)
-        self._montage_only_publication_revision: int | None = None
-        self.bids_montage_preparation = BidsMontagePreparationCoordinator(
-            commit_publication=self._commit_bids_montage_publication,
-        )
-        self.preprocess_commands = PreprocessCommandService(
-            preprocess=self.preprocess,
-            dataset=self.dataset,
-            pipeline_transaction=self.pipeline_transaction,
-            project_epoch=lambda: self.bids_montage_preparation.project_to_epoch(
-                self.study.epoch_data
-            ),
-        )
-        self.training_recommendation = TrainingRecommendationService()
+    def _configure_handle(self, session: _StudySession) -> None:
+        self.training_runtime = session.training_runtime
+        self.bids_montage_preparation = session.bids_montage_preparation
+        self.pipeline_transaction = session.pipeline_transaction
+        self.data_table = session.data_table
+        self.preprocess_commands = session.preprocess_commands
+        self.training_recommendation = session.recommendation
+        self.state_snapshot = session.state_snapshot
+        # Share the publication store, but give each writer a distinct identity.
+        self._view_coordinator = copy(session.views)
         self.training_resource_preview = TrainingResourcePreviewCoordinator(
             estimate=lambda request,
             context: self.training_commands.get_resource_preview(request, context),
             generation_is_current=self._training_preview_generation_is_current,
             registry=self.owned_work,
         )
-        self.lifecycle = LifecycleCommandService(
-            dataset=self.dataset,
-            clear_training_configuration=self._clear_training_configuration,
-            clear_interpretation=lambda: (
-                self.interpretation.clear() if "interpretation" in vars(self) else None
-            ),
-            get_state=self.get_state,
-            pipeline_transaction=self.pipeline_transaction,
-        )
 
-    def _configure_views(self) -> None:
-        self.state_snapshot = StateSnapshotService(
-            study=self.study,
-            dataset=self.dataset,
-            preprocess=self.preprocess,
-            training=self.training_state,
-            training_runtime=self.training_runtime,
-            dataset_split_state=self._dataset_split_state,
-            interpretation_snapshot=lambda: (
-                self.interpretation.snapshot()
-                if "interpretation" in vars(self)
-                else InterpretationStateSnapshot()
-            ),
-            saliency_coverage_projector=SaliencyCoverageProjector(),
-            training_recommendation=self.training_recommendation,
-            montage_snapshot_provider=self.bids_montage_preparation.snapshot,
-            effective_montage_provider=(
-                self.bids_montage_preparation.effective_montage
-            ),
-            bids_restore_available_provider=(
-                self.bids_montage_preparation.can_restore_bids
-            ),
-        )
-        self._view_coordinator = ApplicationViewCoordinator(
-            build_state=lambda boundary: self.state_snapshot.build(
-                boundary=boundary, last_error=self._last_error
-            ),
-            build_training_history=self.state_snapshot.training_history,
-            build_data_summary_rows=self.dataset.get_active_data_rows,
-            capture_training_boundary=self.state_snapshot.capture_training_read_boundary,
-            generations=self.study._application_view_generations,
-            training_snapshot_read=self.training_runtime.snapshot_read,
-        )
+        montage = self.bids_montage_preparation
+        boundary = self.state_snapshot.capture_training_read_boundary
+        summary = self._view_coordinator.committed_summary
         self.query_state_commands = QueryStateCommandService(
-            dataset=self.dataset,
-            state_builder=self.state_snapshot,
+            dataset=self.dataset, state_builder=self.state_snapshot
         )
         self.saliency_render = SaliencyRenderPublisher(
             training_runtime=self.training_runtime,
-            get_publication=self._view_coordinator.committed_summary,
-            capture_training_boundary=(
-                self.state_snapshot.capture_training_read_boundary
-            ),
-            effective_montage_provider=(
-                self.bids_montage_preparation.effective_montage
-            ),
-        )
-        self.saliency_render_work = SaliencyRenderWorkController(
-            registry=self.owned_work,
-            publish=self.saliency_render.publish,
+            get_publication=summary,
+            capture_training_boundary=boundary,
+            effective_montage_provider=montage.effective_montage,
         )
         self.evaluation_render = EvaluationRenderPublisher(
             training_runtime=self.training_runtime,
-            get_publication=self._view_coordinator.committed_summary,
-            capture_training_boundary=(
-                self.state_snapshot.capture_training_read_boundary
-            ),
-        )
-        self.evaluation_work = EvaluationWorkController(
-            registry=self.owned_work,
-            render=self.evaluation_render.publish,
+            get_publication=summary,
+            capture_training_boundary=boundary,
         )
         self.preprocess_render = PreprocessRenderPublisher(
-            dataset=self.dataset,
-            get_publication=self._view_coordinator.committed_summary,
+            dataset=self.dataset, get_publication=summary
         )
         self.dataset_split_preview = DatasetSplitPreviewPublisher(
-            dataset=self.dataset,
+            get_epoch_data=self.dataset.get_epoch_data,
             generator_factory=self.study.get_datasets_generator,
-            get_publication=self._view_coordinator.committed_summary,
+            get_publication=summary,
         )
 
-    def _configure_lifecycles(self) -> None:
+    def _configure_lifecycles(
+        self, existing: ApplicationPublicationLifecycle | None
+    ) -> None:
         self._view_event_publisher = ApplicationViewEventPublisher(
             initial_revision=self._view_coordinator.revision,
             deliver=lambda publication: self.notify_delivery(
@@ -382,83 +351,45 @@ class ApplicationService(Observable):
                 UnobservedDeliveryPolicy.ACKNOWLEDGE_WITHOUT_RENDER
             ),
         )
-        self.publication_lifecycle = ApplicationPublicationLifecycle(
-            training_events=self.study.training_state_service,
-            training_runtime=self.training_runtime,
-            visualization=self.visualization,
-            state_snapshot=self.state_snapshot,
-            command_lock=self._command_lock,
-            command_admission_lock=self._command_admission_lock,
-            is_closed=(
-                lambda: self.shutdown_lifecycle.is_closing
-                or self.shutdown_lifecycle.is_closed
-            ),
-            is_mutation_in_progress=self._publication_delivery_is_fenced,
-            is_shutdown_fenced=(lambda: self.shutdown_lifecycle.is_shutdown_fenced),
-            views=self._view_coordinator,
-            events=self._view_event_publisher,
-        )
-        self.training_publications = self.publication_lifecycle.coordinator
+        peers = self._session.peers
         self.shutdown_lifecycle = ApplicationShutdownLifecycleCoordinator(
-            command_admission_lock=self._command_admission_lock,
-            command_lock=self._command_lock,
-            synchronous_training_lifecycle_lock=(
-                self._synchronous_training_lifecycle_lock
-            ),
-            training=self.training,
+            study=self.study,
             training_runtime=self.training_runtime,
             dataset_split_preview=self.dataset_split_preview,
-            publication_lifecycle=self.publication_lifecycle,
             views=self._view_coordinator,
-            wait_for_synchronous_training_quiescence=(
-                lambda limit: self.synchronous_training_lifecycle.wait_until_quiescent(
-                    timeout=limit
-                )
+            has_active_service=lambda: any(
+                not peer.shutdown_lifecycle.snapshot().stopping for peer in peers()
             ),
         )
+
+        def lifecycles() -> tuple[ApplicationPublicationLifecycle, ...]:
+            return tuple(peer.publication_lifecycle for peer in peers())
+
+        self.publication_lifecycle = ApplicationPublicationLifecycle(
+            study=self.study,
+            training_runtime=self.training_runtime,
+            state_snapshot=self.state_snapshot,
+            shutdown=self.shutdown_lifecycle,
+            views=self._view_coordinator,
+            events=self._view_event_publisher,
+            peers=lifecycles,
+            existing=existing,
+            deliver_view=self._deliver_committed_view,
+        )
+        self.training_publications = self.publication_lifecycle.coordinator
         self.training_operation_monitor = TrainingOperationMonitor(
             training_runtime=self.training_runtime,
             registry=self.owned_work,
             shutdown_snapshot=self.shutdown_lifecycle.snapshot,
         )
-        self.synchronous_training_lifecycle = SynchronousTrainingLifecycleCoordinator(
-            training_runtime=self.training_runtime,
-            terminal_notifications=self.training,
-            retry_terminal_delivery=self.training_publications.retry_training_terminal_delivery,
-            command_lock=self._command_lock,
-            complete_training=self._complete_synchronous_training,
-            committed_publication=self._view_coordinator.committed,
-            handler_failure=self._handler_failure_result,
-            completion_is_closed=lambda: self.shutdown_lifecycle.is_closed,
-        )
 
-    @cached_property
+    @property
     def interpretation(self) -> DataInterpretationCommandService:
-        """Construct the real interpretation owner only when a workflow needs it."""
-        from .data_interpretation_service import (  # noqa: PLC0415
-            DataInterpretationCommandService,
-        )
+        return self._session.review_commands()
 
-        return DataInterpretationCommandService(
-            self.dataset,
-            data_filepath=StateSnapshotService.data_filepath,
-            pipeline_transaction=self.pipeline_transaction,
-        )
-
-    @cached_property
+    @property
     def dataset_generation(self) -> DatasetGenerationCommandService:
-        """Construct the split owner on first command, not on state reads."""
-        from .dataset_generation_service import (  # noqa: PLC0415
-            DatasetGenerationCommandService,
-        )
-
-        return DatasetGenerationCommandService(
-            study=self.study,
-            training=self.training,
-            has_trainer=self.training_runtime.has_trainer,
-            pipeline_transaction=self.pipeline_transaction,
-            get_publication_generation=lambda: self._view_coordinator.generation,
-        )
+        return self._session.split_commands()
 
     @cached_property
     def training_commands(self) -> TrainingCommandService:
@@ -469,16 +400,9 @@ class ApplicationService(Observable):
             training=self.training,
             training_runtime=self.training_runtime,
             dataset_generation=lambda: self.dataset_generation,
-            get_state=self.get_state,
             recommendation=self.training_recommendation,
             resource_refinement_provider=self.training_resource_preview.refinements_for_configuration,
         )
-
-    def _dataset_split_state(self, datasets: list[Any]) -> DatasetStateSnapshot:
-        service = vars(self).get("dataset_generation")
-        if service is None:
-            return DatasetStateSnapshot()
-        return service.dataset_split_state(datasets)
 
     @cached_property
     def analysis(self) -> AnalysisCommandService:
@@ -488,27 +412,23 @@ class ApplicationService(Observable):
         return AnalysisCommandService(
             training_runtime=self.training_runtime,
             visualization=self.visualization,
-            get_state=self.get_state,
         )
 
     def close(self) -> None:
         """Idempotently detach lifecycle observers and release runtime ownership."""
-        from .runtime import begin_application_service_close  # noqa: PLC0415
+        from .runtime import release_application_service  # noqa: PLC0415
 
-        self.training_resource_preview.begin_close()
         if not self.training_resource_preview.close(timeout=2.0):
             logger.warning(
                 "Training resource preview did not quiesce within the close timeout."
             )
             return
-        if not begin_application_service_close(
-            self.study,
-            self,
-            self.shutdown_lifecycle.begin_close,
-        ):
+        if not self.shutdown_lifecycle.begin_close():
             return
-        self.shutdown_lifecycle.cancel_close_automation()
-        if not self.bids_montage_preparation.close(timeout=2.0):
+        release_application_service(self)
+        with self.study._application_service_lock:
+            last = not self._peers
+        if last and not self.bids_montage_preparation.close(timeout=2.0):
             logger.warning(
                 "BIDS montage preparation did not quiesce within the close timeout."
             )
@@ -519,7 +439,7 @@ class ApplicationService(Observable):
         """Return whether this service instance has released runtime ownership."""
         return self.shutdown_lifecycle.is_closed
 
-    def _closed_command_result(self, command: Command | Any) -> CommandResult:
+    def _closed_command_result(self, command: Command) -> CommandResult:
         """Return a stable rejection without rebuilding closed backend state."""
         publication = self._view_coordinator.committed_summary()
         name = self._command_identity(command)
@@ -555,11 +475,9 @@ class ApplicationService(Observable):
         with self.training_publications.capture_saliency_notifications():
             with self._command_lock:
                 self._ensure_open()
-                mutation_in_progress = self._mutation_in_progress
-                state = self._view_coordinator.refresh_strict(
-                    publish=not mutation_in_progress
-                )
-            if not mutation_in_progress:
+                publish = not self.study._application_mutating
+                state = self._view_coordinator.refresh_strict(publish=publish)
+            if publish:
                 self.publication_lifecycle.reconcile_pending_saliency_terminal()
             return state
 
@@ -576,12 +494,12 @@ class ApplicationService(Observable):
             and publication.state.visualization.montage_preparation_state != "pending"
         ):
             return publication
-        if not self._command_lock.acquire(blocking=False):
-            return publication
-        try:
+        with try_lock(self._command_lock) as acquired:
+            if not acquired:
+                return publication
             self._ensure_open()
             publication = self._view_coordinator.committed()
-            if self._mutation_in_progress:
+            if self.study._application_mutating:
                 return publication
             montage = self.bids_montage_preparation
             if montage.has_pending_promotion:
@@ -592,13 +510,9 @@ class ApplicationService(Observable):
                 return publication
             else:
                 self._view_coordinator.refresh_opportunistic()
-        finally:
-            self._command_lock.release()
-        # Recovery can change publication health without changing domain
-        # generation. Deliver the latest committed revision after releasing the
-        # mutation lock so Qt and headless observers converge on the same truth.
+        # Deliver recovery after releasing the lock, even for the same generation.
         publication = self._view_coordinator.committed()
-        self._view_event_publisher.publish(publication)
+        self._publish_committed_view()
         return publication
 
     def get_saliency_render(
@@ -615,7 +529,7 @@ class ApplicationService(Observable):
     ) -> OwnedOperationSnapshot:
         """Reserve unified ownership for one native saliency render."""
         self._ensure_open()
-        return self.saliency_render_work.begin(request)
+        return saliency_render_work.begin(self.owned_work, request)
 
     def prepare_saliency_render_variants(
         self,
@@ -626,7 +540,9 @@ class ApplicationService(Observable):
     ) -> tuple[SaliencyRenderPublication, SaliencyRenderPublication | None]:
         """Prepare raw/normalized render DTOs in the same owned operation."""
         self._ensure_open()
-        return self.saliency_render_work.prepare_variants(
+        return saliency_render_work.prepare_variants(
+            self.owned_work,
+            self.saliency_render.publish,
             operation_id,
             request,
             include_normalized=include_normalized,
@@ -640,11 +556,13 @@ class ApplicationService(Observable):
         message: str = "",
     ) -> None:
         """Finish the exact native render operation."""
-        self.saliency_render_work.finish(operation_id, phase, message=message)
+        saliency_render_work.finish(
+            self.owned_work, operation_id, phase, message=message
+        )
 
     def enter_saliency_render_commit(self, operation_id: str) -> bool:
         """Atomically admit the exact native canvas publication."""
-        return self.saliency_render_work.enter_commit(operation_id)
+        return saliency_render_work.enter_commit(self.owned_work, operation_id)
 
     def get_evaluation_render(
         self,
@@ -660,7 +578,7 @@ class ApplicationService(Observable):
     ) -> OwnedOperationSnapshot:
         """Reserve a request-bound Evaluation operation without the command lock."""
         self._ensure_open()
-        return self.evaluation_work.begin(request)
+        return evaluation_work.begin(self.owned_work, request)
 
     def run_evaluation_render(
         self,
@@ -669,19 +587,25 @@ class ApplicationService(Observable):
     ) -> EvaluationRenderPublication:
         """Run an Evaluation publication under unified backend ownership."""
         self._ensure_open()
-        return self.evaluation_work.run(operation_id, request)
+        return evaluation_work.run(
+            self.owned_work, self.evaluation_render.publish, operation_id, request
+        )
 
     @contextmanager
-    def _idle_script_boundary(self):
-        if not self._command_lock.acquire(blocking=False):
-            raise PreconditionError("Wait for the active operation to finish.")
-        try:
+    def _idle_script_boundary(
+        self, writers: ExitStack
+    ) -> Iterator[ApplicationViewPublication]:
+        if not self._reserve_writer(writers):
+            raise PreconditionError(_BUSY_MESSAGE)
+        with try_lock(self._command_lock) as acquired:
+            if not acquired:
+                raise PreconditionError(_BUSY_MESSAGE)
             admission = self.shutdown_lifecycle.snapshot()
-            if admission.closed or admission.closing or admission.fenced:
+            if admission.fenced:
                 raise PreconditionError("The application is closing.")
             if (
-                self._publication_delivery_is_fenced()
-                or self.owned_work.active_snapshots()
+                self.study._publication_deferred
+                or any(peer.owned_work.active_snapshots() for peer in self._peers)
                 or not self.bids_montage_preparation.wait_for_idle(timeout=0)
                 or self.bids_montage_preparation.has_pending_promotion
                 or not self.training_operation_monitor.wait_until_idle(timeout=0)
@@ -691,7 +615,7 @@ class ApplicationService(Observable):
                 or not self.training_publications.wait_for_saliency_delivery(timeout=0)
                 or not self.training_resource_preview.wait_for_idle(timeout=0)
             ):
-                raise PreconditionError("Wait for the active operation to finish.")
+                raise PreconditionError(_BUSY_MESSAGE)
             publication = self._view_coordinator.committed_summary()
             if not publication.usable:
                 raise PreconditionError(
@@ -705,48 +629,48 @@ class ApplicationService(Observable):
                     "Apply or discard the pending import review before running."
                 )
             yield publication
-        finally:
-            self._command_lock.release()
 
     def check_python_script_run(
         self, *, expected_publication_generation: int, confirmed: bool = False
     ) -> None:
         """Check the current destination without blocking a desktop action."""
-        with self._idle_script_boundary() as publication:
-            self._check_script_destination(
-                publication, expected_publication_generation, confirmed
-            )
-
-    def _check_script_destination(
-        self,
-        publication: ApplicationViewPublication,
-        expected_generation: int,
-        confirmed: bool,
-    ) -> None:
-        if type(confirmed) is not bool or type(expected_generation) is not int:
-            raise PreconditionError(
-                "Run requires a valid study generation and confirmation."
-            )
-        if publication.generation != expected_generation:
-            raise PreconditionError(
-                "The study changed. Review it before running the script."
-            )
-        self.pipeline_transaction.begin_downstream_replacement()
-        state = publication.state
-        if not confirmed and (
-            state.epoch.exists
-            or state.dataset.count
-            or state.dataset.split_spec_saved
-            or state.training.has_trainer
-            or state.training.has_model
-            or state.training.has_training_option
-            or state.visualization.saliency_configured
-            or state.electrode_layout.source == "manual"
+        with (
+            ExitStack() as writers,
+            self._script_destination(
+                writers, expected_publication_generation, confirmed
+            ),
         ):
-            raise ConfirmationRequiredError(
-                "When the script finishes, it will replace the current "
-                "recordings and analysis results."
-            )
+            return
+
+    @contextmanager
+    def _script_destination(
+        self, writers: ExitStack, expected_generation: int, confirmed: bool
+    ) -> Iterator[None]:
+        """Hold the checked destination for preflight or the entire final transfer."""
+        with self._idle_script_boundary(writers) as publication:
+            if type(confirmed) is not bool or type(expected_generation) is not int:
+                raise PreconditionError(
+                    "Run requires a valid study generation and confirmation."
+                )
+            if publication.generation != expected_generation:
+                raise PreconditionError(SCRIPT_CHANGED)
+            self.pipeline_transaction.begin_downstream_replacement()
+            state = publication.state
+            if not confirmed and (
+                state.epoch.exists
+                or state.dataset.count
+                or state.dataset.split_spec_saved
+                or state.training.has_trainer
+                or state.training.has_model
+                or state.training.has_training_option
+                or state.visualization.saliency_configured
+                or state.electrode_layout.source == "manual"
+            ):
+                raise ConfirmationRequiredError(
+                    "When the script finishes, it will replace the current "
+                    "recordings and analysis results."
+                )
+            yield
 
     def apply_python_script_study(
         self,
@@ -765,138 +689,67 @@ class ApplicationService(Observable):
             raise PreconditionError(
                 "The script returned a session without an active import."
             )
-        with source._idle_script_boundary() as prepared_publication:
+        with (
+            ExitStack() as preflight,
+            source._idle_script_boundary(preflight) as prepared_publication,
+        ):
             self.check_python_script_run(
                 expected_publication_generation=expected_publication_generation,
                 confirmed=confirmed,
             )
-        # A saved recipe may be on a slow drive. Verify before reserving either study.
-        _, blocker = source.get_python_script_preview()
-        with (
-            source._idle_script_boundary() as current_source,
-            self._idle_script_boundary() as destination_publication,
-        ):
-            self._check_script_destination(
-                destination_publication, expected_publication_generation, confirmed
+            # A peer may have edited the working session after the script ran.
+            # Reading, closing or collecting that peer cannot approve its edits.
+            writer = source._session.last_writer
+            if writer is not None and writer() is not source:
+                raise PreconditionError(SCRIPT_CHANGED)
+            _, blocker, recipe = source._session.project_script(
+                prepared_publication.state
             )
-            if current_source.revision != prepared_publication.revision:
-                raise PreconditionError(
-                    "The study changed. Review it before running the script."
-                )
-            if blocker:
-                raise PreconditionError(blocker)
-            # The verified preview already requires an origin for any recordings.
-            if (
-                not prepared.loaded_data_list
-                and self.study.loaded_data_list
-                and not confirmed
-            ):
-                raise ConfirmationRequiredError(
-                    "Open a new study to run this settings-only script without "
-                    "removing the current recordings."
-                )
+        # Read saved recipes off both locks. Recheck both studies before transfer.
+        if recipe is not None:
+            blocker = check_script_recipe(recipe) or blocker
+        # Release both data locks before notifying observers, but keep each
+        # Study reserved until they have seen the result of this transfer.
+        with ExitStack() as writers:
             with (
-                source.owned_work.reserve_idle_study(),
-                self.owned_work.reserve_idle_study(),
+                source._idle_script_boundary(writers) as current_source,
+                self._script_destination(
+                    writers, expected_publication_generation, confirmed
+                ),
             ):
-                self._commit_python_study(source)
-        self._publish_committed_view()
-
-    def _detach_recording_handlers(self) -> dict[str, Any]:
-        """Discard only cached handlers that carry recording-specific receipts."""
-        cache = vars(self)
-        names = (
-            "interpretation",
-            "dataset_generation",
-            "training_commands",
-            "analysis",
-        )
-        return {name: cache.pop(name) for name in names if name in cache}
+                if current_source.revision != prepared_publication.revision:
+                    raise PreconditionError(SCRIPT_CHANGED)
+                if blocker:
+                    raise PreconditionError(blocker)
+                # The verified preview already requires an origin for any recordings.
+                if (
+                    not prepared.loaded_data_list
+                    and self.study.loaded_data_list
+                    and not confirmed
+                ):
+                    raise ConfirmationRequiredError(
+                        "Open a new study to run this settings-only script without "
+                        "removing the current recordings."
+                    )
+                with ExitStack() as idle:
+                    for peer in (*source._peers, *self._peers):
+                        idle.enter_context(peer.owned_work.reserve_idle_study())
+                    self._session.transfer_from(
+                        source._session,
+                        origin=source._view_coordinator,
+                        destination=self._view_coordinator,
+                    )
+                    self._session.last_writer = ref(self)
+                    # A transfer invalidates every local training/saliency approval.
+                    for peer in (*source._peers, *self._peers):
+                        vars(peer).pop("training_commands", None)
+                        vars(peer).pop("analysis", None)
+            self._publish_committed_view()
 
     @contextmanager
-    def _transfer_recordings(self, source: ApplicationService) -> Iterator[None]:
-        """Keep both pipelines recoverable until the caller verifies publication."""
-        review = vars(source).get("interpretation")
-        with (
-            source.training_runtime.replace_study_training() as completed,
-            self.training_runtime.replace_study_training(completed),
-            self.training_recommendation.adopt_for_new_session(
-                source.training_recommendation
-            ),
-            (
-                review.state.transfer_session_state()
-                if review is not None
-                else nullcontext()
-            ) as incoming,
-            ExitStack() as rollback,
-        ):
-            old_handlers = self._detach_recording_handlers()
-            # On failure discard handlers materialized below before restoring old ones.
-            rollback.callback(vars(self).update, old_handlers)
-            rollback.callback(self._detach_recording_handlers)
-            if incoming is not None:
-                self.interpretation.state.publish_staged_session_state(incoming)
-
-            exchange = self.bids_montage_preparation.exchange_completed_layout
-            exchange(source.bids_montage_preparation)
-            rollback.callback(exchange, source.bids_montage_preparation)
-
-            split = vars(source).get("dataset_generation")
-            with self.pipeline_transaction.transfer_from(
-                source.pipeline_transaction,
-                adopt_split=partial(self.dataset_generation.adopt_study_split, split)
-                if split is not None
-                else None,
-            ):
-                yield
-            rollback.pop_all()
-        source._detach_recording_handlers()
-
-    def _commit_python_study(self, source: ApplicationService) -> None:
-        prior_publication = self._view_coordinator.committed()
-        source_publication = source._view_coordinator.committed()
-        prior_error = self._last_error
-        with (
-            self._defer_publication_delivery(),
-            self._mutation(),
-        ):
-            try:
-                self._view_coordinator.mark_stale(
-                    "Publishing the completed Python study."
-                )
-                with self._transfer_recordings(source):
-                    self._last_error = None
-                    source._view_coordinator.mark_stale(
-                        "The working session was transferred."
-                    )
-                    self._verify_script_replacement()
-            except BaseException:
-                self._last_error = prior_error
-                try:
-                    _, restored = (
-                        self._view_coordinator.restore_control_flow_if_unchanged(
-                            prior_publication
-                        )
-                    )
-                    if not restored:
-                        self._view_coordinator.refresh_opportunistic()
-                finally:
-                    # A second destination read failure must not strand the source.
-                    source._view_coordinator.restore_control_flow_if_unchanged(
-                        source_publication
-                    )
-                raise
-
-    def _verify_script_replacement(self) -> None:
-        # Moving from the fenced, unavailable publication to verified EEG advances
-        # generation even when two successful runs produce equal summary values.
-        updated = self._view_coordinator.refresh_strict()
-        if not updated.state_reliable:
-            raise PreconditionError("The completed Python study could not be verified.")
-
-    @contextmanager
-    def _script_preview_publication(self) -> Iterator[ApplicationViewPublication]:
-        busy = "Updating study. Reopen Python Script in a moment."
+    def _script_preview_publication(
+        self, busy: str
+    ) -> Iterator[ApplicationViewPublication]:
         with self._idle_query(busy=busy, changing=busy):
             if self.owned_work.active_snapshots():
                 raise PreconditionError(busy)
@@ -909,33 +762,18 @@ class ApplicationService(Observable):
 
     def get_python_script_preview(self) -> tuple[str, str]:
         """Render one committed study; verify any external recipe outside its lock."""
+        busy = "Updating study. Reopen Python Script in a moment."
         try:
-            with self._script_preview_publication() as publication:
-                interpretation = vars(self).get("interpretation")
-                loaded = self.study.loaded_data_list
-                origin = (
-                    interpretation.state.import_replay_source()
-                    if loaded and interpretation is not None
-                    else None
+            with self._script_preview_publication(busy) as publication:
+                script, blocker, recipe = self._session.project_script(
+                    publication.state
                 )
-                script, blocker = project_python_script(
-                    loaded,
-                    self.study.preprocessed_data_list,
-                    origin,
-                    publication.state,
-                    self.training_runtime,
-                    self.bids_montage_preparation.effective_montage(),
-                )
-                if (
-                    not script
-                    or origin is None
-                    or not origin.candidate.choices.get("recipe_id")
-                ):
-                    return script, blocker
-            error = check_script_recipe(origin)
-            with self._script_preview_publication() as current:
+            if recipe is None:
+                return script, blocker
+            error = check_script_recipe(recipe)
+            with self._script_preview_publication(busy) as current:
                 if current.revision != publication.revision:
-                    return "", "Updating study. Reopen Python Script in a moment."
+                    return "", busy
         except PreconditionError as exc:
             return "", exc.message
         return ("", error) if error else (script, blocker)
@@ -945,16 +783,16 @@ class ApplicationService(Observable):
         self, *, busy: str, changing: str, unavailable: str | None = None
     ) -> Iterator[None]:
         """Read one consistent application result without queuing behind a mutation."""
-        diagnostics = {unavailable: True, "retryable": True} if unavailable else {}
-        if not self._command_lock.acquire(blocking=False):
-            raise PreconditionError(busy, diagnostics=diagnostics)
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress:
-                raise PreconditionError(changing, diagnostics=diagnostics)
-            yield
-        finally:
-            self._command_lock.release()
+        with try_lock(self._command_lock) as acquired:
+            if acquired:
+                self._ensure_open()
+                if not self.study._application_mutating:
+                    yield
+                    return
+            diagnostics = {unavailable: True, "retryable": True} if unavailable else {}
+            raise PreconditionError(
+                changing if acquired else busy, diagnostics=diagnostics
+            )
 
     def get_preprocess_render(
         self,
@@ -970,60 +808,49 @@ class ApplicationService(Observable):
 
     def get_epoch_dialog_context(self) -> EpochDialogContext:
         """Return one detached epoch setup bound to a committed publication."""
-        # Background publication commits hold this lock only while promoting a
-        # verified snapshot. Absorb that brief hand-off so a user click does not
-        # spuriously report the epoch dialog as busy immediately after a command.
-        acquired = self._command_lock.acquire(
-            timeout=_CONTEXT_READ_LOCK_WAIT_SECONDS,
-        )
-        if not acquired:
-            return EpochDialogContext.unavailable(
-                reason="EEG epoch setup is busy. Wait for the current action and retry."
-            )
-        try:
-            self._ensure_open()
-            publication = self._view_coordinator.committed_summary()
-            return self.preprocess_commands.epoch_dialog_context(
-                publication, changing=self._mutation_in_progress
-            )
-        except PreconditionError as exc:
-            publication = self._view_coordinator.committed_summary()
-            return EpochDialogContext.unavailable(
-                reason=str(exc),
-                capability=publication.effective_capabilities.get(
-                    CommandName.CREATE_EPOCH
-                ),
-                publication_generation=publication.generation,
-            )
-        except (TypeError, ValueError):
-            logger.error("Failed to build detached EEG epoch setup.", exc_info=True)
-            return EpochDialogContext.unavailable(
-                publication_generation=self._view_coordinator.generation,
-            )
-        finally:
-            self._command_lock.release()
-
-    def _clear_training_configuration(self) -> None:
-        self.training_runtime.clear_configuration()
-        self.training_recommendation.clear()
+        # A click can coincide with a brief background publication commit.
+        with try_lock(self._command_lock, _CONTEXT_READ_LOCK_WAIT_SECONDS) as acquired:
+            if not acquired:
+                return EpochDialogContext.unavailable(
+                    reason=(
+                        "EEG epoch setup is busy. Wait for the current "
+                        "action and retry."
+                    )
+                )
+            views = self._view_coordinator
+            try:
+                self._ensure_open()
+                return self.preprocess_commands.epoch_dialog_context(
+                    views.committed_summary(), changing=self.study._application_mutating
+                )
+            except PreconditionError as exc:
+                publication = views.committed_summary()
+                return EpochDialogContext.unavailable(
+                    reason=str(exc),
+                    capability=publication.effective_capabilities.get(
+                        CommandName.CREATE_EPOCH
+                    ),
+                    publication_generation=publication.generation,
+                )
+            except (TypeError, ValueError):
+                logger.exception("Failed to build detached EEG epoch setup.")
+                return EpochDialogContext.unavailable(
+                    publication_generation=views.generation
+                )
 
     def get_training_model_signal_context(self) -> dict[str, Any] | None:
         """Return detached epoch metadata used to admit model selections."""
-        acquired = self._command_lock.acquire(
-            timeout=_CONTEXT_READ_LOCK_WAIT_SECONDS,
-        )
-        if not acquired:
-            return None
-        try:
-            self._ensure_open()
-            if self._mutation_in_progress:
+        with try_lock(self._command_lock, _CONTEXT_READ_LOCK_WAIT_SECONDS) as acquired:
+            if not acquired:
                 return None
-            return build_model_signal_context_snapshot(self.training)
-        except (AttributeError, TypeError, ValueError):
-            logger.error("Failed to read model signal context.", exc_info=True)
-            return None
-        finally:
-            self._command_lock.release()
+            try:
+                self._ensure_open()
+                if self.study._application_mutating:
+                    return None
+                return build_model_signal_context_snapshot(self.training)
+            except (AttributeError, TypeError, ValueError):
+                logger.exception("Failed to read model signal context.")
+                return None
 
     def _training_publication(
         self, expected_generation: int | None, unavailable: str
@@ -1081,17 +908,13 @@ class ApplicationService(Observable):
         """Submit a draft estimate and return its backend-owned completion ticket."""
         if not isinstance(request, TrainingResourcePreviewRequest):
             raise TypeError("request must be a TrainingResourcePreviewRequest")
-        with self._command_lock, self._command_admission_lock:
-            if (
-                self.shutdown_lifecycle.is_closing
-                or self.shutdown_lifecycle.is_closed
-                or self.shutdown_lifecycle.is_shutdown_fenced
-            ):
+        with self._command_lock, self.shutdown_lifecycle.admission_lock:
+            if self.shutdown_lifecycle.is_shutdown_fenced:
                 raise PreconditionError(
                     "Training resource preview is unavailable while XBrainLab "
                     "is closing."
                 )
-            if self._mutation_in_progress:
+            if self.study._application_mutating:
                 raise PreconditionError("Training context is changing. Wait and retry.")
             publication = self._training_publication(
                 request.publication_generation,
@@ -1118,21 +941,15 @@ class ApplicationService(Observable):
         """Fence new preview work and cancel work that has not started."""
         self.training_resource_preview.begin_close()
 
-    def cancel_training_resource_preview_shutdown(self) -> bool:
-        """Reopen preview admission after a cancelled desktop close attempt."""
-        return self.training_resource_preview.cancel_close()
-
     def _training_preview_generation_is_current(self, generation: int) -> bool:
         """Revalidate application identity after native estimate completion."""
         with self._command_lock:
             admission = self.shutdown_lifecycle.snapshot()
             publication = self._view_coordinator.committed_summary()
             return bool(
-                not admission.closing
-                and not admission.closed
-                and not admission.fenced
+                not admission.fenced
                 and publication.generation == generation
-                and (publication.usable or self._mutation_in_progress)
+                and (publication.usable or self.study._application_mutating)
             )
 
     def get_dataset_split_context(
@@ -1195,17 +1012,8 @@ class ApplicationService(Observable):
         *,
         training_handoff_generation: int | None = None,
     ) -> bool:
-        """Wait for application-owned background work at a lifecycle boundary.
-
-        Desktop UI code must remain non-blocking and should observe published state.
-        This explicit wait is for headless workflows, integration gates, and shutdown
-        coordination that require a stable object-bearing read after training.
-        """
-
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-
-        def remaining() -> float | None:
-            return None if deadline is None else max(0.0, deadline - monotonic())
+        """Wait within one timeout for headless reads or shutdown, never on the UI."""
+        remaining = wait_budget(timeout)
 
         montage = self.bids_montage_preparation
         if not (
@@ -1231,25 +1039,26 @@ class ApplicationService(Observable):
             )
         ):
             return False
-        terminal_reconciled = (
-            self.publication_lifecycle.publish_training_terminal_state()
+        # Terminal publication can itself schedule saliency. Drain both deliveries
+        # before retrying an unsuccessful reconciliation, even with an empty ledger.
+        publications = self.training_publications
+        runtime = self.training_runtime
+        reconciled = self.publication_lifecycle.publish_training_terminal_state(
+            timeout=remaining()
         )
         if not (
-            self.training_publications.wait_for_training_delivery(timeout=remaining())
-            and self.training_runtime.wait_for_saliency_job(timeout=remaining())
+            publications.wait_for_training_delivery(timeout=remaining())
+            and runtime.wait_for_saliency_job(timeout=remaining())
         ):
             return False
         shutdown = self.shutdown_lifecycle.snapshot()
-        shutting_down = shutdown.fenced or shutdown.closing or shutdown.closed
-        if not shutting_down and not (
-            self.training_runtime.wait_for_saliency_delivery(timeout=remaining())
-            and self.training_publications.wait_for_saliency_delivery(
-                timeout=remaining()
-            )
+        if not shutdown.fenced and not (
+            runtime.wait_for_saliency_delivery(timeout=remaining())
+            and publications.wait_for_saliency_delivery(timeout=remaining())
         ):
             return False
-        return terminal_reconciled or (
-            self.publication_lifecycle.publish_training_terminal_state()
+        return reconciled or self.publication_lifecycle.publish_training_terminal_state(
+            timeout=remaining()
         )
 
     def _execute_query(
@@ -1257,19 +1066,28 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Snapshot queries stay lock-free. Live reads must never queue behind work."""
         queries = self.query_state_commands
-        snapshot = queries.published_query(command)
-        if snapshot is None and not self._command_lock.acquire(blocking=False):
-            return queries.rejected_read(
-                command, self._view_coordinator.committed_summary()
-            )
-        try:
+        query = str(command.query or "state").lower()
+        published = queries.is_published(query)
+        read = nullcontext(True) if published else try_lock(self._command_lock)
+        with read as ready:
+            if not ready or (not published and self.study._application_mutating):
+                return queries.rejected_read(
+                    command, self._view_coordinator.committed_summary()
+                )
             closed = self._shutdown_rejection(command)
             if closed is not None:
                 return closed
             publication = self._view_coordinator.committed_summary()
+            admission = _Admission(
+                CommandName.QUERY_STATE, "query", publication.state, publication
+            )
+            if published:
+                try:
+                    validated_command_name(command)
+                except Exception as exc:
+                    return self._handler_failure_result(admission, exc)
             if (
-                snapshot is not None
-                and snapshot.query == "state"
+                query == "state"
                 and not publication.usable
                 and self.publication_lifecycle.pending_saliency_terminal() is not None
             ):
@@ -1282,18 +1100,20 @@ class ApplicationService(Observable):
             )
             if rejection is not None:
                 return rejection
-            if snapshot is not None:
-                return queries.published_result(snapshot, publication)
+            if published:
+                return queries.published_result(query, publication)
             try:
-                queries.verify_read(command, publication)
+                training_boundary = queries.verify_read(query, publication)
             except Exception as exc:
                 return queries.rejected_read(command, publication, exc)
-            return self._execute_read(
-                command, CommandName.QUERY_STATE, publication.state, publication
+            return self._run_admitted(
+                command,
+                admission,
+                partial(
+                    queries.handle_query_state, query, command, state=publication.state
+                ),
+                training_boundary=training_boundary,
             )
-        finally:
-            if snapshot is None:
-                self._command_lock.release()
 
     def execute(
         self,
@@ -1305,17 +1125,33 @@ class ApplicationService(Observable):
     ) -> CommandResult:
         """Execute one command inside the typed notification boundary."""
 
-        def run() -> CommandResult:
-            return self._execute_command(
-                command,
-                expected_publication_generation=expected_publication_generation,
-                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-                operation_id=operation_id,
-            )
-
+        run = partial(
+            self._execute_command,
+            command,
+            expected_publication_generation=expected_publication_generation,
+            reviewed_preprocess_boundary=reviewed_preprocess_boundary,
+            operation_id=operation_id,
+        )
         if operation_id is None:
             return run()
-        return self._execute_owned_operation(command, operation_id, run)
+        kind, _ = self._owned_work_policy(command)
+        claim = self.owned_work.claim(
+            operation_id, kind=kind, command_identity=self._command_identity(command)
+        )
+        try:
+            with ExitStack() as work:
+                # Only a rejection on entry belongs to this claim. Failures raised
+                # by an admitted handler must unwind through the registry.
+                try:
+                    work.enter_context(claim)
+                except OwnedOperationClaimError as exc:
+                    return self._owned_rejection(command, exc)
+                owned_work_checkpoint("Waiting for product command admission")
+                return self._finish_owned_command(command, operation_id, run())
+        except OwnedOperationCancelledError:
+            return self._owned_rejection(
+                command, self.owned_work.snapshot(operation_id)
+            )
 
     def review_and_apply_interpretation(
         self,
@@ -1356,83 +1192,54 @@ class ApplicationService(Observable):
         )
         return review, applied
 
-    def _execute_owned_operation(
-        self,
-        command: Command | Any,
-        operation_id: str,
-        run: Callable[[], CommandResult],
-    ) -> CommandResult:
-        """Bind one scheduled operation to command execution and its receipt."""
-        try:
-            kind, _ = self._owned_work_policy(command)
-            self.owned_work.claim_start(
-                operation_id,
-                kind=kind,
-                command_identity=self._command_identity(command),
-            )
-        except OwnedOperationClaimError as exc:
-            return self._owned_operation_claim_rejected_result(command, exc)
-        try:
-            with self.owned_work.bind(operation_id):
-                owned_work_checkpoint("Waiting for product command admission")
-                result = run()
-                return self._finish_owned_command(command, operation_id, result)
-        except OwnedOperationCancelledError:
-            snapshot = self.owned_work.snapshot(operation_id)
-            return self._owned_operation_cancelled_result(command, snapshot)
-        except BaseException as exc:
-            self.owned_work.fail(operation_id, message=public_exception_message(exc))
-            raise
-
     def _finish_owned_command(
         self, command: Command, operation_id: str, result: CommandResult
     ) -> CommandResult:
         """Complete immediate work or hand the exact job to its monitor."""
+        details = result.diagnostics
+        training = command if isinstance(command, TrainCommand) else None
         if result.error_type is ErrorType.CANCELLED or (
-            isinstance(command, TrainCommand)
+            training is not None
             and result.error_type is ErrorType.TRAINING
-            and result.diagnostics.get("terminal_outcome")
-            == TrainingOutcomeState.CANCELLED.value
+            and details.get("terminal_outcome") == TrainingOutcomeState.CANCELLED.value
         ):
             snapshot = self.owned_work.finish_cancelled(operation_id)
         elif not result.ok:
             snapshot = self.owned_work.fail(operation_id, message=result.message)
         elif (
-            isinstance(command, TrainCommand)
-            and command.interactive
-            and result.diagnostics.get("training_trainer_identity")
+            training is not None
+            and training.interactive
+            and details.get("training_trainer_identity")
         ):
             snapshot = self.training_operation_monitor.start_training(
                 operation_id,
                 result.state.training.terminal_outcome.run,
-                result.diagnostics.get("training_handoff_generation"),
+                details.get("training_handoff_generation"),
             )
         elif (
-            isinstance(command, SaliencyCommand)
-            and result.diagnostics.get("action") == "schedule"
+            isinstance(command, SaliencyCommand) and details.get("action") == "schedule"
         ):
-            schedule = result.diagnostics.get("post_training_saliency_schedule")
+            schedule = details.get("post_training_saliency_schedule")
             status = schedule.get("status") if isinstance(schedule, dict) else None
             generation = status.get("generation") if isinstance(status, dict) else None
             snapshot = self.training_operation_monitor.start_saliency(
-                operation_id,
-                generation,
+                operation_id, generation
             )
         else:
             snapshot = self.owned_work.complete(operation_id)
             if snapshot.phase is OwnedWorkPhase.CANCELLED:
-                return self._owned_operation_cancelled_result(command, snapshot)
-        return replace(
-            result,
-            diagnostics={
-                **result.diagnostics,
-                **owned_operation_diagnostics(snapshot),
-            },
-        )
+                return self._owned_rejection(command, snapshot)
+        # The result is detached and still private to execute(). Validate only
+        # the receipt before handing off the potentially large import evidence.
+        receipt = owned_operation_diagnostics(snapshot)
+        for key in receipt:
+            details.pop(key, None)
+        details.update(copy_json_diagnostic_fields(receipt))
+        return result
 
     def _execute_command(
         self,
-        command: Command | Any,
+        command: Command,
         *,
         expected_publication_generation: int | None = None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
@@ -1449,60 +1256,157 @@ class ApplicationService(Observable):
             result = self._execute_query(command, expected_publication_generation)
             self._publish_committed_view()
             return result
-
-        visualization_notifications = (
-            self.visualization.batch_notifications()
-            if isinstance(command, SaliencyCommand)
-            else nullcontext()
-        )
-        manager_notifications = self.training_runtime.defer_saliency_terminal(
-            self.publication_lifecycle.commit_post_training_saliency_terminal_state
-        )
-        visualization_batch_generation: int | None = None
-        explicit_saliency_target = self._explicit_saliency_target(command)
-        saliency_target_boundary = (
-            post_training_saliency_target(explicit_saliency_target)
-            if explicit_saliency_target is not None
-            else nullcontext()
-        )
-        # Deferred training stays admitted through notification and view delivery.
-        with ExitStack() as completion:
-            with (
-                self.training_publications.capture_saliency_notifications(),
-                visualization_notifications,
-                manager_notifications,
-                saliency_target_boundary,
-            ):
-                if isinstance(command, SaliencyCommand):
-                    visualization_batch_generation = (
-                        self.publication_lifecycle.visualization_batch_generation()
+        try:
+            name = command_name(command)
+        except Exception as exc:
+            return self._unsupported_command_result(exc)
+        access = command_access(command, name)
+        # Keep the write until delivery finishes, including synchronous training.
+        with ExitStack() as completion, ExitStack() as startup:
+            if isinstance(command, TrainCommand):
+                if self.study._application_writer.locked():
+                    return self._busy_result(name)
+                # Only a previously fenced train may queue for a close verdict.
+                lock = self.study._training_startup_lock
+                closing = self.shutdown_lifecycle.snapshot().closing
+                timeout = _TRAINING_RESTART_SAFETY_WAIT_SECONDS if closing else 0
+                if not lock.acquire(timeout=timeout):
+                    return self._busy_result(name)
+                startup.callback(lock.release)
+                if self.is_closed:
+                    return self._closed_command_result(command)
+            if access == "mutation" and not self._reserve_writer(completion):
+                return self._busy_result(name)
+            with self._command_notifications(command) as generation:
+                if _uses_preparation(command):
+                    result = self._execute_prepared_command(
+                        command,
+                        name,
+                        access,
+                        expected_publication_generation,
+                        reviewed_interpretation_revision,
+                        reviewed_preprocess_boundary,
                     )
-                result = self._execute_at_command_boundary(
-                    command,
-                    completion=completion,
-                    operation_id=operation_id,
-                    expected_publication_generation=expected_publication_generation,
-                    reviewed_preprocess_boundary=reviewed_preprocess_boundary,
-                    reviewed_interpretation_revision=reviewed_interpretation_revision,
-                )
-            result = self._retry_failed_manual_saliency_delivery(
-                command,
-                result,
-                visualization_batch_generation,
-            )
+                elif (
+                    isinstance(command, EvaluateCommand)
+                    and command.summary_identity is not None
+                ):
+                    result = self._execute_evaluation_summary_two_phase(
+                        command,
+                        name,
+                        command.summary_identity,
+                        expected_publication_generation,
+                    )
+                elif isinstance(command, TrainCommand):
+                    result = self._execute_training(
+                        command,
+                        name,
+                        expected_publication_generation,
+                        startup,
+                        operation_id,
+                    )
+                else:
+                    result = self._execute_serialized(
+                        command, name, access, expected_publication_generation
+                    )
+                    self._retry_training_delivery()
+            if generation is not None:
+                result = self._retry_failed_manual_saliency_delivery(result, generation)
             self._publish_committed_view()
             return result
+
+    def _reserve_writer(self, lifetime: ExitStack) -> bool:
+        """Never wait behind a writer or hold the data lock for detached work."""
+        writer = self.study._application_writer
+        if not writer.acquire(blocking=False):
+            return False
+        self.study._application_writer_thread = current_thread()
+        lifetime.callback(writer.release)
+        lifetime.callback(setattr, self.study, "_application_writer_thread", None)
+        return True
+
+    def _enter_command_boundary(self, scope: ExitStack, access: CommandAccess) -> bool:
+        """Only a reserved writer may wait for an in-flight reader."""
+        if access == "query":
+            if not scope.enter_context(try_lock(self._command_lock)):
+                return False
+        else:
+            scope.enter_context(self._command_lock)
+        scope.enter_context(self.study._defer_publication())
+        return True
+
+    def _background_blocker(
+        self, name: CommandName, state: ApplicationStateSnapshot
+    ) -> str | None:
+        if not state.state_reliable:
+            return None  # Recovery verifies the live training boundary separately.
+        return active_work_blocker(
+            name, state, saliency_busy=self.training_runtime.has_active_saliency_work()
+        )
+
+    def _busy_result(
+        self,
+        name: CommandName,
+        message: str = _BUSY_MESSAGE,
+        state: ApplicationStateSnapshot | None = None,
+    ) -> CommandResult:
+        diagnostics: dict[str, Any] = {
+            "application_busy": True,
+            "state_preserved": True,
+        }
+        if state is not None:
+            diagnostics["code"] = (
+                "training_pipeline_active"
+                if state.active_training.is_running
+                else "training_pipeline_saliency_active"
+            )
+        return rejected_precondition(
+            command_name=name.value,
+            message=message,
+            state=state or self._view_coordinator.committed_state(),
+            diagnostics=diagnostics,
+        )
+
+    @contextmanager
+    def _command_notifications(self, command: Command) -> Iterator[int | None]:
+        """Flush terminal updates before the visualization batch, outside the lock."""
+        saliency = isinstance(command, SaliencyCommand)
+        with (
+            self.training_publications.capture_saliency_notifications(),
+            self.visualization.batch_notifications() if saliency else nullcontext(),
+            self.training_runtime.defer_saliency_terminal(
+                self.publication_lifecycle.commit_post_training_saliency_terminal_state
+            ),
+        ):
+            yield (
+                self.publication_lifecycle.visualization_batch_generation()
+                if saliency
+                else None
+            )
 
     def begin_owned_operation(
         self,
         command: Command | Any,
     ) -> OwnedOperationSnapshot:
         """Allocate lock-independent identity before scheduling product work."""
+        name = command_name(command)
+        if (
+            name is not CommandName.STOP_TRAINING
+            and command_access(command, name) == "mutation"
+        ):
+            # A saturated UI worker pool must not defer a known conflict to a
+            # later, idle Study. Actual execution still repeats admission.
+            if self.study._application_writer.locked():
+                raise PreconditionError(_BUSY_MESSAGE)
+            if reason := self._background_blocker(
+                name, self._view_coordinator.committed_state()
+            ):
+                raise PreconditionError(reason)
         kind, cancellable = self._owned_work_policy(command)
         return self.owned_work.begin(
             kind,
             cancellable=cancellable,
-            command_identity=self._command_identity(command),
+            command_identity=name.value,
         )
 
     def cancel_owned_operation(self, operation_id: str) -> bool:
@@ -1538,21 +1442,18 @@ class ApplicationService(Observable):
         command: StopTrainingCommand,
     ) -> CommandResult:
         """Request training cancellation without queueing behind product work."""
-        # Stop is a lock-independent control acknowledgement.  Its result must
-        # not rebuild mutable product state or clear another command's error
-        # while that command owns the shared lock.  Terminal training truth is
-        # published by the normal lifecycle observer after the worker reacts.
+        # Use the runtime directly so a cold stop never waits for Torch imports.
+        # Only the terminal observer publishes state or changes command errors.
         before = self._view_coordinator.committed_state()
+        name = CommandName.STOP_TRAINING.value
         try:
-            # The emergency control path must remain cold-start safe: resolving
-            # the lazy TrainingCommandService imports torch and can take seconds
-            # before a stop intent reaches the active worker.
+            validated_command_name(command)
             stopped = self.training_runtime.stop_training(
                 wait_timeout=command.wait_timeout, expected_run=command.expected_run
             )
             if command.expected_run is not None and stopped is None:
                 return rejected_precondition(
-                    command_name=CommandName.STOP_TRAINING.value,
+                    command_name=name,
                     message=(
                         "The confirmed training run is no longer running "
                         "or already has a stop request."
@@ -1566,20 +1467,18 @@ class ApplicationService(Observable):
                     },
                 )
             outcome = self.training_runtime.terminal_outcome()
-            acknowledged_run = command.expected_run or outcome.run
-            terminal_state = (
-                outcome.state
-                if outcome.run == acknowledged_run
-                else TrainingOutcomeState.UNKNOWN
+            run = command.expected_run or outcome.run
+            state = (
+                outcome.state if outcome.run == run else TrainingOutcomeState.UNKNOWN
             )
             message = "Training stopped." if stopped else "Training stop requested."
             diagnostics = {
                 "stopped": bool(stopped),
                 "wait_timeout": command.wait_timeout,
-                "terminal_outcome": terminal_state.value,
-                "training_run": (
-                    acknowledged_run.to_dict() if acknowledged_run is not None else None
-                ),
+                "terminal_outcome": state.value,
+                "training_run": run.to_dict() if run is not None else None,
+                "control_path": "lock_independent",
+                "state_publication_deferred": True,
             }
         except Exception as exc:
             error = map_exception(exc)
@@ -1588,103 +1487,60 @@ class ApplicationService(Observable):
                 exception_type=safe_exception_type_name(exc),
                 state_preserved=True,
             )
-            return error.to_result(
-                CommandName.STOP_TRAINING.value, before, ChangedState()
-            )
+            return error.to_result(name, before, ChangedState())
 
         return CommandResult.success_result(
-            command_name=CommandName.STOP_TRAINING.value,
+            command_name=name,
             message=message,
             state=before,
             changed_state=ChangedState(),
-            diagnostics={
-                **diagnostics,
-                "control_path": "lock_independent",
-                "state_publication_deferred": True,
-            },
-        )
-
-    def _explicit_saliency_target(
-        self,
-        command: Command | Any,
-    ) -> PostTrainingSaliencyTarget | None:
-        """Bind an explicit compute command to the exact completed run set."""
-        if (
-            not isinstance(command, SaliencyCommand)
-            or not (command.method or command.params)
-            or current_post_training_saliency_target() is not None
-        ):
-            return None
-        publication = self._view_coordinator.committed_summary()
-        if not publication.usable:
-            return None
-        outcome = self.training_runtime.terminal_outcome()
-        if outcome.state is not TrainingOutcomeState.COMPLETED or outcome.run is None:
-            return None
-        try:
-            current_state = self.get_state()
-        except Exception:
-            current_state = publication.state
-        finished_runs = current_state.evaluation.finished_runs
-        if finished_runs <= 0:
-            return None
-        return PostTrainingSaliencyTarget(
-            run=outcome.run,
-            finished_runs_after=finished_runs,
-        )
-
-    def _owned_operation_cancelled_result(
-        self,
-        command: Command | Any,
-        snapshot: OwnedOperationSnapshot,
-    ) -> CommandResult:
-        name = self._command_identity(command)
-        state = self._view_coordinator.committed_state()
-        return CommandResult.failure_result(
-            command_name=name,
-            message="The operation was cancelled.",
-            state=state,
-            changed_state=ChangedState(),
-            error_type=ErrorType.CANCELLED,
-            recoverable=True,
-            diagnostics={
-                **owned_operation_diagnostics(snapshot),
-                "operation_cancelled": True,
-                "state_preserved": True,
-            },
-        )
-
-    def _owned_operation_claim_rejected_result(
-        self,
-        command: Command | Any,
-        error: OwnedOperationClaimError,
-    ) -> CommandResult:
-        state = self._view_coordinator.committed_state()
-        diagnostics: dict[str, object] = {
-            "operation_id": error.operation_id,
-            "operation_claim_rejected": True,
-            "operation_claim_reason": error.reason,
-            "state_preserved": True,
-        }
-        if error.snapshot is not None:
-            diagnostics.update(owned_operation_diagnostics(error.snapshot))
-        message = "The scheduled operation could not be admitted."
-        return rejected_precondition(
-            command_name=self._command_identity(command),
-            message=message,
-            state=state,
             diagnostics=diagnostics,
         )
 
+    def _owned_rejection(
+        self,
+        command: Command,
+        outcome: OwnedOperationClaimError | OwnedOperationSnapshot,
+    ) -> CommandResult:
+        """A rejected claim or cooperative cancellation preserves committed state."""
+        if isinstance(outcome, OwnedOperationClaimError):
+            message = "The scheduled operation could not be admitted."
+            error_type = ErrorType.PRECONDITION
+            details: dict[str, object] = {
+                "operation_id": outcome.operation_id,
+                "operation_claim_rejected": True,
+                "operation_claim_reason": outcome.reason,
+                "state_preserved": True,
+            }
+            if outcome.snapshot is not None:
+                details.update(owned_operation_diagnostics(outcome.snapshot))
+        else:
+            message = "The operation was cancelled."
+            error_type = ErrorType.CANCELLED
+            details = {
+                **owned_operation_diagnostics(outcome),
+                "operation_cancelled": True,
+                "state_preserved": True,
+            }
+        return CommandResult.failure_result(
+            command_name=self._command_identity(command),
+            message=message,
+            state=self._view_coordinator.committed_state(),
+            changed_state=ChangedState(),
+            error_type=error_type,
+            recoverable=True,
+            diagnostics=details,
+        )
+
     @staticmethod
-    def _command_identity(command: Command | Any) -> str:
+    def _command_identity(command: Command) -> str:
         try:
             return command_name(command).value
         except Exception:
             return _UNRECOGNIZED_COMMAND_NAME
 
     @staticmethod
-    def _owned_work_policy(command: Command | Any) -> tuple[OwnedWorkKind, bool]:
+    def _owned_work_policy(command: Command) -> tuple[OwnedWorkKind, bool]:
         """Return the task category and whether a pending operation can be cancelled."""
         if isinstance(command, DiscoveryCommand):
             return OwnedWorkKind.IMPORT_REVIEW, True
@@ -1694,10 +1550,8 @@ class ApplicationService(Observable):
             return OwnedWorkKind.PREPROCESS, True
         if isinstance(command, CreateEpochCommand):
             return OwnedWorkKind.EPOCH, True
-        if isinstance(command, StopTrainingCommand):
-            return OwnedWorkKind.TRAINING, False
-        if isinstance(command, TrainCommand):
-            return OwnedWorkKind.TRAINING, True
+        if isinstance(command, (TrainCommand, StopTrainingCommand)):
+            return OwnedWorkKind.TRAINING, not isinstance(command, StopTrainingCommand)
         if isinstance(command, EvaluateCommand):
             return OwnedWorkKind.EVALUATION, True
         if isinstance(command, SaliencyCommand):
@@ -1708,30 +1562,19 @@ class ApplicationService(Observable):
 
     def _publish_committed_view(self) -> bool:
         """Deliver unseen committed truth and retry unacknowledged revisions."""
+        for peer in self._peers:
+            if peer is not self:
+                peer._deliver_committed_view()
+        return self._deliver_committed_view()
+
+    def _deliver_committed_view(self) -> bool:
         shutdown = self.shutdown_lifecycle.snapshot()
-        if (
-            shutdown.closing
-            or shutdown.closed
-            or self._publication_delivery_is_fenced()
-        ):
+        if shutdown.stopping or self.study._publication_deferred:
             return False
         publisher = self._view_event_publisher
         return publisher.has_delivered_revision(
             self._view_coordinator.revision
         ) or publisher.publish(self._view_coordinator.committed())
-
-    def _publication_delivery_is_fenced(self) -> bool:
-        """Whether observers must wait for the active command to verify its view."""
-        return self._mutation_in_progress or self._publication_delivery_fence_depth > 0
-
-    @contextmanager
-    def _defer_publication_delivery(self) -> Iterator[None]:
-        """Hold observer delivery until this command scope exits (scopes may nest)."""
-        self._publication_delivery_fence_depth += 1
-        try:
-            yield
-        finally:
-            self._publication_delivery_fence_depth -= 1
 
     def acknowledge_view_publication_delivery(
         self,
@@ -1740,10 +1583,7 @@ class ApplicationService(Observable):
         owner: object | None = None,
     ) -> bool:
         """Acknowledge that a product consumer rendered one publication revision."""
-        acknowledged = self._view_event_publisher.acknowledge(
-            revision,
-            owner=owner,
-        )
+        acknowledged = self._view_event_publisher.acknowledge(revision, owner=owner)
         if acknowledged:
             self.training_publications.retry_training_terminal_delivery()
         return acknowledged
@@ -1754,23 +1594,18 @@ class ApplicationService(Observable):
 
     def _retry_failed_manual_saliency_delivery(
         self,
-        command: Command | Any,
         result: CommandResult,
-        batch_generation: int | None,
+        batch_generation: int,
     ) -> CommandResult:
         """Retry one failed manual saliency observer delivery after batch flush."""
-        if (
-            not isinstance(command, SaliencyCommand)
-            or not result.ok
-            or result.diagnostics.get("action") != "configure"
-            or batch_generation is None
-        ):
+        if not result.ok or result.diagnostics.get("action") != "configure":
             return result
-        delivered = self.visualization.consume_batched_delivery(
-            "saliency_changed",
-            batch_generation,
-        )
-        if delivered is not False:
+        if (
+            self.visualization.consume_batched_delivery(
+                "saliency_changed", batch_generation
+            )
+            is not False
+        ):
             return result
         retry_delivered = self.visualization.notify("saliency_changed") is not False
         diagnostics = {
@@ -1786,72 +1621,33 @@ class ApplicationService(Observable):
             logger.error(diagnostics["view_refresh_error"])
         return replace(result, diagnostics=diagnostics)
 
-    def _execute_at_command_boundary(
+    def _execute_training(
         self,
-        command: Command | Any,
-        *,
-        completion: ExitStack,
-        operation_id: str | None,
-        expected_publication_generation: int | None = None,
-        reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
-        reviewed_interpretation_revision: int | None = None,
-    ) -> CommandResult:
-        """Execute a command and return a result envelope."""
-        closed = self._shutdown_rejection(command)
-        if closed is not None:
-            return closed
-        if _uses_preparation(command):
-            return self._execute_prepared_command(
-                command,
-                expected_publication_generation,
-                reviewed_interpretation_revision,
-                reviewed_preprocess_boundary,
-            )
-        if (
-            isinstance(command, EvaluateCommand)
-            and command.summary_identity is not None
-        ):
-            return self._execute_evaluation_summary_two_phase(
-                command,
-                expected_publication_generation=expected_publication_generation,
-            )
-        return self._execute_with_training_lifecycle(
-            command, expected_publication_generation, completion, operation_id
-        )
-
-    def _execute_with_training_lifecycle(
-        self,
-        command: Command,
-        expected_publication_generation: int | None,
-        completion: ExitStack,
+        command: TrainCommand,
+        name: CommandName,
+        expected_generation: int | None,
+        startup: ExitStack,
         operation_id: str | None,
     ) -> CommandResult:
-        """Serialize training startup and deliver completion outside the lock."""
-        training = self.synchronous_training_lifecycle
-        is_train = isinstance(command, TrainCommand)
-        synchronous = is_train and not command.interactive
-        with self._synchronous_training_lifecycle_lock if is_train else nullcontext():
+        """Serialize startup but wait for worker completion outside both locks."""
+        with startup:
             if (
-                is_train
-                and not self.training.is_training()
+                not self.training.is_training()
                 and not self.training.wait_until_restart_safe(
                     timeout=_TRAINING_RESTART_SAFETY_WAIT_SECONDS,
                 )
             ):
                 return self._training_restart_pending_result()
-            result = self._execute_with_command_lock(
-                command,
-                expected_publication_generation=expected_publication_generation,
+            result = self._execute_serialized(
+                command, name, "mutation", expected_generation
             )
             deferred = (
-                synchronous
+                not command.interactive
                 and result.ok
                 and result.diagnostics.get("synchronous_completion_deferred") is True
             )
-            if deferred:
-                completion.callback(training.admit_deferred_completion())
 
-        if is_train and operation_id is not None and result.ok:
+        if operation_id is not None and result.ok:
             run = result.state.training.terminal_outcome.run
             if run is not None:
                 self.owned_work.on_cancel(
@@ -1861,17 +1657,11 @@ class ApplicationService(Observable):
                     ),
                 )
         if deferred:
-            result = training.complete_deferred(result)
-        if not self.shutdown_lifecycle.is_closed:
-            try:
-                self.training_publications.retry_training_terminal_delivery()
-            except Exception:
-                logger.exception(
-                    "Could not retry retained terminal training publication"
-                )
-        if not synchronous or not result.ok:
+            result = self._complete_deferred_training(result)
+        self._retry_training_delivery()
+        if command.interactive or not result.ok:
             return result
-        return training.verify_delivery(
+        return synchronous.verify_delivery(
             result,
             lambda generation: self.wait_for_background_tasks(
                 timeout=_SYNCHRONOUS_BACKGROUND_WAIT_SECONDS,
@@ -1879,50 +1669,52 @@ class ApplicationService(Observable):
             ),
         )
 
+    def _retry_training_delivery(self) -> None:
+        if self.shutdown_lifecycle.is_closed:
+            return
+        try:
+            self.training_publications.retry_training_terminal_delivery()
+        except Exception:
+            logger.exception("Could not retry retained terminal training publication")
+
     def _execute_evaluation_summary_two_phase(
         self,
         command: EvaluateCommand,
-        *,
+        name: CommandName,
+        identity: EvaluationSummaryIdentity,
         expected_publication_generation: int | None,
     ) -> CommandResult:
         """Capture a summary target, inspect its model unlocked, then verify."""
-        name = CommandName.EVALUATE
-        identity = command.summary_identity
-        if identity is None:
-            raise TypeError("An evaluation summary requires a selected plan or run.")
-        with self._command_lock:
-            owned_work_checkpoint("Admitting Evaluation model summary")
-            with self._defer_publication_delivery():
-                admission = self._admit_preparation(
-                    command,
-                    command_access(command, name),
-                    expected_publication_generation,
+        with ExitStack() as scope:
+            admission = self._admit(
+                scope,
+                command,
+                name,
+                "query",
+                expected_publication_generation,
+                stage="Admitting Evaluation model summary",
+            )
+            if isinstance(admission, CommandResult):
+                return admission
+            before_publication = admission.publication
+            try:
+                self._ensure_command_allowed(command, admission)
+                training_boundary = self.state_snapshot.verified_training_read(
+                    before_publication.training_boundary
                 )
-                if isinstance(admission, CommandResult):
-                    return admission
-                before, before_publication = admission
-                try:
-                    self._ensure_command_allowed(command, before)
-                    training_boundary = self.state_snapshot.verified_training_read()
-                    preparation = self.analysis.prepare_evaluate(identity)
-                    self.state_snapshot.verified_training_read(training_boundary)
-                except Exception as exc:
-                    return self._handler_failure_result(
-                        name, before, before_publication, exc, origin="query"
-                    )
+                preparation = self.analysis.prepare_evaluate(identity)
+                self.state_snapshot.verified_training_read(training_boundary)
+            except Exception as exc:
+                return self._handler_failure_result(admission, exc)
 
-        try:
-            owned_work_checkpoint("Preparing Evaluation model summary")
-            inspection = self.analysis.build_prepared_model_summary(preparation)
-            owned_work_checkpoint("Evaluation model summary prepared")
-        except OwnedOperationCancelledError:
-            raise
-        except Exception as exc:
-            # Report inspection errors only if the target is still current.
-            inspection = exc
+        owned_work_checkpoint("Preparing Evaluation model summary")
+        inspection = self.analysis.build_prepared_model_summary(preparation)
+        owned_work_checkpoint("Evaluation model summary prepared")
 
         owned_work_checkpoint("Admitting Evaluation model summary publication")
-        with self._command_lock, self._defer_publication_delivery():
+        with ExitStack() as scope:
+            if not self._enter_command_boundary(scope, "query"):
+                return self._busy_result(name)
             rejection = self._shutdown_rejection(command, mutation=True)
             if rejection is not None:
                 return rejection
@@ -1952,7 +1744,10 @@ class ApplicationService(Observable):
                 raise
             except Exception as exc:
                 return self._handler_failure_result(
-                    name, publication.state, publication, exc, origin="query"
+                    replace(
+                        admission, before=publication.state, publication=publication
+                    ),
+                    exc,
                 )
             message, diagnostics = result
             return CommandResult.success_result(
@@ -2007,57 +1802,89 @@ class ApplicationService(Observable):
             return self._view_coordinator.committed_summary()
         return self._view_coordinator.committed()
 
-    def _admit_preparation(
+    def _admit(
         self,
-        command: _PreparedCommand | EvaluateCommand,
+        scope: ExitStack,
+        command: Command,
+        name: CommandName,
         access: CommandAccess,
         expected_generation: int | None,
+        *,
+        stage: str = "Product command admitted",
+        preparing: bool = False,
         reviewed_revision: int | None = None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
-    ) -> tuple[ApplicationStateSnapshot, ApplicationViewPublication] | CommandResult:
-        """Check the committed view before the fresh state read can replace it."""
+    ) -> _Admission | CommandResult:
+        """Hold admission through the caller's locked phase only."""
+        if not self._enter_command_boundary(scope, access):
+            return self._busy_result(name)
+        owned_work_checkpoint(stage)
         rejection = self._shutdown_rejection(command, mutation=True)
         if rejection is not None:
             return rejection
-        publication = self._command_publication(access)
+        # Detached EEG work must retain the exact original publication for
+        # _begin_preparation's state comparison and its later commit check.
+        reviewed = self._command_publication(access) if preparing else None
         rejection = self._expected_publication_rejection(
-            command, expected_generation, publication
+            command, expected_generation, reviewed
         )
-        if rejection is not None:
-            if isinstance(command, ApplyInterpretationCommand):
-                allowed = self._is_reviewed_montage_transition(
-                    publication, expected_generation, reviewed_revision
-                )
-            elif expected_generation is not None and isinstance(
-                command, (PreprocessCommand, CreateEpochCommand)
-            ):
-                allowed = reviewed_channel_selection_matches(
-                    command,
-                    expected_generation=expected_generation,
-                    reviewed_boundary=reviewed_preprocess_boundary,
-                    publication=publication,
-                )
-            else:
-                return rejection
-            if not allowed:
-                return rejection
-        before = self._state_before_command(command.name, access)
+        if rejection is not None and not (
+            reviewed is not None
+            and self._reviewed_transition(
+                command,
+                reviewed,
+                expected_generation,
+                reviewed_revision,
+                reviewed_preprocess_boundary,
+            )
+        ):
+            return rejection
+        before = self._state_before_command(name, access)
         if isinstance(before, CommandResult):
             return before
-        return before, publication
+        if reviewed is None:
+            reviewed = self._command_publication(access)
+            rejection = self._expected_publication_rejection(
+                command, expected_generation, reviewed
+            )
+            if rejection is not None:
+                return rejection
+        if access == "mutation" and (blocker := self._background_blocker(name, before)):
+            return self._busy_result(name, blocker, before)
+        return _Admission(name, access, before, reviewed)
+
+    def _reviewed_transition(
+        self,
+        command: Command,
+        publication: ApplicationViewPublication,
+        expected_generation: int | None,
+        reviewed_revision: int | None,
+        reviewed_boundary: PreparedCommandBoundary | None,
+    ) -> bool:
+        if isinstance(command, ApplyInterpretationCommand):
+            return self._is_reviewed_montage_transition(
+                publication, expected_generation, reviewed_revision
+            )
+        return (
+            expected_generation is not None
+            and isinstance(command, (PreprocessCommand, CreateEpochCommand))
+            and reviewed_channel_selection_matches(
+                command,
+                expected_generation=expected_generation,
+                reviewed_boundary=reviewed_boundary,
+                publication=publication,
+            )
+        )
 
     def _begin_preparation(
-        self,
-        command: _PreparedCommand,
-        access: CommandAccess,
-        before: ApplicationStateSnapshot,
-        publication: ApplicationViewPublication,
+        self, command: _PreparedCommand, call: _Admission
     ) -> _Preparation | CommandResult:
         """Capture the verified inputs before detached EEG work."""
+        before, publication = call.before, call.publication
         if not publication.usable or publication.state != before:
             return self._stale_prepared_result(command, publication)
         try:
-            self._ensure_command_allowed(command, before)
+            self._ensure_command_allowed(command, call)
             boundary = PreparedCommandBoundary(
                 publication_generation=publication.generation,
                 publication_revision=publication.revision,
@@ -2075,47 +1902,42 @@ class ApplicationService(Observable):
                 command, application_boundary=boundary
             )
         except Exception as exc:
-            return self._handler_failure_result(
-                command.name,
-                before,
-                publication,
-                exc,
-                origin=access,
-            )
+            return self._handler_failure_result(call, exc)
 
     def _execute_prepared_command(
         self,
         command: _PreparedCommand,
+        name: CommandName,
+        access: CommandAccess,
         expected_generation: int | None,
         reviewed_revision: int | None,
         reviewed_preprocess_boundary: PreparedCommandBoundary | None,
     ) -> CommandResult:
         """Admit and publish under lock, preparing EEG data outside it."""
         admission, checking, committing = _preparation_stages(command)
-        name = command.name
-        access = command_access(command, name)
-        with self._command_lock:
-            owned_work_checkpoint(admission)
-            admitted = self._admit_preparation(
+        with ExitStack() as scope:
+            admitted = self._admit(
+                scope,
                 command,
+                name,
                 access,
                 expected_generation,
-                reviewed_revision,
-                reviewed_preprocess_boundary,
+                stage=admission,
+                preparing=True,
+                reviewed_revision=reviewed_revision,
+                reviewed_preprocess_boundary=reviewed_preprocess_boundary,
             )
             if isinstance(admitted, CommandResult):
                 return admitted
-            plan = self._begin_preparation(command, access, *admitted)
+            plan = self._begin_preparation(command, admitted)
             if isinstance(plan, CommandResult):
                 return plan
 
-        try:
-            commit = self._prepare_commit(plan)
-        except Exception as exc:
-            # A detached failure also needs a freshness check before publication.
-            commit = exc
+        commit = self._prepare_commit(plan)
 
-        with self._command_lock:
+        with ExitStack() as scope:
+            if not self._enter_command_boundary(scope, access):
+                return self._busy_result(name)
             if not isinstance(commit, Exception):
                 owned_work_checkpoint(checking)
                 rejection = self._shutdown_rejection(command, mutation=True)
@@ -2126,13 +1948,10 @@ class ApplicationService(Observable):
                 return state
             publication = self._command_publication(access)
             current = self._preparation_is_current(plan, state, publication)
+            admitted = replace(admitted, before=state, publication=publication)
             if isinstance(commit, Exception):
                 return self._handler_failure_result(
-                    name,
-                    state if current else publication.state,
-                    publication,
-                    commit,
-                    origin=access if current else "superseded",
+                    admitted, commit, superseded=not current
                 )
             # Only a successful, reviewed import may cross this montage update.
             if not current and not (
@@ -2145,28 +1964,39 @@ class ApplicationService(Observable):
                 return self._stale_prepared_result(
                     command, publication, plan.application
                 )
-            if access == "query":
-                # Catalog discovery must not invalidate an open import review.
-                return self._execute_read(command, name, state, publication, commit)
-            with self._defer_publication_delivery():
-                return self._execute_mutation(
-                    command, name, state, publication, commit, stale_reason=committing
-                )
-
-    def _prepare_commit(self, plan: _Preparation) -> Callable[[], HandlerResult]:
-        """Compute now. Resolve the current owner only when the commit is admitted."""
-        if isinstance(plan, InterpretationDiscoveryPlan):
-            discovery = self.interpretation.prepare_interpretation_discovery(plan)
-            return lambda: self.interpretation.commit_prepared_interpretation_discovery(
-                discovery
+            # Catalog discovery is a read. It must not invalidate an open review.
+            return self._run_admitted(
+                command,
+                admitted,
+                commit,
+                stale_reason=committing,
             )
-        if isinstance(plan, PreprocessMutationPlan):
-            transform = self.preprocess_commands.prepare_command(plan)
-            return lambda: self.preprocess_commands.commit_prepared_command(transform)
-        recordings = self.interpretation.prepare_apply_interpretation(plan)
-        return lambda: self.interpretation.commit_prepared_apply_interpretation(
-            recordings
-        )
+
+    def _prepare_commit(
+        self, plan: _Preparation
+    ) -> Callable[[], HandlerResult] | Exception:
+        """Check freshness before committing or reporting a preparation failure."""
+        try:
+            if isinstance(plan, InterpretationDiscoveryPlan):
+                discovery = self.interpretation.prepare_interpretation_discovery(plan)
+
+                def commit_discovery() -> HandlerResult:
+                    return self.interpretation.commit_prepared_interpretation_discovery(
+                        discovery
+                    )
+
+                return commit_discovery
+            if isinstance(plan, PreprocessMutationPlan):
+                transform = self.preprocess_commands.prepare_command(plan)
+                return lambda: self.preprocess_commands.commit_prepared_command(
+                    transform
+                )
+            recordings = self.interpretation.prepare_apply_interpretation(plan)
+            return lambda: self.interpretation.commit_prepared_apply_interpretation(
+                recordings
+            )
+        except Exception as exc:
+            return exc
 
     @staticmethod
     def _stale_prepared_result(
@@ -2231,15 +2061,14 @@ class ApplicationService(Observable):
         state: ApplicationStateSnapshot,
         publication: ApplicationViewPublication,
     ) -> bool:
-        if isinstance(plan, PreprocessMutationPlan):
-            return preprocess_boundary_matches(
-                plan, current_state=state, publication=publication
-            )
         if not publication.usable or publication.state != state:
             return False
         if isinstance(plan, InterpretationDiscoveryPlan):
             return self.interpretation.discovery_plan_is_current(plan)
-        return publication.matches_boundary(plan.application)
+        return publication.matches_boundary(plan.application) or (
+            isinstance(plan, PreprocessMutationPlan)
+            and only_montage_preparation_status_changed(plan.application.state, state)
+        )
 
     def _is_reviewed_montage_transition(
         self,
@@ -2254,21 +2083,42 @@ class ApplicationService(Observable):
             and reviewed_revision is not None
             and publication.generation == expected_generation + 1
             and publication.revision == reviewed_revision + 1
-            and publication.revision == self._montage_only_publication_revision
+            and publication.revision == self._session.montage_only_revision
         )
 
+    def _complete_deferred_training(self, started: CommandResult) -> CommandResult:
+        """Wait unlocked, then verify the terminal result under the Study lock."""
+        if self.is_closed:
+            return synchronous.closed_completion_result(started)
+        outcome = synchronous.wait_for_completion(
+            started,
+            self.training_runtime,
+            self.training,
+            self.training_publications.retry_training_terminal_delivery,
+        )
+        with self._command_lock:
+            if self.is_closed:
+                return synchronous.closed_completion_result(started)
+            completed = self._complete_synchronous_training(outcome, started.state)
+        return synchronous.merge_result_envelopes(started, completed)
+
     def _complete_synchronous_training(
-        self, identity: str, before: ApplicationStateSnapshot
+        self, outcome: str | Exception, before: ApplicationStateSnapshot
     ) -> CommandResult:
-        message, diagnostics = self.training_commands.complete_synchronous_training(
-            identity, expected_run=before.training.terminal_outcome.run
+        # Compare to the run that started, but verify rollback against the view
+        # committed when the worker handed back control.
+        call = _Admission(
+            CommandName.TRAIN, "mutation", before, self._view_coordinator.committed()
         )
-        return self._result_after_mutation(
-            name=CommandName.TRAIN,
-            before=before,
-            message=message,
-            diagnostics=diagnostics,
-        )
+        if isinstance(outcome, Exception):
+            return self._handler_failure_result(call, outcome)
+        try:
+            result = self.training_commands.complete_synchronous_training(
+                outcome, expected_run=before.training.terminal_outcome.run
+            )
+            return self._finish_mutation(call, result)
+        except Exception as exc:
+            return self._handler_failure_result(call, exc)
 
     def _training_restart_pending_result(self) -> CommandResult:
         """Return a retryable result when terminal monitor cleanup is incomplete."""
@@ -2284,29 +2134,43 @@ class ApplicationService(Observable):
             diagnostics={"training_restart_pending": True},
         )
 
-    def _execute_with_command_lock(
+    def _execute_serialized(
         self,
-        command: Command | Any,
-        *,
-        expected_publication_generation: int | None,
+        command: Command,
+        name: CommandName,
+        access: CommandAccess,
+        expected_generation: int | None,
     ) -> CommandResult:
-        """Serialize command admission and its immediate backend mutation."""
-        with self._command_lock, self._defer_publication_delivery():
-            owned_work_checkpoint("Product command admitted")
-            rejection = self._shutdown_rejection(command, mutation=True)
-            if rejection is None:
-                rejection = self._expected_publication_rejection(
-                    command, expected_publication_generation
+        """Check the reviewed publication before refreshing mutable Study state."""
+        # Release a scheduled saliency worker only after leaving the command lock.
+        with ExitStack() as worker, ExitStack() as scope:
+            admission = self._admit(scope, command, name, access, expected_generation)
+            if isinstance(admission, CommandResult):
+                return admission
+            if (
+                isinstance(command, SaliencyCommand)
+                and access == "mutation"
+                and admission.publication.usable
+            ):
+                self._bind_saliency_run(
+                    worker, admission.before.evaluation.finished_runs
                 )
-            return (
-                rejection
-                if rejection is not None
-                else self._execute_serialized(command)
+            return self._run_admitted(command, admission)
+
+    def _bind_saliency_run(self, worker: ExitStack, finished_runs: int) -> None:
+        """Bind the run that was current at admission, preserving automatic targets."""
+        if finished_runs <= 0 or current_post_training_saliency_target() is not None:
+            return
+        outcome = self.training_runtime.terminal_outcome()
+        if outcome.state is TrainingOutcomeState.COMPLETED and outcome.run is not None:
+            target = PostTrainingSaliencyTarget(
+                run=outcome.run, finished_runs_after=finished_runs
             )
+            worker.enter_context(post_training_saliency_target(target))
 
     def _expected_publication_rejection(
         self,
-        command: Command | Any,
+        command: Command,
         expected_generation: int | None,
         publication: ApplicationViewPublication | None = None,
     ) -> CommandResult | None:
@@ -2324,6 +2188,19 @@ class ApplicationService(Observable):
                 "Expected publication generation must be a non-negative integer."
             )
         if publication.usable and publication.generation == expected_generation:
+            return None
+        # A background check that found no BIDS geometry changed neither
+        # recording identity nor epoch inputs. Never rebind past a real edit.
+        if (
+            isinstance(
+                command, (RemoveFilesCommand, UpdateMetadataCommand, CreateEpochCommand)
+            )
+            and publication.usable
+            and publication.generation == expected_generation + 1
+            and publication.revision == self._session.montage_only_revision
+            and publication.state.visualization.montage_preparation_state
+            == "not_applicable"
+        ):
             return None
         name = self._command_identity(command)
         message = (
@@ -2351,24 +2228,21 @@ class ApplicationService(Observable):
 
     def request_shutdown_fence(self) -> None:
         """Atomically reject new mutations without waiting for command execution."""
-        self.shutdown_lifecycle.request_fence()
+        self.shutdown_lifecycle.request_fence(self.publication_lifecycle)
         self.training_resource_preview.begin_close()
         self.cancel_all_owned_operations()
 
     def release_shutdown_fence(self) -> bool:
         """Reopen admission and reconcile state hidden by the shutdown fence."""
-        released = self.shutdown_lifecycle.release_fence()
+        released = self.shutdown_lifecycle.release_fence(self.publication_lifecycle)
         if released:
             self.training_resource_preview.cancel_close()
         return released
 
-    def _shutdown_fence_rejection(self, command: Command | Any) -> CommandResult:
+    def _shutdown_fence_rejection(self, command: Command) -> CommandResult:
         """Return a structured rejection for commands denied at admission time."""
         name = self._command_identity(command)
-        try:
-            state = self.get_state()
-        except Exception as exc:
-            state = self._state_fallback(exc)
+        state, _ = self._read_state_or_fallback()
         return rejected_precondition(
             command_name=name,
             message=_CLOSING_MESSAGE,
@@ -2376,150 +2250,85 @@ class ApplicationService(Observable):
             diagnostics={"shutdown_fenced": True},
         )
 
-    def _execute_serialized(self, command: Command | Any) -> CommandResult:
-        """Execute one command while the shared service mutation lock is held."""
-        try:
-            name = command_name(command)
-        except Exception as exc:
-            return self._unsupported_command_result(self._state_fallback(exc), exc)
-        access = command_access(command, name)
-        before = self._state_before_command(name, access)
-        if isinstance(before, CommandResult):
-            return before
-        publication = self._command_publication(access)
-        if access == "query":
-            return self._execute_read(command, name, before, publication)
-        return self._execute_mutation(
-            command,
-            name,
-            before,
-            publication,
-            lambda: self._execute_allowed(command, name),
-        )
-
     def _invalidate_import_review(self, edit: TableEdit | None) -> bool:
-        review = vars(self).get("interpretation")
+        review = self._session.interpretation
         return bool(review and review.invalidate_for_legacy_raw_mutation(edit))
 
-    def _execute_read(
+    def _run_admitted(
         self,
         command: Command,
-        name: CommandName,
-        before: ApplicationStateSnapshot,
-        publication: ApplicationViewPublication,
+        call: _Admission,
         prepared: Callable[[], HandlerResult] | None = None,
-    ) -> CommandResult:
-        """Read-only commands never invalidate the view or replace the last error."""
-        try:
-            self._ensure_command_allowed(command, before)
-            message, diagnostics = (
-                self._read_command(command, name, publication)
-                if prepared is None
-                else unpack_handler_result(prepared())
-            )
-            return CommandResult.success_result(
-                command_name=name.value,
-                message=message,
-                state=before,
-                changed_state=ChangedState(),
-                diagnostics=diagnostics,
-            )
-        except Exception as exc:
-            return self._handler_failure_result(
-                name, before, publication, exc, origin="query"
-            )
-
-    @contextmanager
-    def _mutation(self) -> Iterator[None]:
-        """Fence observers until the write ends, including reentrant callbacks."""
-        previous = self._mutation_in_progress
-        self._mutation_in_progress = True
-        try:
-            yield
-        finally:
-            self._mutation_in_progress = previous
-
-    def _execute_mutation(
-        self,
-        command: Command,
-        name: CommandName,
-        before: ApplicationStateSnapshot,
-        publication: ApplicationViewPublication,
-        commit: Callable[[], HandlerResult],
         *,
+        training_boundary: TrainingReadBoundary | None = None,
         stale_reason: str = "Application state is changing while a command is running.",
     ) -> CommandResult:
-        """The caller holds the lock and defers delivery through verification."""
-        try:
-            self._ensure_command_allowed(command, before)
-            self._view_coordinator.mark_stale(stale_reason)
-            with self._mutation():
-                message, diagnostics = self._apply_mutation(command, name, commit)
-            return self._result_after_mutation(
-                name=name, before=before, message=message, diagnostics=diagnostics
-            )
-        except Exception as exc:
-            return self._handler_failure_result(name, before, publication, exc)
+        """Run policy and execution against the same admitted state and publication."""
+        with ExitStack() as publication:
+            try:
+                self._ensure_command_allowed(command, call)
+                if call.access == "query":
+                    message, diagnostics = self._read_command(
+                        command, call, training_boundary, prepared
+                    )
+                    return CommandResult.success_result(
+                        call.name.value,
+                        message,
+                        call.before,
+                        ChangedState(),
+                        diagnostics,
+                    )
 
-    def _apply_mutation(
-        self, command: Command, name: CommandName, commit: Callable[[], HandlerResult]
-    ) -> tuple[str, dict[str, Any]]:
-        try:
-            message, diagnostics = unpack_handler_result(commit())
-            if isinstance(command, TableEdit):
-                diagnostics = self.data_table.record_edit(
-                    command,
-                    diagnostics,
-                    invalidate=self._invalidate_import_review,
-                )
-            diagnostics = self.bids_montage_preparation.after_command(
-                loaded_recordings=self.dataset.get_loaded_data_list,
-                name=name,
-                diagnostics=diagnostics,
-            )
-        except Exception as exc:
-            if isinstance(command, TableEdit) and self.data_table.edit_may_have_applied(
-                exc
-            ):
-                self._invalidate_import_review(None)
-            raise
-        return message, diagnostics
+                publication.enter_context(self._view_coordinator.mutation(stale_reason))
+                with self.study._defer_publication(mutating=True):
+                    result = (
+                        prepared()
+                        if prepared is not None
+                        else self._dispatch_mutation(command, call)
+                    )
+                    message, diagnostics = unpack_handler_result(result)
+                    diagnostics = self.bids_montage_preparation.after_command(
+                        loaded_recordings=self.dataset.get_loaded_data_list,
+                        name=call.name,
+                        diagnostics=diagnostics,
+                    )
+                return self._finish_mutation(call, (message, diagnostics))
+            except Exception as exc:
+                return self._handler_failure_result(call, exc)
 
     def _read_command(
         self,
         command: Command,
-        name: CommandName,
-        publication: ApplicationViewPublication,
+        call: _Admission,
+        training_boundary: TrainingReadBoundary | None,
+        prepared: Callable[[], HandlerResult] | None,
     ) -> tuple[str, dict[str, Any]]:
-        training_boundary = None
-        if isinstance(command, QueryStateCommand):
-            # Recheck against the admitted generation after command policy runs.
-            training_boundary = self.query_state_commands.verify_read(
-                command, publication
-            )
-            handler_result = self.query_state_commands.handle_query_state(
-                command, state=publication.state
+        name = call.name
+        before, publication = call.before, call.publication
+        # Policy runs between admission and the handler. A training update at
+        # either end of a live catalog read must invalidate the whole result.
+        if name in {CommandName.EVALUATE, CommandName.VISUALIZE}:
+            training_boundary = publication.training_boundary
+        if training_boundary is not None:
+            self.state_snapshot.verified_training_read(training_boundary)
+        if prepared is not None:
+            handler_result = prepared()
+        elif isinstance(command, VisualizeCommand):
+            handler_result = self.analysis.handle_visualize(command, before)
+        elif isinstance(command, SaliencyCommand):
+            handler_result = self.analysis.saliency_summary(
+                before, saliency_busy=self.training_runtime.has_active_saliency_work()
             )
         else:
-            if name is CommandName.EVALUATE or (
-                name is CommandName.VISUALIZE and isinstance(command, VisualizeCommand)
-            ):
-                training_boundary = self.state_snapshot.verified_training_read()
-            handler_result = self._execute_allowed(command, name)
+            handler_result = self.analysis.handle_evaluate(command)
         message, diagnostics = unpack_handler_result(handler_result)
         if training_boundary is not None:
             after = self.state_snapshot.verified_training_read(training_boundary)
             diagnostics = {**diagnostics, **training_read_diagnostics(after)}
-        if name in {CommandName.EVALUATE, CommandName.VISUALIZE}:
-            publication_key = (
-                "evaluation_publication_generation"
-                if name is CommandName.EVALUATE
-                else "visualization_publication_generation"
-            )
-            diagnostics = {
-                **diagnostics,
-                publication_key: publication.generation,
-            }
+        if name is CommandName.EVALUATE:
+            diagnostics["evaluation_publication_generation"] = publication.generation
+        elif name is CommandName.VISUALIZE:
+            diagnostics["visualization_publication_generation"] = publication.generation
         return message, diagnostics
 
     def _refresh_montage_candidate(self) -> None:
@@ -2564,6 +2373,8 @@ class ApplicationService(Observable):
             if (
                 before.usable
                 and publication.usable
+                and publication.generation == before.generation + 1
+                and publication.revision == before.revision + 1
                 and before.training_boundary == publication.training_boundary
                 and before.training_history == publication.training_history
                 and before.data_summary_rows == publication.data_summary_rows
@@ -2571,18 +2382,8 @@ class ApplicationService(Observable):
                     before.state, publication.state
                 )
             ):
-                self._montage_only_publication_revision = publication.revision
-        self._view_event_publisher.publish(publication)
-
-    def _handle_apply_montage(self, command: Command) -> HandlerResult:
-        if not isinstance(command, ApplyMontageCommand):
-            raise TypeError("Invalid command for apply_montage")
-        return self.bids_montage_preparation.apply_layout(
-            command,
-            epoch_data=self.study.epoch_data,
-            raw_channels=lambda: self.get_state().raw.channels,
-            has_trainer=self.training_runtime.has_trainer,
-        )
+                self._session.montage_only_revision = publication.revision
+        self._publish_committed_view()
 
     @staticmethod
     def _is_control_flow_failure(name: CommandName, error: ApplicationError) -> bool:
@@ -2599,17 +2400,13 @@ class ApplicationService(Observable):
         )
 
     def _handler_failure_result(
-        self,
-        name: CommandName,
-        before: ApplicationStateSnapshot,
-        before_publication: ApplicationViewPublication,
-        exc: Exception,
-        *,
-        origin: Literal["mutation", "query", "superseded"] = "mutation",
+        self, call: _Admission, exc: Exception, *, superseded: bool = False
     ) -> CommandResult:
         """Map one handler failure and fail closed when post-state is uncertain."""
+        name, before_publication = call.name, call.publication
+        before = before_publication.state if superseded else call.before
         error = map_exception(exc)
-        if origin != "superseded" and error.error_type is ErrorType.INTERNAL:
+        if not superseded and error.error_type is ErrorType.INTERNAL:
             logger.error("%s command failed unexpectedly", name.value, exc_info=exc)
         diagnostics = error.diagnostics
         diagnostics.update(
@@ -2619,12 +2416,12 @@ class ApplicationService(Observable):
             handler_error_recoverable=error.recoverable,
         )
 
-        if origin == "superseded":
+        if superseded:
             diagnostics["detached_prepare_failed_after_concurrent_change"] = True
-        elif origin == "query":
+        elif call.access == "query":
             diagnostics["read_only_query"] = True
         elif not self._is_control_flow_failure(name, error):
-            return self._record_mutation_failure(name, before, error)
+            return self._finish_mutation(call, error)
         else:
             # Cancellation alone does not prove rollback. Only a verified
             # restoration can confirm the state-preserved claim.
@@ -2643,7 +2440,7 @@ class ApplicationService(Observable):
                     error=refresh_error,
                 )
             if not unchanged:
-                return self._record_mutation_failure(name, before, error)
+                return self._finish_mutation(call, error)
             before = restored
             diagnostics["control_flow_outcome"] = True
 
@@ -2652,48 +2449,39 @@ class ApplicationService(Observable):
             publication_generation=before_publication.generation,
             publication_revision=before_publication.revision,
         )
-        if origin == "superseded" and error.error_type is ErrorType.CANCELLED:
+        if superseded and error.error_type is ErrorType.CANCELLED:
             diagnostics["control_flow_outcome"] = True
         return error.to_result(name.value, before, ChangedState())
 
-    def _record_mutation_failure(
+    def _finish_mutation(
         self,
-        name: CommandName,
-        before: ApplicationStateSnapshot,
-        error: ApplicationError,
+        call: _Admission,
+        outcome: tuple[str, dict[str, Any]] | ApplicationError,
     ) -> CommandResult:
-        """Record a failed write and describe any observable partial effects."""
-        self._last_error = error.snapshot()
-        after = self._verified_post_state(name, error.diagnostics)
-        if isinstance(after, CommandResult):
-            return after
-        changed = ChangedState.between(before, after)
-        if error.diagnostics.get("state_unknown"):
-            read_errors = list(after.read_errors)
-            message = str(error)
-            if message not in read_errors:
-                read_errors.append(message)
-            after = replace(after, state_reliable=False, read_errors=read_errors)
-            changed = replace(changed, state_unknown=True)
-        return error.to_result(name.value, after, changed)
-
-    def _result_after_mutation(
-        self,
-        *,
-        name: CommandName,
-        before: ApplicationStateSnapshot,
-        message: str,
-        diagnostics: dict[str, Any],
-    ) -> CommandResult:
-        """Verify a committed mutation before reporting success on any command route.
-
-        The caller retains admission and publication fencing, and ends mutation
-        capture before entering here so the new read model can be verified.
-        """
-        self._last_error = None
+        """Verify once after every possible write, including partial failures."""
+        name, before = call.name, call.before
+        if isinstance(outcome, ApplicationError):
+            self._session.last_error = outcome.snapshot()
+            diagnostics = outcome.diagnostics
+        else:
+            self._session.last_error = None
+            diagnostics = outcome[1]
         after = self._verified_post_state(name, diagnostics)
         if isinstance(after, CommandResult):
             return after
+        changed = ChangedState.between(before, after)
+        # Reading or reporting an error cannot authorize another service's edits.
+        if replace(changed, error_changed=False).any_changed():
+            self._session.last_writer = ref(self)
+        if isinstance(outcome, ApplicationError):
+            if diagnostics.get("state_unknown"):
+                read_errors = list(after.read_errors)
+                if str(outcome) not in read_errors:
+                    read_errors.append(str(outcome))
+                after = replace(after, state_reliable=False, read_errors=read_errors)
+                changed = replace(changed, state_unknown=True)
+            return outcome.to_result(name.value, after, changed)
+
         if name in {
             CommandName.REVIEW_INTERPRETATION,
             CommandName.RELOAD_INTERPRETATION_RECIPE,
@@ -2705,32 +2493,36 @@ class ApplicationService(Observable):
                 "review_publication_revision": publication.revision,
             }
         return CommandResult.success_result(
-            command_name=name.value,
-            message=message,
-            state=after,
-            changed_state=ChangedState.between(before, after),
-            diagnostics=diagnostics,
+            name.value, outcome[0], after, changed, diagnostics
         )
 
     def _verified_post_state(
         self, name: CommandName, diagnostics: dict[str, Any]
     ) -> ApplicationStateSnapshot | CommandResult:
         """Require the same post-state proof after a handler succeeds or fails."""
-        state, error = self._state_after_command()
+        state, error = self._read_state_or_fallback()
+        if (
+            name is CommandName.SALIENCY
+            and diagnostics.get("payload_type") == "saliency_configuration"
+        ):
+            diagnostics["saliency_available"] = (
+                error is None
+                and state.state_reliable
+                and state.visualization.saliency_available
+            )
         if error is None and state.state_reliable:
             return state
         return self._post_state_verification_failure_result(
             name=name, state=state, diagnostics=diagnostics, error=error
         )
 
-    def _state_after_command(
+    def _read_state_or_fallback(
         self,
     ) -> tuple[ApplicationStateSnapshot, Exception | None]:
         try:
             return self.get_state(), None
         except Exception as exc:
-            fallback = self._state_fallback(exc)
-            return fallback, exc
+            return self._state_fallback(exc), exc
 
     def _post_state_verification_failure_result(
         self,
@@ -2768,22 +2560,33 @@ class ApplicationService(Observable):
         self, name: CommandName, access: CommandAccess
     ) -> ApplicationStateSnapshot | CommandResult:
         """Only serialized recovery commands can proceed with an unknown state."""
-        try:
-            return self.get_state()
-        except Exception as exc:
-            fallback = self._state_fallback(exc)
-            if name.value in RECOVERY_COMMAND_NAMES:
-                return fallback
-            return self._unverified_state_result(
-                name.value,
-                fallback,
-                f"Unable to verify application state: {map_exception(exc)}",
-                {
-                    "exception_type": safe_exception_type_name(exc),
-                    "state_read_failed": True,
-                },
-                read_only=access == "query",
-            )
+        state, error = self._read_state_or_fallback()
+        if not state.state_reliable and name in (
+            CommandName.RESET_SESSION,
+            CommandName.NEW_SESSION,
+        ):
+            # A broken EEG snapshot must not prevent recovery or authorize
+            # interrupting an active training or saliency worker.
+            try:
+                self.training_runtime.begin_downstream_replacement()
+            except PreconditionError as exc:
+                return exc.to_result(name.value, state, ChangedState())
+            except Exception as exc:
+                error = exc
+            else:
+                return state
+        if error is None:
+            return state
+        return self._unverified_state_result(
+            name.value,
+            state,
+            f"Unable to verify application state: {map_exception(error)}",
+            {
+                "exception_type": safe_exception_type_name(error),
+                "state_read_failed": True,
+            },
+            read_only=access == "query",
+        )
 
     def _unverified_state_result(
         self,
@@ -2800,56 +2603,56 @@ class ApplicationService(Observable):
         if read_only:
             error.diagnostics["read_only_query"] = True
         else:
-            self._last_error = error.snapshot()
+            self._session.last_error = error.snapshot()
         return error.to_result(
             name,
-            replace(state, last_error=self._last_error, state_reliable=False),
+            replace(state, last_error=self._session.last_error, state_reliable=False),
             ChangedState(error_changed=not read_only, state_unknown=True),
         )
 
-    def _execute_allowed(self, command: Command, name: CommandName) -> HandlerResult:
-        """Resolve only the selected handler against the current study."""
-        match name:
-            case CommandName.SAVE_INTERPRETATION_RECIPE:
-                return self.interpretation.handle_save_interpretation_recipe(command)
-            case CommandName.RELOAD_INTERPRETATION_RECIPE:
-                return self.interpretation.handle_reload_interpretation_recipe(command)
-            case CommandName.UPDATE_METADATA:
-                return self.data_table.handle_update_metadata(command)
-            case CommandName.APPLY_SMART_PARSE:
-                return self.data_table.handle_apply_smart_parse(command)
-            case CommandName.REMOVE_FILES:
-                return self.data_table.handle_remove_files(command)
-            case CommandName.PREPROCESS:
-                return self.preprocess_commands.handle_preprocess(command)
-            case CommandName.CONFIGURE_DATASET_SPLIT:
-                return self.dataset_generation.handle_save_dataset_split(command)
-            case CommandName.CLEAR_DATASETS:
-                return self.dataset_generation.handle_clear_datasets(command)
-            case CommandName.CONFIGURE_TRAINING:
-                return self.training_commands.handle_configure_training(command)
-            case CommandName.TRAIN:
-                return self.training_commands.handle_train(command)
-            case CommandName.DISCARD_TRAINING_PREPARATION:
-                return self.training_commands.handle_discard_training_preparation(
-                    command
-                )
-            case CommandName.CLEAR_TRAINING_HISTORY:
-                return self.training_commands.handle_clear_training_history(command)
-            case CommandName.EVALUATE:
-                return self.analysis.handle_evaluate(command)
-            case CommandName.VISUALIZE:
-                return self.analysis.handle_visualize(command)
-            case CommandName.SALIENCY:
-                return self.analysis.handle_saliency(command)
-            case CommandName.APPLY_MONTAGE:
-                return self._handle_apply_montage(command)
-            case CommandName.RESET_PREPROCESS:
-                return self.lifecycle.handle_reset_preprocess(command)
-            case CommandName.RESET_SESSION:
-                return self.lifecycle.handle_reset_session(command)
-            case CommandName.NEW_SESSION:
-                return self.lifecycle.handle_new_session(command)
+    def _dispatch_mutation(self, command: Command, call: _Admission) -> HandlerResult:
+        """Only resolve a lazy handler after policy checks have succeeded."""
+        name, before = call.name, call.before
+        if isinstance(command, TableEdit):
+            return self.data_table.apply(command, self._invalidate_import_review)
+        if isinstance(command, ApplyMontageCommand):
+            return self.bids_montage_preparation.apply_layout(
+                command,
+                epoch_data=self.study.epoch_data,
+                raw_channels=before.raw.channels,
+                has_trainer=self.training_runtime.has_trainer,
+            )
+        if isinstance(command, ResetPreprocessCommand):
+            return self.preprocess_commands.reset_preprocess(before)
+        if isinstance(command, (NewSessionCommand, ResetSessionCommand)):
+            self.dataset.clean_dataset()
+            self.training_runtime.clear_configuration()
+            self.training_recommendation.clear()
+            if review := self._session.interpretation:
+                review.clear()
+            if isinstance(command, NewSessionCommand):
+                return "New session started.", {"single_session_backend": True}
+            return "Session reset."
+        if isinstance(command, SaveInterpretationRecipeCommand):
+            return self.interpretation.handle_save_interpretation_recipe(command)
+        if isinstance(command, ReloadInterpretationRecipeCommand):
+            return self.interpretation.handle_reload_interpretation_recipe(command)
+        if isinstance(command, PreprocessCommand):
+            return self.preprocess_commands.handle_preprocess(command)
+        if isinstance(command, SaveDatasetSplitCommand):
+            return self.dataset_generation.handle_save_dataset_split(command)
+        if isinstance(command, ClearDatasetsCommand):
+            return self.dataset_generation.handle_clear_datasets(command)
+        if isinstance(command, ConfigureTrainingCommand):
+            return self.training_commands.handle_configure_training(command, before)
+        if isinstance(command, TrainCommand):
+            return self.training_commands.handle_train(command)
+        if isinstance(command, DiscardTrainingPreparationCommand):
+            return self.training_commands.handle_discard_training_preparation(command)
+        if isinstance(command, ClearTrainingHistoryCommand):
+            return self.training_commands.handle_clear_training_history(command, before)
+        if isinstance(command, SaliencyCommand):
+            return self.analysis.handle_saliency(command, before)
         raise ApplicationError(
             message=(
                 f"{name.value} is reserved in the command contract but is "
@@ -2859,36 +2662,27 @@ class ApplicationService(Observable):
             recoverable=True,
         )
 
-    def _ensure_command_allowed(
-        self,
-        command: Command,
-        state: ApplicationStateSnapshot,
-    ) -> None:
+    def _ensure_command_allowed(self, command: Command, call: _Admission) -> None:
+        # A close can race admission while the command lock is held.
         shutdown_fenced = self.shutdown_lifecycle.snapshot().fenced
         if shutdown_fenced and not isinstance(
             command,
             (QueryStateCommand, StopTrainingCommand),
         ):
             raise PreconditionError(_CLOSING_MESSAGE)
-        ensure_command_allowed(command, state)
+        ensure_command_allowed(
+            command, call.before, call.publication, admitted_name=call.name
+        )
 
-    def _unsupported_command_result(
-        self,
-        before: ApplicationStateSnapshot,
-        exc: Exception,
-    ) -> CommandResult:
+    def _unsupported_command_result(self, exc: Exception) -> CommandResult:
+        """An unrecognized input has no authority to mutate or refresh the Study."""
         error = ApplicationError(
             public_exception_message(exc),
             error_type=ErrorType.UNSUPPORTED_COMMAND,
             diagnostics={"exception_type": safe_exception_type_name(exc)},
         )
-        self._last_error = error.snapshot()
-        after, refresh_error = self._state_after_command()
-        if refresh_error is not None:
-            error.diagnostics.update(
-                state_refresh_error=public_exception_message(refresh_error),
-                state_refresh_exception_type=safe_exception_type_name(refresh_error),
-            )
         return error.to_result(
-            error.error_type.value, after, ChangedState.between(before, after)
+            error.error_type.value,
+            self._view_coordinator.committed_state(),
+            ChangedState(),
         )

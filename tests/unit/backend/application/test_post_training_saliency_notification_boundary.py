@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from threading import Barrier, Event, Lock, Thread
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
+from threading import Barrier, Event
 
 import pytest
 
@@ -43,20 +45,22 @@ def _notification(generation: int) -> SaliencyTerminalNotification:
     )
 
 
-def test_released_reservation_can_retry_same_generation_exactly_once() -> None:
-    delivered: list[SaliencyTerminalNotification] = []
+def test_immediate_handoff_failure_can_retry_same_generation_once(monkeypatch):
+    delivered = []
     boundary = PostCommandSaliencyNotificationBoundary(delivered.append)
     notification = _notification(1)
 
-    assert boundary.reserve(notification) is True
-    assert boundary.release(notification) is True
-    assert boundary.reserve(notification) is True
-    boundary.publish_reserved(notification)
+    def fail(_batch):
+        raise RuntimeError("queue unavailable")
 
+    with monkeypatch.context() as fault:
+        fault.setattr(boundary, "_enqueue_deliveries", fail)
+        with pytest.raises(RuntimeError, match="queue unavailable"):
+            boundary.stage(notification)
+    assert not delivered
+    assert boundary.stage(notification)
+    assert not boundary.stage(notification)
     assert delivered == [notification]
-    assert boundary.reserve(notification) is False
-    assert boundary.release(notification) is False
-    assert boundary._reservations == {}
 
 
 def test_capture_exit_queue_failure_keeps_nested_generation_retryable(
@@ -64,7 +68,7 @@ def test_capture_exit_queue_failure_keeps_nested_generation_retryable(
 ) -> None:
     delivered: list[SaliencyTerminalNotification] = []
     boundary = PostCommandSaliencyNotificationBoundary(delivered.append)
-    notification = _notification(1)
+    first, second = _notification(1), _notification(2)
     original_enqueue = boundary._enqueue_deliveries
     enqueue_attempts = 0
 
@@ -84,88 +88,79 @@ def test_capture_exit_queue_failure_keeps_nested_generation_retryable(
         boundary.capture(),
         boundary.capture(),
     ):
-        assert boundary.reserve(notification) is True
-        assert boundary.publish_reserved(notification) is True
+        assert boundary.stage(first)
+        assert boundary.stage(second)
 
     assert delivered == []
 
     with boundary.capture():
-        assert boundary.reserve(notification) is True
-        assert boundary.publish_reserved(notification) is True
+        assert boundary.stage(first)
+        with boundary.capture():
+            assert boundary.stage(second)
+        assert delivered == []
 
-    assert delivered == [notification]
-    assert boundary.reserve(notification) is False
+    assert delivered == [first, second]
+    assert not boundary.stage(first)
+    assert not boundary.stage(second)
     assert enqueue_attempts == 2
     assert boundary._reservations == {}
 
 
-def test_concurrent_capture_retry_after_handoff_failure_delivers_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    delivered: list[SaliencyTerminalNotification] = []
+@pytest.mark.parametrize("recover", [False, True])
+def test_concurrent_capture_has_one_owner_even_after_rollback(monkeypatch, recover):
+    delivered = []
     boundary = PostCommandSaliencyNotificationBoundary(delivered.append)
     notification = _notification(1)
-    original_enqueue = boundary._enqueue_deliveries
+    barrier = Barrier(8, timeout=2)
 
-    def fail_enqueue(
-        _notifications: list[SaliencyTerminalNotification],
-    ) -> None:
-        raise RuntimeError("transient queue handoff failure")
-
-    monkeypatch.setattr(boundary, "_enqueue_deliveries", fail_enqueue)
-    with (
-        pytest.raises(RuntimeError, match="transient queue handoff failure"),
-        boundary.capture(),
-    ):
-        assert boundary.reserve(notification) is True
-        assert boundary.publish_reserved(notification) is True
-    monkeypatch.setattr(boundary, "_enqueue_deliveries", original_enqueue)
-
-    barrier = Barrier(9)
-    result_lock = Lock()
-    results: list[bool] = []
-    errors: list[BaseException] = []
-
-    def retry() -> None:
+    def compete(_index):
         barrier.wait()
-        try:
-            with boundary.capture():
-                result = boundary.reserve(notification)
-                if result:
-                    boundary.publish_reserved(notification)
-            with result_lock:
-                results.append(result)
-        except BaseException as exc:
-            with result_lock:
-                errors.append(exc)
+        with boundary.capture():
+            staged = boundary.stage(notification)
+            barrier.wait()  # All claims compete before any capture commits.
+            return staged
 
-    threads = [Thread(target=retry, daemon=True) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join(timeout=2.0)
-        assert not thread.is_alive()
+    if recover:
 
-    assert errors == []
+        def fail(_batch):
+            raise RuntimeError("transient queue handoff failure")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(boundary, "_enqueue_deliveries", fail)
+            with pytest.raises(RuntimeError, match="transient"), boundary.capture():
+                assert boundary.stage(notification)
+        assert not delivered
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        results = list(workers.map(compete, range(8)))
     assert sorted(results) == [False] * 7 + [True]
     assert delivered == [notification]
-    assert boundary._reservations == {}
 
 
-def test_failed_old_reservation_does_not_block_new_generation() -> None:
-    delivered: list[SaliencyTerminalNotification] = []
+@pytest.mark.parametrize("fail_old", [False, True])
+def test_newer_capture_can_commit_before_old_exits(monkeypatch, fail_old):
+    delivered = []
     boundary = PostCommandSaliencyNotificationBoundary(delivered.append)
-    old = _notification(1)
-    new = _notification(2)
+    old, new = _notification(1), _notification(2)
 
-    assert boundary.reserve(old) is True
-    assert boundary.release(old) is True
-    assert boundary.reserve(new) is True
-    boundary.publish_reserved(new)
+    def fail(_batch):
+        raise RuntimeError("old capture failed")
 
+    def commit():
+        with boundary.capture():
+            assert boundary.stage(old)
+            assert Context().run(boundary.stage, new)
+            assert delivered == [new]
+            if fail_old:
+                monkeypatch.setattr(boundary, "_enqueue_deliveries", fail)
+
+    if fail_old:
+        with pytest.raises(RuntimeError, match="old capture failed"):
+            commit()
+    else:
+        commit()
+    assert not boundary.stage(old)
     assert delivered == [new]
-    assert boundary.reserve(old) is False
     assert boundary._reservations == {}
 
 
@@ -179,21 +174,19 @@ def test_reentrant_delivery_and_callback_failure_do_not_stall_newer_event() -> N
     def deliver(notification: SaliencyTerminalNotification) -> None:
         attempts.append(notification)
         if notification == first and attempts.count(first) == 1:
-            assert boundary.reserve(second) is True
-            assert boundary.publish_reserved(second) is True
+            assert boundary.stage(second) is True
             raise RuntimeError("observer failure")
         delivered.append(notification)
 
     boundary = PostCommandSaliencyNotificationBoundary(deliver)
 
-    assert boundary.reserve(first) is True
-    assert boundary.publish_reserved(first) is True
+    assert boundary.stage(first) is True
     assert boundary.wait_for_idle(timeout=2.0)
 
     assert delivered == [first, second]
     assert attempts == [first, first, second]
-    assert boundary.reserve(first) is False
-    assert boundary.reserve(second) is False
+    assert boundary.stage(first) is False
+    assert boundary.stage(second) is False
     assert boundary._reservations == {}
 
 
@@ -221,8 +214,7 @@ def test_timer_constructor_failure_uses_autonomous_thread_fallback(
         _TimerConstructorFailure,
     )
 
-    assert boundary.reserve(notification) is True
-    assert boundary.publish_reserved(notification) is True
+    assert boundary.stage(notification) is True
     assert delivered.wait(timeout=2.0)
     assert boundary.wait_for_idle(timeout=0.1)
     assert attempts == [notification, notification]
@@ -271,8 +263,7 @@ def test_retry_owner_constructor_matrix_fails_closed_without_losing_queue(
             _ThreadFailure,
         )
 
-        assert boundary.reserve(notification) is True
-        assert boundary.publish_reserved(notification) is True
+        assert boundary.stage(notification) is True
 
         state = boundary.delivery_state()
         assert state.pending_generations == (notification.status.generation,)
@@ -290,33 +281,3 @@ def test_retry_owner_constructor_matrix_fails_closed_without_losing_queue(
     assert state.pending_generations == ()
     assert state.delivered_generation == notification.status.generation
     assert state.retry_unavailable is False
-
-
-def test_concurrent_reservation_has_one_owner_and_remains_retryable() -> None:
-    delivered: list[SaliencyTerminalNotification] = []
-    boundary = PostCommandSaliencyNotificationBoundary(delivered.append)
-    notification = _notification(1)
-    barrier = Barrier(9)
-    result_lock = Lock()
-    results: list[bool] = []
-
-    def reserve() -> None:
-        barrier.wait()
-        result = boundary.reserve(notification)
-        with result_lock:
-            results.append(result)
-
-    threads = [Thread(target=reserve, daemon=True) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    barrier.wait()
-    for thread in threads:
-        thread.join(timeout=2.0)
-        assert not thread.is_alive()
-
-    assert sorted(results) == [False] * 7 + [True]
-    assert boundary.release(notification) is True
-    assert boundary.reserve(notification) is True
-    assert boundary.publish_reserved(notification) is True
-    assert delivered == [notification]
-    assert boundary._reservations == {}

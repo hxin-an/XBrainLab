@@ -12,7 +12,11 @@ from time import monotonic
 from uuid import uuid4
 
 from XBrainLab.backend.utils.logger import logger
-from XBrainLab.backend.utils.public_diagnostics import public_diagnostic_text
+from XBrainLab.backend.utils.public_diagnostics import (
+    public_diagnostic_text,
+    public_exception_message,
+)
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 _MAX_RETAINED_TERMINAL_OPERATIONS = 256
 
@@ -108,10 +112,9 @@ def wait_for_work_idle(
     timeout: float | None,
 ) -> bool:
     """Check ownership under its lock and include lock contention in the timeout."""
-    deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-    with condition:
-        remaining = None if deadline is None else max(0.0, deadline - monotonic())
-        return condition.wait_for(is_idle, timeout=remaining)
+    remaining = wait_budget(timeout)
+    with try_lock(condition, remaining()) as acquired:
+        return acquired and condition.wait_for(is_idle, timeout=remaining())
 
 
 class OwnedWorkRegistry:
@@ -119,12 +122,14 @@ class OwnedWorkRegistry:
 
     def __init__(self) -> None:
         self._condition = Condition(RLock())
-        self._operations: dict[str, _OwnedOperation] = {}
+        # Each ID belongs to exactly one collection. Polls never scan receipts.
+        self._active: dict[str, _OwnedOperation] = {}
+        self._terminal: dict[str, _OwnedOperation] = {}
         self._generation = 0
         self._replacing_study = False
 
     def _require_admission(self, *, require_idle: bool = False) -> None:
-        if self._replacing_study or (require_idle and self.active_snapshots()):
+        if self._replacing_study or (require_idle and self._active):
             from .errors import PreconditionError  # noqa: PLC0415
 
             raise PreconditionError("Wait for the active operation to finish.")
@@ -170,11 +175,10 @@ class OwnedWorkRegistry:
                 started_at_monotonic=None,
                 updated_at_monotonic=now,
             )
-            self._operations[operation_id] = _OwnedOperation(
+            self._active[operation_id] = _OwnedOperation(
                 snapshot,
                 public_diagnostic_text(command_identity),
             )
-            self._condition.notify_all()
             return snapshot
 
     def claim_start(
@@ -186,7 +190,7 @@ class OwnedWorkRegistry:
     ) -> OwnedOperationSnapshot:
         """Atomically admit the single command allowed to execute this ID."""
         with self._condition:
-            operation = self._operations.get(str(operation_id))
+            operation = self._lookup(operation_id)
             if operation is None:
                 raise OwnedOperationClaimError(operation_id, "unknown_operation")
             snapshot = operation.snapshot
@@ -202,33 +206,25 @@ class OwnedWorkRegistry:
                     "already_claimed",
                     snapshot=snapshot,
                 )
+            mismatch = None
             if kind is not None and kind is not snapshot.kind:
-                rejected = self._finish(
-                    operation,
-                    OwnedWorkPhase.FAILED,
-                    message="The operation kind did not match the scheduled command.",
-                )
-                raise OwnedOperationClaimError(
-                    operation_id,
-                    "kind_mismatch",
-                    snapshot=rejected,
-                )
-            if (
+                mismatch = "kind"
+            elif (
                 command_identity is not None
                 and public_diagnostic_text(command_identity)
                 != operation.command_identity
             ):
+                mismatch = "command"
+            if mismatch:
                 rejected = self._finish(
                     operation,
                     OwnedWorkPhase.FAILED,
                     message=(
-                        "The operation command did not match the scheduled command."
+                        f"The operation {mismatch} did not match the scheduled command."
                     ),
                 )
                 raise OwnedOperationClaimError(
-                    operation_id,
-                    "command_mismatch",
-                    snapshot=rejected,
+                    operation_id, f"{mismatch}_mismatch", snapshot=rejected
                 )
             phase = (
                 OwnedWorkPhase.CANCELLING
@@ -242,7 +238,6 @@ class OwnedWorkRegistry:
                 started_at_monotonic=now,
                 updated_at_monotonic=now,
             )
-            self._condition.notify_all()
             return operation.snapshot
 
     def update(
@@ -274,7 +269,6 @@ class OwnedWorkRegistry:
                 updated_at_monotonic=monotonic(),
                 message=public_diagnostic_text(message),
             )
-            self._condition.notify_all()
             return operation.snapshot
 
     @staticmethod
@@ -308,13 +302,11 @@ class OwnedWorkRegistry:
         """Mark the whole batch before invoking any worker outside the lock."""
         pending: dict[str, Callable[[], object] | None] = {}
         with self._condition:
-            for identity in self._operations if ids is None else ids:
-                operation = self._operations.get(identity)
-                if operation is None:
+            for identity in self._active if ids is None else ids:
+                operation = self._active.get(identity)
+                if operation is None or not operation.snapshot.cancellable:
                     continue
                 snapshot = operation.snapshot
-                if snapshot.phase.terminal or not snapshot.cancellable:
-                    continue
                 operation.snapshot = replace(
                     snapshot,
                     phase=OwnedWorkPhase.CANCELLING,
@@ -323,8 +315,6 @@ class OwnedWorkRegistry:
                 )
                 # Keep the binding until termination so a failed stop can be retried.
                 pending[identity] = operation.cancel_worker
-            if pending:
-                self._condition.notify_all()
         for cancel_worker in pending.values():
             self._forward_cancel(cancel_worker)
         return tuple(pending)
@@ -365,7 +355,6 @@ class OwnedWorkRegistry:
                 cancellable=False,
                 updated_at_monotonic=monotonic(),
             )
-            self._condition.notify_all()
             return operation.snapshot
 
     def complete(self, operation_id: str) -> OwnedOperationSnapshot:
@@ -400,24 +389,15 @@ class OwnedWorkRegistry:
 
     def active_snapshots(self) -> tuple[OwnedOperationSnapshot, ...]:
         with self._condition:
-            return tuple(
-                operation.snapshot
-                for operation in self._operations.values()
-                if not operation.snapshot.phase.terminal
-            )
+            return tuple(work.snapshot for work in self._active.values())
 
     def first_active(self, kind: OwnedWorkKind) -> OwnedOperationSnapshot | None:
         """Return the oldest active operation of one kind, if present."""
         with self._condition:
-            return next(
-                (
-                    operation.snapshot
-                    for operation in self._operations.values()
-                    if operation.snapshot.kind is kind
-                    and not operation.snapshot.phase.terminal
-                ),
-                None,
-            )
+            for work in self._active.values():
+                if work.snapshot.kind is kind:
+                    return work.snapshot
+            return None
 
     def wait_for_idle(
         self,
@@ -426,22 +406,47 @@ class OwnedWorkRegistry:
         excluding_operation_id: str | None = None,
     ) -> bool:
         def idle() -> bool:
-            return all(
-                operation.snapshot.phase.terminal
-                or operation.snapshot.operation_id == excluding_operation_id
-                for operation in self._operations.values()
+            return not self._active or (
+                len(self._active) == 1 and excluding_operation_id in self._active
             )
 
         return wait_for_work_idle(self._condition, idle, timeout)
 
     @contextmanager
+    def claim(
+        self,
+        operation_id: str,
+        *,
+        kind: OwnedWorkKind,
+        command_identity: str,
+        failure_message: str | None = None,
+    ) -> Iterator[None]:
+        """Protect startup and execution. Success belongs to the publisher."""
+        claimed = False
+        try:
+            self.claim_start(operation_id, kind=kind, command_identity=command_identity)
+            claimed = True
+            with self.bind(operation_id):
+                yield
+        except OwnedOperationCancelledError:
+            raise  # bind has already finalized cooperative cancellation
+        except BaseException as exc:
+            # A rejected second caller must never fail the first caller's work.
+            if claimed or not isinstance(exc, OwnedOperationClaimError):
+                self.fail(
+                    operation_id,
+                    message=failure_message or public_exception_message(exc),
+                )
+            raise
+
+    @contextmanager
     def bind(self, operation_id: str) -> Iterator[OwnedOperationSnapshot]:
-        snapshot = self.snapshot(operation_id)
+        """Scope an existing operation and finalize cooperative cancellation."""
         with bind_captured_owned_work(
             CapturedOwnedWork(registry=self, operation_id=operation_id)
         ):
             try:
-                yield snapshot
+                yield self.snapshot(operation_id)
             except OwnedOperationCancelledError:
                 self.finish_cancelled(operation_id)
                 raise
@@ -463,35 +468,27 @@ class OwnedWorkRegistry:
             updated_at_monotonic=monotonic(),
             message=public_diagnostic_text(message),
         )
-        self._prune_terminal_operations_locked(
-            excluding=operation.snapshot.operation_id,
-        )
+        # Retain the just-finished receipt even when a slow job started first.
+        # Among older receipts, evict by admission generation, not finish order.
+        if len(self._terminal) == _MAX_RETAINED_TERMINAL_OPERATIONS:
+            oldest = min(
+                self._terminal, key=lambda key: self._terminal[key].snapshot.generation
+            )
+            del self._terminal[oldest]
+        self._terminal[snapshot.operation_id] = self._active.pop(snapshot.operation_id)
+        # Only terminal transitions can satisfy a waiter for idle work.
         self._condition.notify_all()
         return operation.snapshot
 
-    def _prune_terminal_operations_locked(self, *, excluding: str) -> None:
-        """Bound receipt history without ever discarding active or newest truth."""
-        if len(self._operations) <= _MAX_RETAINED_TERMINAL_OPERATIONS:
-            return
-        older = [
-            key
-            for key, item in self._operations.items()
-            if key != excluding and item.snapshot.phase.terminal
-        ]
-        for key in older[: max(0, len(older) + 1 - _MAX_RETAINED_TERMINAL_OPERATIONS)]:
-            del self._operations[key]
+    def _lookup(self, operation_id: str) -> _OwnedOperation | None:
+        key = str(operation_id)
+        return self._active.get(key) or self._terminal.get(key)
 
     def _require(self, operation_id: str) -> _OwnedOperation:
-        operation = self._operations.get(str(operation_id))
+        operation = self._lookup(operation_id)
         if operation is None:
             raise KeyError(f"Unknown owned operation: {operation_id}")
         return operation
-
-
-_CURRENT_OWNED_WORK: ContextVar[tuple[OwnedWorkRegistry, str] | None] = ContextVar(
-    "xbrainlab_current_owned_work",
-    default=None,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -502,13 +499,15 @@ class CapturedOwnedWork:
     operation_id: str
 
 
+_CURRENT_OWNED_WORK: ContextVar[CapturedOwnedWork | None] = ContextVar(
+    "xbrainlab_current_owned_work",
+    default=None,
+)
+
+
 def capture_owned_work() -> CapturedOwnedWork | None:
     """Capture only owned-work identity, never the caller's other ContextVars."""
-    current = _CURRENT_OWNED_WORK.get()
-    if current is None:
-        return None
-    registry, operation_id = current
-    return CapturedOwnedWork(registry=registry, operation_id=operation_id)
+    return _CURRENT_OWNED_WORK.get()
 
 
 @contextmanager
@@ -516,18 +515,14 @@ def bind_captured_owned_work(
     captured: CapturedOwnedWork | None,
 ) -> Iterator[None]:
     """Bind one captured operation to a child worker and restore its prior state."""
-    if captured is None:
+    current = capture_owned_work()
+    if captured is None or captured == current:
         yield
         return
-    binding = (captured.registry, captured.operation_id)
-    current = _CURRENT_OWNED_WORK.get()
-    if current is not None and current != binding:
+    if current is not None:
         raise RuntimeError("A worker is already bound to a different owned operation.")
-    if current == binding:
-        yield
-        return
     captured.registry.snapshot(captured.operation_id)
-    token = _CURRENT_OWNED_WORK.set(binding)
+    token = _CURRENT_OWNED_WORK.set(captured)
     try:
         yield
     finally:
@@ -541,15 +536,11 @@ def owned_work_checkpoint(
     total: int | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Update and cooperatively cancel the operation bound to this thread."""
-    current = _CURRENT_OWNED_WORK.get()
+    current = capture_owned_work()
     if current is None:
         return None
-    registry, operation_id = current
-    return registry.checkpoint(
-        operation_id,
-        stage,
-        completed=completed,
-        total=total,
+    return current.registry.checkpoint(
+        current.operation_id, stage, completed=completed, total=total
     )
 
 
@@ -560,22 +551,18 @@ def owned_work_commit_boundary(
     total: int | None = None,
 ) -> OwnedOperationSnapshot | None:
     """Admit an irreversible commit or reject a prior cancellation request."""
-    current = _CURRENT_OWNED_WORK.get()
+    current = capture_owned_work()
     if current is None:
         return None
-    registry, operation_id = current
-    return registry.enter_commit(
-        operation_id,
-        stage,
-        completed=completed,
-        total=total,
+    return current.registry.enter_commit(
+        current.operation_id, stage, completed=completed, total=total
     )
 
 
 def current_owned_operation_id() -> str | None:
     """Return the operation bound to this execution thread, if any."""
-    current = _CURRENT_OWNED_WORK.get()
-    return current[1] if current is not None else None
+    current = capture_owned_work()
+    return current.operation_id if current is not None else None
 
 
 def owned_operation_diagnostics(

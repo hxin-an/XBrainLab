@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
+    QWidget,
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
@@ -46,7 +47,7 @@ class EegSourceChooserDialog(BaseDialog):
 
     def __init__(
         self,
-        parent=None,
+        parent: QWidget | None = None,
         *,
         start_directory: str = "",
         suggested_path: str = "",

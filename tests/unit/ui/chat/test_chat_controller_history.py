@@ -49,6 +49,8 @@ def test_reentrant_additions_publish_after_snapshot_in_fifo_order() -> None:
     events: list[tuple[str, tuple[str, ...]]] = []
 
     def append_during_replacement(_replacement: ChatHistoryReplacement) -> None:
+        with pytest.raises(RuntimeError, match="cannot be nested"):
+            controller.clear_conversation()
         controller.add_agent_message("A")
 
     def observe_snapshot(replacement: ChatHistoryReplacement) -> None:
@@ -57,6 +59,8 @@ def test_reentrant_additions_publish_after_snapshot_in_fifo_order() -> None:
     def observe_added(added: ChatMessageRecord) -> None:
         events.append(("added", (added.content,)))
         if added.content == "A":
+            with pytest.raises(RuntimeError, match="cannot be nested"):
+                controller.restore_history([])
             controller.add_agent_message("B")
 
     controller.history_replaced.connect(append_during_replacement)

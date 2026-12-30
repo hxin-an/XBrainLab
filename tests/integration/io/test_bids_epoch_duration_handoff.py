@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
-import mne
 import numpy as np
 import pytest
 
@@ -17,6 +15,7 @@ from tests.integration.data_interpretation_support import (
     preview_bids,
 )
 from tests.interpretation_choices import class_value_decisions
+from tests.unit.backend.load_data.interpretation_fixtures import write_bids_run
 from XBrainLab.backend.application import (
     ApplicationService,
     CommandName,
@@ -33,26 +32,14 @@ from XBrainLab.backend.application.results import ErrorType
 def _write_exact_end_bids_run(
     root: Path, *, sfreq: float = 100.0, run_id: str = "01"
 ) -> tuple[Path, Path]:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "exact-end", "BIDSVersion": "1.11.1"}),
-        encoding="utf-8",
+    return write_bids_run(
+        root,
+        dataset_name="exact-end",
+        run=run_id,
+        sfreq=sfreq,
+        n_times=round(sfreq * 10.0),
+        event_rows=[("1.0", "0.5", "early_event"), ("9.5", "0.5", "late_event")],
     )
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"sub-01_task-mi_run-{run_id}"
-    eeg_path = eeg_dir / f"{stem}_eeg.fif"
-    events_path = eeg_dir / f"{stem}_events.tsv"
-
-    info = mne.create_info(["Cz"], sfreq=sfreq, ch_types="eeg")
-    n_times = round(sfreq * 10.0)
-    raw = mne.io.RawArray(np.zeros((1, n_times)), info, verbose="ERROR")
-    raw.save(eeg_path, overwrite=True, verbose="ERROR")
-    events_path.write_text(
-        ("onset\tduration\ttrial_type\n1.0\t0.5\tearly_event\n9.5\t0.5\tlate_event\n"),
-        encoding="utf-8",
-    )
-    return eeg_path.resolve(), events_path.resolve()
 
 
 def _write_duration_review_bids_run(
@@ -60,30 +47,23 @@ def _write_duration_review_bids_run(
     *,
     long_duration: float = 12.0,
 ) -> tuple[Path, Path]:
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "dataset_description.json").write_text(
-        json.dumps({"Name": "duration-review", "BIDSVersion": "1.11.1"}),
-        encoding="utf-8",
+    return write_bids_run(
+        root,
+        dataset_name="duration-review",
+        run="01",
+        n_times=3000,
+        event_rows=[
+            ("1.0", "0.25", "short_event"),
+            ("15.0", str(long_duration), "long_event"),
+        ],
     )
-    eeg_dir = root / "sub-01" / "eeg"
-    eeg_dir.mkdir(parents=True, exist_ok=True)
-    stem = "sub-01_task-mi_run-01"
-    eeg_path = eeg_dir / f"{stem}_eeg.fif"
-    events_path = eeg_dir / f"{stem}_events.tsv"
-    info = mne.create_info(["Cz"], sfreq=100.0, ch_types="eeg")
-    raw = mne.io.RawArray(np.zeros((1, 3_000)), info, verbose="ERROR")
-    raw.save(eeg_path, overwrite=True, verbose="ERROR")
-    events_path.write_text(
-        (
-            "onset\tduration\ttrial_type\n"
-            f"1.0\t0.25\tshort_event\n15.0\t{long_duration}\tlong_event\n"
-        ),
-        encoding="utf-8",
-    )
-    return eeg_path.resolve(), events_path.resolve()
 
 
-def _preview_intervals(service, root, recordings, labels=("early_event", "late_event")):
+def _preview_intervals(
+    service, root, recordings, labels=("early_event", "late_event"), *, mappings=None
+):
+    if mappings is None:
+        mappings = [{name: name for name in labels} for _ in recordings]
     return preview_bids(
         service,
         root,
@@ -96,11 +76,9 @@ def _preview_intervals(service, root, recordings, labels=("early_event", "late_e
                     "duration_field": "duration",
                     "time_model": "seconds",
                     "placement_method": "interval",
-                    "value_decisions": class_value_decisions(
-                        {name: name for name in labels}
-                    ),
+                    "value_decisions": class_value_decisions(mapping),
                 }
-                for _, events in recordings
+                for (_, events), mapping in zip(recordings, mappings, strict=True)
             },
         },
     )
@@ -127,16 +105,15 @@ def _apply_duration_review_bids_run(
 
 
 @pytest.fixture
-def challenged_epoch(tmp_path: Path):
-    with closing(ApplicationService()) as service:
-        _context, command = _apply_duration_review_bids_run(service, tmp_path / "bids")
-        challenged = service.execute(command)
-        assert challenged.ok is False
-        assert challenged.error_type is ErrorType.CONFIRMATION_REQUIRED
-        requirement = challenged.diagnostics["confirmation_requirement"]
-        assert requirement["code"] == "bids_duration_review"
-        assert challenged.state.epoch.available is False
-        yield service, replace(command, confirmation_receipt=requirement["receipt"])
+def challenged_epoch(tmp_path: Path, service):
+    _context, command = _apply_duration_review_bids_run(service, tmp_path / "bids")
+    challenged = service.execute(command)
+    assert challenged.ok is False
+    assert challenged.error_type is ErrorType.CONFIRMATION_REQUIRED
+    requirement = challenged.diagnostics["confirmation_requirement"]
+    assert requirement["code"] == "bids_duration_review"
+    assert challenged.state.epoch.available is False
+    return service, replace(command, confirmation_receipt=requirement["receipt"])
 
 
 def test_bids_long_uneven_duration_requires_receipt_before_create_epoch(
@@ -228,27 +205,35 @@ def test_bids_duration_receipt_is_bound_to_reimported_context(
             _assert_stale_receipt(reimported_service, retry)
 
 
+def test_bids_per_run_labels_already_applied_to_events_survive_epoch(tmp_path):
+    root = tmp_path / "bids"
+    runs = [_write_exact_end_bids_run(root, run_id=run) for run in ("01", "02")]
+    mappings = [
+        {"early_event": "left", "late_event": "right"},
+        {"early_event": "A", "late_event": "B"},
+    ]
+    with closing(ApplicationService()) as service:
+        _preview_intervals(service, root, runs, mappings=mappings)
+        applied = apply_reviewed(service)
+        assert applied.state.interpretation.epoch_handoff["run_dependent_mapping"]
+        recordings = service.study.preprocessed_data_list
+        for raw, mapping in zip(recordings, mappings, strict=True):
+            assert set(raw.get_event_list()[1]) == set(mapping.values())
+
+        epoch = execute_ok(service, CreateEpochCommand(t_min=0, t_max=0.4))
+        assert set(epoch.state.epoch.event_ids) == {"left", "right", "A", "B"}
+
+
 def test_reviewed_bids_mixed_sampling_rates_block_then_resample_enables_epoch(
     tmp_path: Path,
-    request,
+    service: ApplicationService,
 ) -> None:
     bids_root = tmp_path / "bids"
-    first_eeg, first_events = _write_exact_end_bids_run(
-        bids_root,
-        sfreq=100.0,
-        run_id="01",
-    )
-    second_eeg, second_events = _write_exact_end_bids_run(
-        bids_root,
-        sfreq=256.0,
-        run_id="02",
-    )
-    service = ApplicationService()
-    request.addfinalizer(service.close)
-
-    _preview_intervals(
-        service, bids_root, [(first_eeg, first_events), (second_eeg, second_events)]
-    )
+    recordings = [
+        _write_exact_end_bids_run(bids_root, sfreq=100.0, run_id="01"),
+        _write_exact_end_bids_run(bids_root, sfreq=256.0, run_id="02"),
+    ]
+    _preview_intervals(service, bids_root, recordings)
     apply_result = apply_reviewed(service)
 
     assert apply_result.state.epoch.exists is False
@@ -340,14 +325,13 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
     tmp_path: Path,
     sfreq: float,
     expected_tmax: float,
-    request,
+    service_factory,
 ) -> None:
     bids_root = tmp_path / "bids"
     eeg_path, events_path = _write_exact_end_bids_run(bids_root, sfreq=sfreq)
     recipe_path = tmp_path / "exact-end-recipe.json"
-    service = ApplicationService()
-    request.addfinalizer(service.close)
 
+    service = service_factory()
     preview_result = _preview_intervals(service, bids_root, [(eeg_path, events_path)])
     apply_reviewed(service)
     recipe_result = execute_ok(
@@ -367,8 +351,7 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
         == "duration"
     )
 
-    replay_service = ApplicationService()
-    request.addfinalizer(replay_service.close)
+    replay_service = service_factory()
     execute_ok(
         replay_service, ReloadInterpretationRecipeCommand(recipe_path=str(recipe_path))
     )
@@ -399,12 +382,10 @@ def test_bids_exact_end_duration_handoff_uses_last_included_sample(
 
 def test_bids_exact_end_manual_inclusive_tmax_is_not_silently_rewritten(
     tmp_path: Path,
-    request,
+    service: ApplicationService,
 ) -> None:
     bids_root = tmp_path / "bids"
     eeg_path, events_path = _write_exact_end_bids_run(bids_root)
-    service = ApplicationService()
-    request.addfinalizer(service.close)
     _preview_intervals(service, bids_root, [(eeg_path, events_path)])
     apply_reviewed(service)
 

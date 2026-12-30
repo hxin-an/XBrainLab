@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import json
 import sys
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
 from scripts.validation import calibrate_resource_guard as calibration
+from scripts.validation import resource_calibration_contract as contract
 
 
 def _ram_status() -> dict[str, int]:
@@ -45,23 +47,18 @@ def resource_snapshot(monkeypatch):
 
 
 @pytest.fixture
-def source_identity(monkeypatch):
-    monkeypatch.setattr(
-        calibration.contract,
-        "collect_calibration_source_identity",
-        lambda _root, **_kwargs: {
-            "branch": "test",
-            "dirty": False,
-            "dirty_count": 0,
-            "relevant_dirty_paths": [],
-            "protected_local_changes": [],
-            "status_available": True,
-            "commit_sha": "a" * 40,
-            "tree_sha": "b" * 40,
-            "source_paths": list(calibration.contract.CALIBRATION_SOURCE_PATHS),
-            "source_digest": "c" * 64,
-        },
-    )
+def source_identity(monkeypatch, tmp_path):
+    """Collect the actual source digest while controlling just the Git answers."""
+    monkeypatch.setattr(calibration, "ROOT", tmp_path)
+    monkeypatch.setattr(contract, "_git_lines", lambda *_: [])
+
+    def git_value(_root, command, arg):
+        if command == "branch":
+            return "test"
+        return ("a" if arg == "HEAD" else "b") * 40
+
+    monkeypatch.setattr(contract, "_git_value", git_value)
+    return contract.collect_calibration_source_identity(tmp_path)
 
 
 def test_calibration_report_uses_resource_checker_and_exposes_thresholds(
@@ -85,7 +82,7 @@ def test_calibration_report_uses_resource_checker_and_exposes_thresholds(
         == calibration.contract.RESOURCE_CALIBRATION_SCHEMA_VERSION
     )
     assert report["expected_models"] == ["EEGNet", "SCCNet", "ShallowConvNet"]
-    assert report["source_identity"]["source_digest"] == "c" * 64
+    assert report["source_identity"] == source_identity
     assert report["command"][-1] == "scripts/validation/calibrate_resource_guard.py"
     assert report["environment"]["python"]
     assert report["environment"]["torch"]
@@ -141,16 +138,27 @@ def test_calibration_cli_publishes_the_same_report_it_prints(
     assert json.loads(output.read_text(encoding="utf-8")) == report
 
 
+@pytest.fixture(scope="module")
+def calibration_reports():
+    """Reuse model estimates for the same simulated GPU peak within this module."""
+    return {}
+
+
 @pytest.fixture
-def measured_report(monkeypatch, request, source_identity, resource_snapshot):
-    """Exercise the real calibration report and estimator without a GPU."""
+def measured_report(
+    monkeypatch, request, source_identity, resource_snapshot, calibration_reports
+):
+    """Keep report mutations independent while sharing the costly calibration."""
+    peak = getattr(request, "param", 0)
+    if peak in calibration_reports:
+        return deepcopy(calibration_reports[peak])
     cuda = SimpleNamespace(
         is_available=lambda: True,
         empty_cache=lambda: None,
         reset_peak_memory_stats=lambda _: None,
         memory_allocated=lambda _: 10,
         memory_reserved=lambda _: 10,
-        max_memory_allocated=lambda _: 10 + getattr(request, "param", 0),
+        max_memory_allocated=lambda _: 10 + peak,
         max_memory_reserved=lambda _: 2**30,
     )
     monkeypatch.setattr(
@@ -166,8 +174,21 @@ def measured_report(monkeypatch, request, source_identity, resource_snapshot):
     )
     monkeypatch.setattr(calibration, "_nvidia_driver_version", lambda: "999.0")
     resource_snapshot.update(_gpu_status(available_bytes=4 * 1024**3))
-    monkeypatch.setattr(calibration, "_run_one_training_step", lambda *_: {"loss": 0.5})
-    return calibration.build_calibration_report()
+    steps = []
+
+    def measure(model_type, device):
+        steps.append((model_type, device))
+        return {"loss": 0.5}
+
+    monkeypatch.setattr(calibration, "_run_one_training_step", measure)
+    report = calibration.build_calibration_report()
+    assert steps == [
+        (calibration.EEGNet, "cuda:0"),
+        (calibration.SCCNet, "cuda:0"),
+        (calibration.ShallowConvNet, "cuda:0"),
+    ]
+    calibration_reports[peak] = deepcopy(report)
+    return report
 
 
 def test_strict_calibration_accepts_only_complete_measured_expected_models(
@@ -215,3 +236,179 @@ def test_strict_calibration_rejects_missing_failed_or_undercovered_model(
 def test_main_strict_returns_nonzero_for_skipped_probe(capsys, source_identity) -> None:
     assert calibration.main(["--strict"]) == 1
     assert "CUDA probe must be measured" in capsys.readouterr().err
+
+
+def test_source_identity_fails_closed_when_git_status_is_unavailable(
+    monkeypatch, tmp_path, measured_report
+):
+    monkeypatch.setattr(contract, "_git_lines", lambda *_: None)
+    measured_report["source_identity"] = contract.collect_calibration_source_identity(
+        tmp_path
+    )
+    failures = contract.strict_calibration_failure_reasons(
+        measured_report, repo_root=tmp_path, validate_source=True
+    )
+    assert "calibration source git status is unavailable" in failures
+
+
+def test_strict_contract_detects_source_content_staleness(tmp_path, measured_report):
+    source = tmp_path / contract.CALIBRATION_SOURCE_PATHS[0]
+    source.parent.mkdir(parents=True)
+    source.write_text("first\n", encoding="utf-8")
+    measured_report["source_identity"] = contract.collect_calibration_source_identity(
+        tmp_path
+    )
+    assert (
+        contract.strict_calibration_failure_reasons(
+            measured_report, repo_root=tmp_path, validate_source=True
+        )
+        == []
+    )
+    source.write_text("second\n", encoding="utf-8")
+    failures = contract.strict_calibration_failure_reasons(
+        measured_report, repo_root=tmp_path, validate_source=True
+    )
+    assert "calibration source digest is stale" in failures
+
+
+@pytest.mark.parametrize(
+    ("change", "failure"),
+    [
+        ({"branch": "feature/stale"}, "branch is stale"),
+        ({"commit_sha": "c" * 40}, "commit_sha is stale"),
+        ({"tree_sha": "d" * 40}, "tree_sha is stale"),
+        ({"dirty_count": 1}, "dirty_count is stale"),
+        (
+            {
+                "relevant_dirty_paths": [
+                    "scripts/validation/resource_calibration_contract.py"
+                ]
+            },
+            "relevant_dirty_paths is stale",
+        ),
+    ],
+)
+def test_exact_source_validation_rejects_recorded_identity_drift(
+    tmp_path, measured_report, change, failure
+):
+    measured_report["source_identity"].update(change)
+    failures = contract.strict_calibration_failure_reasons(
+        measured_report, repo_root=tmp_path, validate_source=True
+    )
+    assert f"calibration source {failure}" in failures
+
+
+@pytest.mark.parametrize("record_dirty", [True, False])
+def test_dirty_source_reports_current_and_recorded_status(
+    tmp_path, monkeypatch, measured_report, record_dirty
+):
+    monkeypatch.setattr(contract, "_git_lines", lambda *_: [" M unrelated"])
+    if record_dirty:
+        measured_report["source_identity"] = (
+            contract.collect_calibration_source_identity(tmp_path)
+        )
+    failures = contract.strict_calibration_failure_reasons(
+        measured_report, repo_root=tmp_path, validate_source=True
+    )
+    assert "exact-source calibration is being checked from a dirty worktree" in failures
+    recorded = "exact-source calibration was recorded from a dirty worktree"
+    assert (recorded in failures) is record_dirty
+
+
+def test_exact_source_validation_requires_a_recorded_branch(
+    tmp_path, monkeypatch, measured_report
+):
+    monkeypatch.setattr(
+        contract,
+        "_git_value",
+        lambda _, cmd, *_args: "" if cmd == "branch" else "a" * 40,
+    )
+    measured_report["source_identity"] = contract.collect_calibration_source_identity(
+        tmp_path
+    )
+    failures = contract.strict_calibration_failure_reasons(
+        measured_report, repo_root=tmp_path, validate_source=True
+    )
+    assert "calibration source branch is missing" in failures
+    assert "current calibration source branch is unavailable" in failures
+
+
+def test_non_exact_checkpoint_validation_preserves_recorded_identity(measured_report):
+    measured_report["source_identity"].update(
+        {
+            "branch": "feature/checkpoint",
+            "commit_sha": "f" * 40,
+            "tree_sha": "1" * 40,
+            "dirty": True,
+            "dirty_count": 7,
+            "relevant_dirty_paths": ["pyproject.toml"],
+        }
+    )
+
+    failures = contract.strict_calibration_failure_reasons(
+        measured_report,
+        validate_source=False,
+    )
+
+    assert failures == []
+
+
+@pytest.mark.parametrize(
+    "field", ["estimated_vram_bytes", "observed_peak_allocated_delta_bytes"]
+)
+@pytest.mark.parametrize("invalid", [True, -1, 0.0, "0", None])
+def test_strict_calibration_rejects_invalid_peak_bytes(measured_report, field, invalid):
+    row = measured_report["cuda_probe"]["models"][0]
+    row["observed_peak_allocated_delta_bytes"] = 0
+    if invalid is None:
+        del row[field]
+    else:
+        row[field] = invalid
+
+    assert any(
+        "EEGNet" in error
+        for error in contract.strict_calibration_failure_reasons(measured_report)
+    )
+
+
+@pytest.mark.parametrize("extra", [None, {}, {"model": []}])
+def test_strict_calibration_rejects_extra_rows(measured_report, extra):
+    measured_report["cuda_probe"]["models"].append(extra)
+    assert contract.strict_calibration_failure_reasons(measured_report)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"), [("EEGNet", "duplicate"), ("other", "unexpected")]
+)
+def test_strict_calibration_rejects_extra_measured_models(
+    measured_report, name, reason
+):
+    rows = measured_report["cuda_probe"]["models"]
+    rows.append({**rows[0], "model": name})
+    assert any(
+        reason in failure
+        for failure in contract.strict_calibration_failure_reasons(measured_report)
+    )
+
+
+def test_strict_calibration_recomputes_allocated_peak_even_if_flags_claim_success(
+    measured_report,
+):
+    probe = measured_report["cuda_probe"]
+    row = probe["models"][0]
+    row["estimated_vram_bytes"] = 128
+    row["observed_peak_reserved_delta_bytes"] = 1000
+    for peak in (0, 128):
+        row["observed_peak_allocated_delta_bytes"] = peak
+        assert contract.strict_calibration_failure_reasons(measured_report) == []
+    row["observed_peak_allocated_delta_bytes"] = 129
+    assert any(
+        "EEGNet" in error and "underestimates" in error
+        for error in contract.strict_calibration_failure_reasons(measured_report)
+    )
+    row["estimated_vram_bytes"] = 129
+    probe["all_estimates_cover_observed_peak"] = False
+    assert (
+        "not all resource estimates cover their observed peak"
+        in contract.strict_calibration_failure_reasons(measured_report)
+    )

@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
-from PyQt6.QtWidgets import QDialog, QMainWindow, QWidget
+from PyQt6.QtWidgets import QFileDialog, QWidget
 
 from XBrainLab.backend.application import (
-    ApplyInterpretationCommand,
-    ChangedState,
-    CommandName,
-    CommandResult,
     ReviewInterpretationCommand,
     ScanSourceCommand,
 )
@@ -29,7 +24,6 @@ from XBrainLab.backend.application.state import (
     SaliencyClassCoverageSnapshot,
     SaliencyMethodCoverageSnapshot,
 )
-from XBrainLab.backend.application.view_publication import InterpretationReviewIdentity
 from XBrainLab.backend.study import Study
 from XBrainLab.ui import application_capabilities
 from XBrainLab.ui.interaction_outcome import InteractionOutcome, InteractionStatus
@@ -39,8 +33,6 @@ from XBrainLab.ui.panels.dataset.actions import (
 )
 from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
     _dataset_dialog_start_directory,
-    _InterpretationReviewState,
-    _ReviewSource,
 )
 from XBrainLab.ui.panels.visualization.saliency_views.topomap_view import (
     SaliencyTopographicMapWidget,
@@ -144,29 +136,31 @@ def _classify_source(handler, path, **classification):
 class TestDatasetActionHandler:
     @pytest.fixture
     def handler(self, qtbot):
-        del qtbot  # Ensure QApplication exists even when this fixture runs alone.
-        panel = MagicMock()
-        # This unit fixture has no real top-level QWidget. Mirror QWidget.window()
-        # returning the panel itself so the coordinator correctly chooses an
-        # unparented loading dialog instead of passing a MagicMock into Qt.
-        panel.window.return_value = panel
+        panel = QWidget()
+        qtbot.addWidget(panel)
         return DatasetActionHandler(panel)
 
     @pytest.fixture
     def chooser(self, monkeypatch):
+        from tests.integration.ui.data_import_wizard_harness import choose_eeg_source
         from XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog import (
-            EegSourceSelection,
+            EegSourceChooserDialog,
         )
 
-        chooser = MagicMock()
-        chooser.return_value.get_result.return_value = EegSourceSelection(
-            kind="files", paths=("/tmp/sub-01_task-mi_raw.fif",)
-        )
+        choices = []
+
+        def select(dialog):
+            choices.append(dialog)
+            choose_eeg_source(dialog, "files")
+            return dialog.result()
+
+        monkeypatch.setattr(EegSourceChooserDialog, "exec", select)
         monkeypatch.setattr(
-            "XBrainLab.ui.dialogs.dataset.eeg_source_chooser_dialog.EegSourceChooserDialog",
-            chooser,
+            QFileDialog,
+            "getOpenFileNames",
+            lambda *_args, **_kwargs: (["/tmp/sub-01_task-mi_raw.fif"], ""),
         )
-        return chooser
+        return choices
 
     def test_typed_generic_folder_classification_enters_existing_review(
         self,
@@ -211,20 +205,12 @@ class TestDatasetActionHandler:
 
         assert _dataset_dialog_start_directory() == str(tmp_path / "datasets")
 
-    @patch("XBrainLab.ui.components.modal_presentation.show_warning")
     def test_import_data_real_study_does_not_sync_review_when_worker_unavailable(
-        self,
-        mock_mb,
-        chooser,
-        handler,
-        qtbot,
+        self, chooser, handler, modal_alerts
     ):
-        main_window = cast(Any, QMainWindow())
-        qtbot.addWidget(main_window)
-        main_window.study = Study()
-        handler.panel.main_window = main_window
-        handler.panel.study = main_window.study
-
+        handler.panel.application_runtime = (
+            application_capabilities.ApplicationUiRuntime(Study())
+        )
         with (
             patch.object(
                 application_capabilities,
@@ -241,36 +227,36 @@ class TestDatasetActionHandler:
         dispatch.assert_called_once()
         assert isinstance(dispatch.call_args.args[1], ReviewInterpretationCommand)
         execute.assert_not_called()
-        mock_mb.assert_called_once()
-        assert mock_mb.call_args.args[1] == "Interpretation Blocked"
-        assert "could not safely complete" in mock_mb.call_args.args[2]
+        [alert] = modal_alerts
+        assert alert[2] == "Interpretation Blocked"
+        assert "could not safely complete" in alert[3]
 
     def test_import_data_uses_interpretation_review_result(
         self,
         chooser,
         handler,
+        modal_alerts,
     ):
-        handler.panel.study = Study()
+        handler.panel.application_runtime = (
+            application_capabilities.ApplicationUiRuntime(Study())
+        )
 
-        with (
-            patch.object(
-                handler._data_interpretation,
-                "_run_data_interpretation_import",
-                return_value=InteractionOutcome.accepted(
-                    "Data interpretation review started."
-                ),
-            ) as mock_interpret,
-            patch("XBrainLab.ui.components.modal_presentation.show_warning") as mock_mb,
-        ):
+        with patch.object(
+            handler._data_interpretation,
+            "_run_data_interpretation_import",
+            return_value=InteractionOutcome.accepted(
+                "Data interpretation review started."
+            ),
+        ) as mock_interpret:
             outcome = handler.import_data()
 
         assert outcome.status is InteractionStatus.ACCEPTED
-        chooser.assert_called_once()
+        assert len(chooser) == 1
         mock_interpret.assert_called_once_with(
             ["/tmp/sub-01_task-mi_raw.fif"],
             source_hint="file",
         )
-        mock_mb.assert_not_called()
+        assert not modal_alerts
 
     @pytest.mark.parametrize("real_study", [False, True])
     def test_import_data_blocks_before_choosing_without_scan_capability(
@@ -278,181 +264,26 @@ class TestDatasetActionHandler:
         chooser,
         handler,
         real_study,
+        modal_alerts,
     ):
         if real_study:
-            handler.panel.study = Study()
+            handler.panel.application_runtime = (
+                application_capabilities.ApplicationUiRuntime(Study())
+            )
 
-        with (
-            patch(
-                "XBrainLab.ui.application_capabilities.get_command_capability",
-                return_value=None,
-            ),
-            patch("XBrainLab.ui.components.modal_presentation.show_warning") as mock_mb,
+        with patch.object(
+            application_capabilities, "get_command_capability", return_value=None
         ):
             outcome = handler.import_data()
 
-        chooser.assert_not_called()
+        assert not chooser
         assert outcome.status is InteractionStatus.BLOCKED
-        mock_mb.assert_called_once_with(
-            handler.panel,
+        [alert] = modal_alerts
+        assert alert[0] is handler.panel
+        assert alert[2:] == (
             "Interpretation Blocked",
             "Data interpretation availability is unavailable right now.",
         )
-
-    @pytest.mark.parametrize(
-        ("has_publication", "expected_reason"),
-        [
-            (True, "Recipe reload is unavailable."),
-            (False, "Data interpretation availability is unavailable right now."),
-        ],
-    )
-    def test_blocked_recipe_reload_explains_reason_before_file_selection(
-        self, handler, has_publication, expected_reason
-    ):
-        from XBrainLab.backend.application.capabilities import CommandCapability
-
-        name = CommandName.RELOAD_INTERPRETATION_RECIPE
-        publication = (
-            SimpleNamespace(
-                generation=3,
-                effective_capabilities={
-                    name: CommandCapability(
-                        name, enabled=False, reasons=[expected_reason]
-                    )
-                },
-            )
-            if has_publication
-            else None
-        )
-        with (
-            patch(
-                "XBrainLab.ui.application_capabilities.get_application_view_publication",
-                return_value=publication,
-            ),
-            patch("PyQt6.QtWidgets.QFileDialog.getOpenFileName") as select_file,
-            patch(
-                "XBrainLab.ui.components.modal_presentation.show_warning"
-            ) as show_warning,
-        ):
-            handler.reload_interpretation_recipe()
-
-        show_warning.assert_called_once_with(
-            handler.panel, "Recipe Reload Blocked", expected_reason
-        )
-        select_file.assert_not_called()
-
-    def test_apply_interpretation_real_study_keeps_qt_event_loop_responsive(
-        self,
-        qtbot,
-        monkeypatch,
-    ):
-        import threading
-
-        from PyQt6.QtCore import QTimer
-
-        from XBrainLab.backend.application.state import ApplicationStateSnapshot
-
-        panel = QWidget()
-        qtbot.addWidget(panel)
-        panel_context = cast(Any, panel)
-        panel_context.study = Study()
-        busy = []
-        panel_context.set_busy = busy.append
-        handler = DatasetActionHandler(panel)
-
-        class ReviewDialog(QDialog):
-            def exec(self):
-                return QDialog.DialogCode.Accepted
-
-            def get_result(self):
-                return {"confirmed": False, "save_recipe": False}
-
-        worker_started = threading.Event()
-        worker_release = threading.Event()
-        gui_thread = threading.get_ident()
-        worker_threads: list[int] = []
-        result = CommandResult.success_result(
-            command_name="apply_interpretation",
-            message="Applied.",
-            state=ApplicationStateSnapshot.empty(),
-            changed_state=ChangedState(interpretation_changed=True),
-            diagnostics={"applied_interpretation": {}},
-        )
-
-        class _ApplicationRuntimeFake:
-            def __init__(self):
-                self.commands = []
-
-            def get_view_publication(self):
-                raise AssertionError("this test does not read capability publication")
-
-            def execute(self, command, *, expected_publication_generation):
-                assert expected_publication_generation == 0
-                assert isinstance(command, ApplyInterpretationCommand)
-                self.commands.append(command)
-                worker_threads.append(threading.get_ident())
-                assert worker_threads[-1] != gui_thread
-                worker_started.set()
-                assert worker_release.wait(timeout=2.0)
-                return result
-
-            def request_shutdown_fence(self):
-                raise AssertionError("this test does not request shutdown")
-
-            def release_shutdown_fence(self):
-                raise AssertionError("this test does not release shutdown")
-
-        runtime = _ApplicationRuntimeFake()
-
-        monkeypatch.setattr(
-            "XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog.DataInterpretationPreviewDialog",
-            lambda parent, **_k: ReviewDialog(parent),
-        )
-        monkeypatch.setattr(
-            application_capabilities,
-            "application_ui_runtime",
-            lambda _context: runtime,
-        )
-        review_state = _InterpretationReviewState(
-            scan={"scan_id": "scan-1"},
-            preview={},
-            candidate={"candidate_id": "candidate-1"},
-            identity=InterpretationReviewIdentity(0, "scan-1", "candidate-1"),
-            decision={
-                "candidate_id": "candidate-1",
-                "decision": "safe",
-                "required_confirmations": [],
-                "blocked_reasons": [],
-            },
-        )
-
-        with patch.object(handler._data_interpretation, "_show_status") as show_status:
-            handled = handler._data_interpretation._continue_data_interpretation_import(
-                source=_ReviewSource("/tmp/sub-01_task-mi.fif", "auto"),
-                choices={},
-                review_state=review_state,
-            )
-            assert handled.status is InteractionStatus.ACCEPTED
-            qtbot.waitUntil(worker_started.is_set, timeout=1000)
-
-            heartbeat: list[bool] = []
-            QTimer.singleShot(0, lambda: heartbeat.append(True))
-            qtbot.waitUntil(lambda: bool(heartbeat), timeout=1000)
-
-            worker_release.set()
-            qtbot.waitUntil(
-                lambda: len(busy) == 2,
-                timeout=1000,
-            )
-
-        assert len(worker_threads) == 1
-        assert gui_thread not in worker_threads
-        assert busy == [True, False]
-        assert [record.args for record in show_status.call_args_list] == [
-            ("Applied.",),
-        ]
-        assert runtime.commands[0].resource_preflight_confirmed is False
-        assert runtime.commands[0].resource_preflight_token is None
 
     def test_interpretation_source_avoids_common_root_scan(self, handler):
         source_path, choices = (
@@ -466,47 +297,33 @@ class TestDatasetActionHandler:
             "selected_eeg_files": ["/mnt/a/sub-01.fif", "/tmp/b/sub-02.fif"],
         }
 
-    def test_remove_files_uses_backend_capability_before_confirm(self, handler):
-        handler.panel.study = Study()
-
-        with (
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
-            patch(
-                "XBrainLab.ui.panels.dataset.actions.ask_confirmation"
-            ) as mock_confirmation,
-        ):
-            handler._remove_files(
-                DatasetTableSelection(
-                    publication_generation=1,
-                    canonical_paths=(
-                        "/data/row-0.fif",
-                        "/data/row-1.fif",
-                    ),
-                )
-            )
-
-        mock_confirmation.assert_not_called()
-        mock_mb.assert_called_once()
-        assert "Load raw data before removing files." in mock_mb.call_args.args[2]
-
-    def test_batch_set_uses_backend_capability_before_prompt(self, handler):
-        handler.panel.study = Study()
-
-        with (
-            patch("XBrainLab.ui.panels.dataset.actions.QInputDialog") as mock_input,
-            patch("XBrainLab.ui.panels.dataset.actions.show_warning") as mock_mb,
-        ):
-            handler._batch_set(
-                DatasetTableSelection(
-                    publication_generation=1,
-                    canonical_paths=("/data/row-0.fif",),
-                ),
-                "Session",
-            )
-
-        mock_input.getText.assert_not_called()
-        mock_mb.assert_called_once()
-        assert "Load raw data before updating metadata." in (mock_mb.call_args.args[2])
+    @pytest.mark.parametrize(
+        ("action", "reason"),
+        [
+            ("remove", "removing files"),
+            ("batch", "updating metadata"),
+        ],
+    )
+    def test_dataset_edit_checks_capability_before_prompt(
+        self, handler, action, reason, modal_alerts, monkeypatch
+    ):
+        handler.panel.application_runtime = (
+            application_capabilities.ApplicationUiRuntime(Study())
+        )
+        monkeypatch.setattr(
+            "PyQt6.QtWidgets.QInputDialog.getText",
+            lambda *a, **kw: pytest.fail("unexpected metadata prompt"),
+        )
+        selection = DatasetTableSelection(
+            publication_generation=1,
+            canonical_paths=("/data/row-0.fif", "/data/row-1.fif"),
+        )
+        if action == "remove":
+            handler._remove_files(selection)
+        else:
+            handler._batch_set(selection, "Session")
+        [alert] = modal_alerts
+        assert f"Load raw data before {reason}." in alert[3]
 
 
 def test_topographic_view_without_montage_explains_missing_positions(qtbot):

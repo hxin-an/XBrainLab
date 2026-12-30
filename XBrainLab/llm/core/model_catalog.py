@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
+
 BYTES_PER_GB = 1_000_000_000
 MAX_SINGLE_MODEL_DOWNLOAD_GB = 10.0
 MAX_TOTAL_MODEL_CACHE_GB = 20.0
@@ -281,6 +283,13 @@ def hf_model_cache_name(repo_id: str) -> str:
     return f"models--{repo_id.replace('/', '--')}"
 
 
+def cache_io_path(path: str | Path) -> Path:
+    """Use one Win32 namespace for the cache and its deep snapshot descendants."""
+    if os.name == "nt":
+        return Path(_windows_extended_path(path))
+    return Path(path)
+
+
 def model_cache_candidates(cache_dir: str, repo_id: str) -> list[str]:
     """Return the runtime-supported Hugging Face cache root for a model."""
     return [os.path.join(cache_dir, hf_model_cache_name(repo_id))]
@@ -311,9 +320,23 @@ def _artifact_size(path: Path, *, cache_root: Path) -> int | None:
     return size if size > 0 else None
 
 
+def _redirected_directory(info: os.stat_result) -> bool:
+    # Win32 junctions report S_IFDIR and os.walk may descend with followlinks=False.
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    )
+
+
 def _unsafe_cache_tree(root: Path, *, cache_root: Path, require_complete: bool) -> bool:
     try:
         resolved_cache = cache_root.resolve(strict=True)
+
+        current = cache_root
+        for part in root.relative_to(cache_root).parts:
+            current /= part
+            if _redirected_directory(current.lstat()):
+                return True
 
         def _raise_walk_error(error: OSError) -> None:
             raise error
@@ -323,6 +346,11 @@ def _unsafe_cache_tree(root: Path, *, cache_root: Path, require_complete: bool) 
             followlinks=False,
             onerror=_raise_walk_error,
         ):
+            if any(
+                _redirected_directory((Path(current_root) / name).lstat())
+                for name in directories
+            ):
+                return True
             for name in (*directories, *files):
                 if require_complete and name.lower().endswith(_PARTIAL_SUFFIXES):
                     return True
@@ -337,7 +365,7 @@ def _unsafe_cache_tree(root: Path, *, cache_root: Path, require_complete: bool) 
                     and candidate.stat().st_nlink > 1
                 ):
                     return True
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return True
     return False
 
@@ -451,7 +479,8 @@ def model_cache_complete(cache_dir: str, repo_id: str) -> bool:
     if snapshot is None:
         return False
     is_embedding = repo_id == RAG_EMBEDDING_SPEC.repo_id
-    cache_root = Path(cache_dir)
+    cache_root = cache_io_path(cache_dir)
+    snapshot = cache_io_path(snapshot)
     if is_embedding:
         # Runtime also supports an existing .bin snapshot; new installs use only
         # safetensors. Tokenizer/pooling files are required for offline loading.
@@ -474,7 +503,7 @@ def model_cache_complete(cache_dir: str, repo_id: str) -> bool:
 def _download_policy_error(repo_id: str, cache_dir: str) -> str | None:
     if model_download_spec(repo_id) is None:
         return local_model_policy_error(repo_id)
-    root = Path(cache_dir).expanduser().resolve(strict=False)
+    root = cache_io_path(Path(cache_dir).expanduser()).resolve(strict=False)
     model_root = root / hf_model_cache_name(repo_id)
     # Reject redirected write destinations before handing them to the Hub client.
     # The user-selected cache itself may resolve elsewhere; its children may not.
@@ -503,6 +532,7 @@ def _download_policy_error(repo_id: str, cache_dir: str) -> str | None:
 def _directory_size_bytes(
     path: Path,
     *,
+    selected_root: bool = False,
     deadline: float | None = None,
     cancel_event: CacheScanCancellation | None = None,
     max_entries: int = CACHE_SCAN_MAX_ENTRIES,
@@ -524,6 +554,7 @@ def _directory_size_bytes(
             raise CacheInspectionError("Cache scan exceeded its deadline.")
 
     _check_budget()
+    path = cache_io_path(path)
     try:
         root_stat = path.lstat()
     except FileNotFoundError:
@@ -535,7 +566,9 @@ def _directory_size_bytes(
 
     if stat.S_ISREG(root_stat.st_mode):
         return root_stat.st_size
-    if stat.S_ISLNK(root_stat.st_mode):
+    if _redirected_directory(root_stat):
+        if not selected_root:
+            raise CacheInspectionError("Model directory redirects the cache scan.")
         try:
             resolved = path.resolve(strict=True)
         except OSError as exc:
@@ -585,6 +618,10 @@ def _scan_cache_tree(
                     total += entry_stat.st_size
                     continue
                 if stat.S_ISDIR(entry_stat.st_mode):
+                    if _redirected_directory(entry_stat):
+                        raise CacheInspectionError(
+                            "Cache scan encountered a directory reparse point."
+                        )
                     if depth >= CACHE_SCAN_MAX_DEPTH:
                         raise CacheInspectionError(
                             "Cache scan exceeded its depth limit."
@@ -620,6 +657,7 @@ def cache_usage_bytes(
     """Return cache bytes while enforcing deadline, cancellation, and limits."""
     return _directory_size_bytes(
         Path(cache_dir),
+        selected_root=True,
         deadline=deadline,
         cancel_event=cancel_event,
         max_entries=max_entries,
@@ -628,7 +666,7 @@ def cache_usage_bytes(
 
 def disallowed_cache_candidates(cache_dir: str) -> list[str]:
     """Return existing cache paths that belong to blocked model providers."""
-    root = Path(cache_dir)
+    root = cache_io_path(cache_dir)
     try:
         root.lstat()
     except FileNotFoundError:
@@ -646,7 +684,7 @@ def disallowed_cache_candidates(cache_dir: str) -> list[str]:
                 name.removeprefix("models--").replace("--", "/").replace("_", "/")
             )
             if is_disallowed_local_model(normalized):
-                candidates.append(str(child))
+                candidates.append(str(Path(cache_dir) / child.name))
     except OSError as exc:
         raise CacheInspectionError(
             f"Could not inspect local model cache {root}: {exc}"
@@ -665,7 +703,7 @@ def format_bytes(num_bytes: int) -> str:
 
 def available_disk_bytes(path: str) -> int:
     """Return available bytes on the filesystem containing ``path``."""
-    current = Path(path)
+    current = cache_io_path(path)
     while not current.exists() and current != current.parent:
         current = current.parent
     try:
@@ -918,8 +956,8 @@ def validate_downloaded_model_cache(
     if policy_error is not None or spec is None or expected_snapshot is None:
         return _result(False, policy_error or f"Unsupported local model: {repo_id}.")
 
-    cache_root = Path(cache_dir)
-    returned_snapshot = Path(downloaded_path)
+    cache_root = cache_io_path(cache_dir)
+    returned_snapshot = cache_io_path(downloaded_path)
     try:
         resolved_cache = cache_root.resolve(strict=True)
         resolved_returned = returned_snapshot.resolve(strict=True)
@@ -928,7 +966,7 @@ def validate_downloaded_model_cache(
             False,
             "Downloaded model snapshot could not be found or resolved.",
         )
-    resolved_expected = expected_snapshot.resolve(strict=False)
+    resolved_expected = cache_io_path(expected_snapshot).resolve(strict=False)
 
     if (
         not resolved_expected.is_relative_to(resolved_cache)

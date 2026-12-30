@@ -45,9 +45,7 @@ def _dispose(qapp: QApplication, widget) -> None:
     prepare_for_shutdown = getattr(widget, "prepare_for_shutdown", None)
     if callable(prepare_for_shutdown):
         prepare_for_shutdown()
-    widget.close()
-    widget.deleteLater()
-    qapp.processEvents()
+    dispose_capture_widget(qapp, widget)
 
 
 @contextmanager
@@ -93,8 +91,11 @@ def test_focused_capture_rejects_first_repaint_even_if_next_pair_would_settle(
         save(widget, frame)
 
     monkeypatch.setattr(capture_script, "_save_capture", repaint)
-    with pytest.raises(RuntimeError, match="consecutive complete frames"):
-        capture_script._capture(qapp, label, "label.png", output_dir=tmp_path)
+    with (
+        pytest.raises(RuntimeError, match="consecutive complete frames"),
+        capture_script.capture_widget_scope(qapp, label),
+    ):
+        capture_script._capture_frames(qapp, label, tmp_path / "label.png")
     assert sip.isdeleted(label)
     assert list(tmp_path.iterdir()) == [tmp_path / "label.png"]
 
@@ -488,9 +489,8 @@ def test_training_setting_reserves_stylesheet_combo_chrome(qapp) -> None:
             )
             for index in range(dialog.evaluation_combo.count())
         )
-        assert dialog.evaluation_combo.width() >= (
-            widest + dialog._COMBO_HORIZONTAL_CHROME_FALLBACK
-        )
+        # Reserve 64 logical pixels for the arrow and stylesheet padding.
+        assert dialog.evaluation_combo.width() >= widest + 64
         evaluation = _evaluation_geometry(dialog)
 
     assert evaluation["input_text_clipped"] is False

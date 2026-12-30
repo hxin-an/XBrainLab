@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -11,8 +10,7 @@ from XBrainLab.backend.evaluation.results import summarize_runs
 
 from ..saliency.policy import normalize_saliency_params
 from ..training.manager import current_post_training_saliency_target
-from ..training.state import PostTrainingSaliencyPhase
-from .capabilities import SALIENCY_TRAINING_ACTIVE_REASON
+from .capabilities import saliency_configuration_reasons
 from .commands import (
     Command,
     EvaluateCommand,
@@ -28,7 +26,7 @@ from .evaluation_render import (
     build_prepared_evaluation_model_summary,
     prepare_evaluation_model_summary,
 )
-from .owned_work import owned_work_checkpoint
+from .owned_work import OwnedOperationCancelledError, owned_work_checkpoint
 from .resource_guard import ResourcePreflightResult
 from .results import HandlerResult
 from .saliency_render import visualization_cross_fold_choices
@@ -63,11 +61,9 @@ class AnalysisCommandService:
         *,
         training_runtime: TrainingProjectionReadPort,
         visualization: Any,
-        get_state: Callable[[], ApplicationStateSnapshot],
     ) -> None:
         self.training_runtime = training_runtime
         self.visualization = visualization
-        self._get_state = get_state
         self._saliency_resource_admission = SaliencyResourceAdmission()
 
     def handle_evaluate(self, command: Command) -> HandlerResult:
@@ -130,9 +126,14 @@ class AnalysisCommandService:
     @staticmethod
     def build_prepared_model_summary(
         preparation: EvaluationModelSummaryPreparation,
-    ) -> EvaluationModelSummary:
-        """Perform model construction and torchinfo inspection for one target."""
-        return build_prepared_evaluation_model_summary(preparation)
+    ) -> EvaluationModelSummary | Exception:
+        """Suppress stale inspection errors until the target has been verified."""
+        try:
+            return build_prepared_evaluation_model_summary(preparation)
+        except OwnedOperationCancelledError:
+            raise
+        except Exception as exc:
+            return exc
 
     def _build_evaluation_catalog(
         self,
@@ -164,19 +165,20 @@ class AnalysisCommandService:
         }
         return message, diagnostics
 
-    def handle_visualize(self, command: Command) -> HandlerResult:
+    def handle_visualize(
+        self, command: Command, state: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, VisualizeCommand):
             raise TypeError("Invalid command for visualize")
-        state = self._get_state()
         available_views = []
         blocked_views: dict[str, list[str]] = {}
         if state.epoch.available:
             available_views.append("montage setup")
         if state.evaluation.finished_runs:
             available_views.extend(["confusion matrix", "metrics", "saliency setup"])
-        if state.visualization.saliency_available:
+        visualization = state.visualization
+        if visualization.saliency_available:
             available_views.extend(["saliency map", "spectrogram"])
-            visualization = state.visualization
             for view, ready, guidance in (
                 (
                     "topographic map",
@@ -200,7 +202,7 @@ class AnalysisCommandService:
                         else guidance
                     ]
         plot_views_available = bool(
-            state.evaluation.finished_runs or state.visualization.saliency_available
+            state.evaluation.finished_runs or visualization.saliency_available
         )
         message = (
             "Visualization summary ready."
@@ -231,108 +233,90 @@ class AnalysisCommandService:
             "blocked_views": blocked_views,
             "plot_views_available": plot_views_available,
             "trainer_count": len(holders),
-            "channel_count": state.visualization.channel_count,
-            "montage_available": state.visualization.montage_available,
-            "montage_source": state.visualization.montage_source,
-            "montage_preparation_state": (
-                state.visualization.montage_preparation_state
-            ),
-            "montage_preparation_reason": (
-                state.visualization.montage_preparation_reason
-            ),
-            "saliency_configured": state.visualization.saliency_configured,
-            "saliency_available": state.visualization.saliency_available,
+            "channel_count": visualization.channel_count,
+            "montage_available": visualization.montage_available,
+            "montage_source": visualization.montage_source,
+            "montage_preparation_state": (visualization.montage_preparation_state),
+            "montage_preparation_reason": (visualization.montage_preparation_reason),
+            "saliency_configured": visualization.saliency_configured,
+            "saliency_available": visualization.saliency_available,
             "saliency_cross_fold_choices": saliency_cross_fold_choices,
             "evaluation_cross_fold_choices": evaluation_cross_fold_choices,
         }
-        return (
-            message,
-            diagnostics,
-        )
+        return message, diagnostics
 
-    def handle_saliency(self, command: Command) -> HandlerResult:
+    def handle_saliency(
+        self, command: Command, state: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, SaliencyCommand):
             raise TypeError("Invalid command for saliency")
-        configure_requested = bool(command.params) or bool(command.method)
-        if configure_requested:
-            params, requested_method = normalize_saliency_params(
-                command.method,
-                command.params,
-            )
-            state = self._get_state()
-            configure_reasons = self._saliency_configuration_reasons(state)
-            if configure_reasons:
-                raise PreconditionError("; ".join(configure_reasons))
-            automatic_target = current_post_training_saliency_target()
-            resource_preflight = self._saliency_resource_preflight(
-                command,
-                params,
-                evaluator_required=state.active_training.has_trainer,
-            )
-            self.visualization.set_saliency_params(params)
-            if automatic_target is not None:
-                schedule = automatic_target.schedule_outcome
-                if schedule is None:
-                    raise PreconditionError(
-                        "Saliency scheduler did not publish an outcome.",
-                        diagnostics={
-                            "post_training_saliency_schedule": {
-                                "disposition": "rejected",
-                                "reason": "outcome_unavailable",
-                            }
-                        },
-                    )
-                schedule_diagnostics = schedule.to_dict()
-                if not schedule.scheduled:
-                    raise PreconditionError(
-                        schedule.message,
-                        diagnostics={
-                            "post_training_saliency_schedule": schedule_diagnostics,
-                        },
-                    )
-                return (
-                    schedule.message,
-                    {
-                        "payload_type": "saliency_configuration",
-                        "action": "schedule",
-                        "saliency_configured": True,
-                        "saliency_available": (
-                            self._get_state().visualization.saliency_available
-                        ),
-                        "requested_method": requested_method,
-                        "params": self._json_safe(params),
-                        "resource_preflight": resource_preflight,
-                        "post_training_saliency_schedule": schedule_diagnostics,
+        params, requested_method = normalize_saliency_params(
+            command.method,
+            command.params,
+        )
+        configure_reasons = saliency_configuration_reasons(state)
+        if configure_reasons:
+            raise PreconditionError("; ".join(configure_reasons))
+        automatic_target = current_post_training_saliency_target()
+        preflight = self._saliency_resource_preflight(
+            params,
+            evaluator_required=state.active_training.has_trainer,
+        )
+        resource_preflight = self._saliency_resource_admission.authorize(
+            command,
+            params,
+            preflight,
+        ).to_diagnostics()
+        self.visualization.set_saliency_params(params)
+        schedule = (
+            automatic_target.schedule_outcome if automatic_target is not None else None
+        )
+        if automatic_target is not None:
+            if schedule is None:
+                raise PreconditionError(
+                    "Saliency scheduler did not publish an outcome.",
+                    diagnostics={
+                        "post_training_saliency_schedule": {
+                            "disposition": "rejected",
+                            "reason": "outcome_unavailable",
+                        }
                     },
                 )
-            applied_params = self.visualization.get_saliency_params()
-            readback_matches = isinstance(
-                applied_params,
-                dict,
-            ) and _strict_saliency_params_equal(applied_params, params)
-            if not readback_matches:
+            if not schedule.scheduled:
+                raise PreconditionError(
+                    schedule.message,
+                    diagnostics={
+                        "post_training_saliency_schedule": schedule.to_dict(),
+                    },
+                )
+        else:
+            applied = self.visualization.get_saliency_params()
+            if not _strict_saliency_params_equal(applied, params):
                 raise ValueError(
                     "Saliency configuration could not be verified in "
                     "authoritative state."
                 )
-            return (
-                "Saliency parameters configured.",
-                {
-                    "payload_type": "saliency_configuration",
-                    "action": "configure",
-                    "saliency_configured": True,
-                    "saliency_available": (
-                        self._get_state().visualization.saliency_available
-                    ),
-                    "requested_method": requested_method,
-                    "params": self._json_safe(applied_params),
-                    "resource_preflight": resource_preflight,
-                },
-            )
+        diagnostics = {
+            "payload_type": "saliency_configuration",
+            "action": "schedule" if automatic_target is not None else "configure",
+            "saliency_configured": True,
+            "saliency_available": state.visualization.saliency_available,
+            "requested_method": requested_method,
+            "params": self._json_safe(params),
+            "resource_preflight": resource_preflight,
+        }
+        if schedule is not None:
+            diagnostics["post_training_saliency_schedule"] = schedule.to_dict()
+            return schedule.message, diagnostics
+        return "Saliency parameters configured.", diagnostics
 
+    def saliency_summary(
+        self, state: ApplicationStateSnapshot, *, saliency_busy: bool = False
+    ) -> HandlerResult:
         current_params = self.visualization.get_saliency_params()
-        state = self._get_state()
-        configure_reasons = self._saliency_configuration_reasons(state)
+        configure_reasons = saliency_configuration_reasons(
+            state, saliency_busy=saliency_busy
+        )
         return (
             (
                 "Saliency summary ready."
@@ -351,39 +335,14 @@ class AnalysisCommandService:
             },
         )
 
-    @staticmethod
-    def _saliency_configuration_reasons(
-        state: ApplicationStateSnapshot,
-    ) -> list[str]:
-        reasons = []
-        if state.visualization.post_training_saliency.phase in {
-            PostTrainingSaliencyPhase.PENDING,
-            PostTrainingSaliencyPhase.RUNNING,
-        }:
-            reasons.append(
-                "Saliency computation is already running. Wait for it to finish."
-            )
-        if state.active_training.is_running:
-            reasons.append(SALIENCY_TRAINING_ACTIVE_REASON)
-        if state.active_training.has_trainer or (
-            state.active_training.has_model
-            and state.active_training.has_training_option
-        ):
-            return reasons
-        reasons.append(
-            "Select a model and training settings before configuring saliency."
-        )
-        return reasons
-
     def _saliency_resource_preflight(
         self,
-        command: SaliencyCommand,
         params: dict[str, Any],
         *,
         evaluator_required: bool,
-    ) -> dict[str, Any]:
+    ) -> ResourcePreflightResult:
         if not evaluator_required:
-            preflight = ResourcePreflightResult(
+            return ResourcePreflightResult(
                 issues=(),
                 diagnostics={
                     "operation": "saliency_recomputation",
@@ -395,11 +354,6 @@ class AnalysisCommandService:
                     ),
                 },
             )
-            return self._saliency_resource_admission.authorize(
-                command,
-                params,
-                preflight,
-            ).to_diagnostics()
         try:
             context = self.training_runtime.resource_context()
             holders = tuple(self.training_runtime.training_plan_holders())
@@ -417,33 +371,22 @@ class AnalysisCommandService:
                     }
                 },
             ) from exc
-        preflight = check_saliency_resource_preflight(
+        return check_saliency_resource_preflight(
             holder_datasets or context.datasets,
             context.training_option,
             context.model_holder,
             params,
             training_plan_holders=holders,
         )
-        return self._saliency_resource_admission.authorize(
-            command,
-            params,
-            preflight,
-        ).to_diagnostics()
 
     @staticmethod
     def _saliency_holder_datasets(holders: tuple[Any, ...]) -> tuple[Any, ...]:
-        datasets: list[Any] = []
-        identities: set[int] = set()
+        datasets = {}
         for holder in holders:
             getter = getattr(holder, "get_dataset", None)
-            if not callable(getter):
-                continue
-            dataset = getter()
-            if dataset is None or id(dataset) in identities:
-                continue
-            identities.add(id(dataset))
-            datasets.append(dataset)
-        return tuple(datasets)
+            if callable(getter) and (dataset := getter()) is not None:
+                datasets[id(dataset)] = dataset
+        return tuple(datasets.values())
 
     @classmethod
     def _json_safe(cls, value: Any) -> Any:

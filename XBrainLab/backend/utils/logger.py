@@ -14,15 +14,17 @@ from logging.handlers import RotatingFileHandler
 from threading import RLock
 from typing import Any, cast
 
+from XBrainLab.backend.utils.diagnostic_text import (
+    TRUNCATED_INPUT_MARKER,
+    truncate_text,
+)
 from XBrainLab.backend.utils.public_diagnostics import (
     _SAFE_PATH_TYPES,
     _SAFE_PRIMITIVE_TYPES,
-    _TRUNCATED_INPUT_MARKER,
     PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER,
     DiagnosticDisclosure,
     DiagnosticTextLayout,
     _has_exact_type,
-    _truncate_text_to_bytes,
     estimated_int_text_bytes,
     public_diagnostic_text,
     public_diagnostic_value,
@@ -166,18 +168,18 @@ class DiagnosticRedactionFilter(logging.Filter):
             details.append(_bounded_traceback_text(record.exc_info))
         if record.stack_info:
             details.append(
-                _truncate_text_to_bytes(
+                truncate_text(
                     record.stack_info[:LOG_SANITIZER_INPUT_BYTES],
                     LOG_SANITIZER_INPUT_BYTES,
                 )
             )
         if details:
-            message = _truncate_text_to_bytes(
+            message = truncate_text(
                 " | ".join((message, *details)),
                 LOG_SANITIZER_INPUT_BYTES,
             )
 
-        record.msg = _truncate_text_to_bytes(
+        record.msg = truncate_text(
             public_diagnostic_text(
                 message,
                 disclosure=self.disclosure,
@@ -309,7 +311,7 @@ def _sanitize_log_record_metadata(
     for field_name in _LOG_RECORD_TEXT_METADATA_FIELDS:
         if field_name not in record.__dict__:
             continue
-        record.__dict__[field_name] = _truncate_text_to_bytes(
+        record.__dict__[field_name] = truncate_text(
             public_diagnostic_text(
                 _bounded_log_text(
                     record.__dict__[field_name],
@@ -327,7 +329,7 @@ def _bounded_log_message(record: logging.LogRecord) -> str:
     if (type(record.args) is tuple and len(record.args) == 0) or (
         type(record.args) is dict and len(record.args) == 0
     ):
-        return _truncate_text_to_bytes(
+        return truncate_text(
             template,
             LOG_SANITIZER_INPUT_BYTES,
         )
@@ -340,7 +342,7 @@ def _bounded_log_message(record: logging.LogRecord) -> str:
             formatted = _fallback_log_message(template, safe_args)
     else:
         formatted = _fallback_log_message(template, safe_args)
-    return _truncate_text_to_bytes(
+    return truncate_text(
         formatted,
         LOG_SANITIZER_INPUT_BYTES,
     )
@@ -361,14 +363,14 @@ def _bounded_log_arguments(
 
 def _bounded_log_value(value: object) -> object:
     if type(value) is str:
-        return _truncate_text_to_bytes(
+        return truncate_text(
             value[:LOG_MAX_ARGUMENT_BYTES],
             LOG_MAX_ARGUMENT_BYTES,
         )
     if type(value) is bytes:
         return value[:LOG_MAX_ARGUMENT_BYTES].decode("utf-8", errors="replace")
     if type(value) is int and estimated_int_text_bytes(value) > LOG_MAX_ARGUMENT_BYTES:
-        return _TRUNCATED_INPUT_MARKER.strip()
+        return TRUNCATED_INPUT_MARKER.strip()
     if value is None or _has_exact_type(value, _SAFE_PRIMITIVE_TYPES):
         return value
     if _has_exact_type(value, _SAFE_PATH_TYPES):
@@ -383,7 +385,7 @@ def _bounded_log_value(value: object) -> object:
 def _bounded_log_text(value: object, budget: int) -> str:
     bounded = _bounded_log_value(value)
     if type(bounded) is str:
-        return _truncate_text_to_bytes(bounded, budget)
+        return truncate_text(bounded, budget)
     if bounded is None or _has_exact_type(bounded, _SAFE_PRIMITIVE_TYPES):
         return str(bounded)
     return PUBLIC_DIAGNOSTIC_UNSUPPORTED_MARKER
@@ -439,7 +441,7 @@ def _bounded_exception_summary(error: BaseException) -> str:
     detail = ", ".join(arguments)
     exception_type = safe_exception_type_name(error)
     summary = f"{exception_type}: {detail}" if detail else exception_type
-    return _truncate_text_to_bytes(
+    return truncate_text(
         summary,
         LOG_MAX_ARGUMENT_BYTES * 2,
     )
@@ -463,7 +465,7 @@ def _bounded_traceback_text(exc_info: tuple) -> str:
         )
     if isinstance(error, BaseException):
         parts.append(_bounded_exception_summary(error))
-    return _truncate_text_to_bytes(
+    return truncate_text(
         " ".join(parts),
         LOG_SANITIZER_INPUT_BYTES,
     )
@@ -618,7 +620,7 @@ class SafeRotatingFileHandler(RotatingFileHandler):
         best: str | None = None
         while low <= high:
             midpoint = (low + high) // 2
-            candidate = f"{original_message[:midpoint]}{_TRUNCATED_INPUT_MARKER}"
+            candidate = f"{original_message[:midpoint]}{TRUNCATED_INPUT_MARKER}"
             clone.msg = candidate
             if self._formatted_size(clone, encoding=encoding) <= limit:
                 best = candidate

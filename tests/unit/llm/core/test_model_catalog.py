@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import threading
@@ -10,6 +11,12 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.unit.llm.core.model_cache import (
+    PRIMARY_MODEL_ID,
+    PRIMARY_MODEL_REVISION,
+    VALID_TEST_WEIGHT_BYTES,
+    write_model_cache,
+)
 from XBrainLab.llm.core import model_catalog
 from XBrainLab.llm.core.model_catalog import (
     MAX_SINGLE_MODEL_DOWNLOAD_GB,
@@ -18,6 +25,7 @@ from XBrainLab.llm.core.model_catalog import (
     CacheInspectionError,
     LocalModelSpec,
     allowed_local_model_ids,
+    cache_io_path,
     cache_usage_bytes,
     default_local_model_id,
     disallowed_cache_candidates,
@@ -28,10 +36,6 @@ from XBrainLab.llm.core.model_catalog import (
     plan_model_download,
 )
 
-PRIMARY_MODEL_ID = "ibm-granite/granite-4.0-micro"
-PRIMARY_MODEL_REVISION = (
-    "56111ae135df9c53a78c99028e7bc24035a9e979"  # pragma: allowlist secret
-)
 LOWER_MEMORY_MODEL_ID = "ibm-granite/granite-3.3-2b-instruct"
 LOWER_MEMORY_MODEL_REVISION = (
     "707f574c62054322f6b5b04b6d075f0a8f05e0f0"  # pragma: allowlist secret
@@ -40,7 +44,6 @@ RETIRED_MODEL_IDS = (
     "microsoft/Phi-4-mini-instruct",
     "microsoft/Phi-3.5-mini-instruct",
 )
-VALID_TEST_WEIGHT_BYTES = 1024
 
 
 def test_pinned_embedding_is_downloadable_but_not_a_generation_model(
@@ -55,14 +58,6 @@ def test_pinned_embedding_is_downloadable_but_not_a_generation_model(
     plan = plan_model_download(model_id, str(tmp_path / "rag models"))
     assert plan.ok, plan.message
     assert plan.estimated_download_bytes == 100_000_000
-
-
-@pytest.fixture
-def small_weight_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scale only opted-in artifact tests, retaining the real completeness checks."""
-    monkeypatch.setattr(
-        model_catalog, "MIN_MODEL_WEIGHT_BYTES", VALID_TEST_WEIGHT_BYTES
-    )
 
 
 def test_cache_usage_scan_is_bounded_and_interruptible(tmp_path: Path) -> None:
@@ -113,31 +108,6 @@ def _write_complete_project_cache(model_root: Path) -> None:
     (model_root / "config.json").write_text("{}", encoding="utf-8")
     (model_root / "tokenizer_config.json").write_text("{}", encoding="utf-8")
     (model_root / "model.safetensors").write_bytes(b"x" * VALID_TEST_WEIGHT_BYTES)
-
-
-def _write_complete_hf_cache(
-    cache_dir: Path,
-    repo_id: str,
-    *,
-    create_blobs: bool = False,
-    create_main_ref: bool = False,
-    weight_bytes: int = VALID_TEST_WEIGHT_BYTES,
-) -> Path:
-    model_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
-    snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
-    snapshot.mkdir(parents=True)
-    if create_blobs:
-        blobs = model_root / "blobs"
-        blobs.mkdir()
-        (blobs / "config-blob").write_text("{}", encoding="utf-8")
-    if create_main_ref:
-        refs = model_root / "refs"
-        refs.mkdir()
-        (refs / "main").write_text(PRIMARY_MODEL_REVISION, encoding="utf-8")
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "model.safetensors").write_bytes(b"x" * weight_bytes)
-    return model_root
 
 
 def test_catalog_excludes_chinese_model_providers():
@@ -319,7 +289,7 @@ def test_download_preflight_allows_already_cached_model_without_increment(
 ):
     cache_dir = tmp_path / "models"
     repo_id = PRIMARY_MODEL_ID
-    cached_model = _write_complete_hf_cache(cache_dir, repo_id)
+    cached_model = write_model_cache(cache_dir, repo_id)
 
     result = plan_model_download(
         repo_id,
@@ -335,29 +305,20 @@ def test_download_preflight_allows_already_cached_model_without_increment(
 
 
 @pytest.mark.usefixtures("small_weight_limit")
-def test_windows_style_snapshot_does_not_require_blobs_or_symlinks(
-    tmp_path: Path,
-) -> None:
-    cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(cache_dir, PRIMARY_MODEL_ID)
-
-    assert not (model_root / "blobs").exists()
-    assert model_cache_complete(str(cache_dir), PRIMARY_MODEL_ID) is True
-
-
-@pytest.mark.usefixtures("small_weight_limit")
 def test_pinned_snapshot_is_discoverable_by_huggingface_local_cache_lookup(
     tmp_path: Path,
 ) -> None:
     from huggingface_hub import try_to_load_from_cache
 
     cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(cache_dir, PRIMARY_MODEL_ID)
+    model_root = write_model_cache(cache_dir, PRIMARY_MODEL_ID)
 
+    assert not (model_root / "blobs").exists()
+    assert model_cache_complete(str(cache_dir), PRIMARY_MODEL_ID)
     cached_config = try_to_load_from_cache(
         PRIMARY_MODEL_ID,
         "config.json",
-        cache_dir=cache_dir,
+        cache_dir=cache_io_path(cache_dir),
         revision=PRIMARY_MODEL_REVISION,
     )
 
@@ -369,7 +330,9 @@ def test_pinned_snapshot_is_discoverable_by_huggingface_local_cache_lookup(
 @pytest.mark.usefixtures("small_weight_limit")
 def test_internal_hf_blob_symlinks_are_supported(tmp_path: Path) -> None:
     cache_dir = tmp_path / "models"
-    model_root = cache_dir / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
+    model_root = (
+        cache_io_path(cache_dir) / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
+    )
     snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
     blobs = model_root / "blobs"
     snapshot.mkdir(parents=True)
@@ -395,7 +358,7 @@ def test_sharded_weights(tmp_path: Path) -> None:
     # Keep room for the pinned revision and shard names on Windows.
     cache_dir = tmp_path
     snapshot = (
-        cache_dir
+        cache_io_path(cache_dir)
         / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
         / "snapshots"
         / PRIMARY_MODEL_REVISION
@@ -440,7 +403,7 @@ def test_project_local_dir_layout_is_not_reported_as_runtime_cache(
 
 def test_tiny_weight_file_is_not_reported_as_complete(tmp_path: Path) -> None:
     cache_dir = tmp_path / "models"
-    _write_complete_hf_cache(
+    write_model_cache(
         cache_dir,
         PRIMARY_MODEL_ID,
         create_blobs=True,
@@ -454,7 +417,7 @@ def test_tiny_weight_file_is_not_reported_as_complete(tmp_path: Path) -> None:
 def test_production_minimum_rejects_scaled_fixture(tmp_path: Path) -> None:
     # Deliberately outside small_weight_limit: fixture scaling cannot lower policy.
     assert model_catalog.MIN_MODEL_WEIGHT_BYTES == 256_000_000
-    _write_complete_hf_cache(tmp_path, PRIMARY_MODEL_ID)
+    write_model_cache(tmp_path, PRIMARY_MODEL_ID)
 
     assert model_cache_complete(str(tmp_path), PRIMARY_MODEL_ID) is False
 
@@ -462,7 +425,7 @@ def test_production_minimum_rejects_scaled_fixture(tmp_path: Path) -> None:
 @pytest.mark.usefixtures("small_weight_limit")
 @pytest.mark.parametrize("offset, complete", [(-1, False), (0, True), (1, True)])
 def test_weight_size_boundary(tmp_path: Path, offset: int, complete: bool) -> None:
-    _write_complete_hf_cache(
+    write_model_cache(
         tmp_path, PRIMARY_MODEL_ID, weight_bytes=VALID_TEST_WEIGHT_BYTES + offset
     )
 
@@ -472,7 +435,7 @@ def test_weight_size_boundary(tmp_path: Path, offset: int, complete: bool) -> No
 @pytest.mark.usefixtures("small_weight_limit")
 def test_corrupt_model_metadata_is_not_reported_as_complete(tmp_path: Path) -> None:
     cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(cache_dir, PRIMARY_MODEL_ID)
+    model_root = write_model_cache(cache_dir, PRIMARY_MODEL_ID)
     snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
     (snapshot / "config.json").write_text("{not-json", encoding="utf-8")
 
@@ -484,7 +447,7 @@ def test_weight_symlink_outside_cache_is_not_reported_as_complete(
     tmp_path: Path,
 ) -> None:
     cache_dir = tmp_path / "models"
-    model_root = _write_complete_hf_cache(
+    model_root = write_model_cache(
         cache_dir,
         PRIMARY_MODEL_ID,
         create_blobs=True,
@@ -522,7 +485,7 @@ def test_partial_cache_never_bypasses_download_estimate(
     repo_id = PRIMARY_MODEL_ID
     cache_dir = tmp_path / "models"
     project_root = cache_dir / repo_id.replace("/", "_")
-    hf_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
+    hf_root = cache_io_path(cache_dir) / f"models--{repo_id.replace('/', '--')}"
 
     if partial_layout == "empty":
         project_root.mkdir(parents=True)
@@ -579,38 +542,31 @@ def _assert_total_limit_rejected(empty_plan, result, *, current_bytes):
     assert "would raise" in result.message
 
 
-def test_large_partial_cache_cannot_bypass_total_limit(tmp_path: Path) -> None:
-    repo_id = PRIMARY_MODEL_ID
-    cache_dir = tmp_path / "models"
-    empty_plan = plan_model_download(repo_id, str(cache_dir))
-    quota_gb = (empty_plan.estimated_download_bytes + 200) / 1e9
-    partial = cache_dir / repo_id.replace("/", "_")
-    partial.mkdir(parents=True)
-    (partial / "config.json").write_text("{}", encoding="utf-8")
-    (partial / "model.safetensors.incomplete").write_bytes(b"x" * 300)
-
-    result = plan_model_download(repo_id, str(cache_dir), max_total_cache_gb=quota_gb)
-
-    _assert_total_limit_rejected(empty_plan, result, current_bytes=302)
-
-
-def test_download_preflight_blocks_total_cache_over_limit(tmp_path: Path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_unfinished_and_disallowed_caches_count_towards_total(tmp_path, partial):
     cache_dir = tmp_path / "models"
     empty_plan = plan_model_download(PRIMARY_MODEL_ID, str(cache_dir))
     quota_gb = (empty_plan.estimated_download_bytes + 200) / 1e9
-    blocked_cache = cache_dir / "models--Qwen--Qwen2.5-7B-Instruct"
-    blocked_cache.mkdir(parents=True)
-    blocked_cache.joinpath("weights.safetensors").write_bytes(b"x" * 300)
-
-    result = plan_model_download(
-        PRIMARY_MODEL_ID,
-        str(cache_dir),
-        max_total_cache_gb=quota_gb,
+    folder = cache_dir / (
+        PRIMARY_MODEL_ID.replace("/", "_")
+        if partial
+        else "models--Qwen--Qwen2.5-7B-Instruct"
     )
-
-    _assert_total_limit_rejected(empty_plan, result, current_bytes=300)
-    assert str(blocked_cache) in result.cleanup_candidates
-    assert disallowed_cache_candidates(str(cache_dir)) == [str(blocked_cache)]
+    folder.mkdir(parents=True)
+    if partial:
+        (folder / "config.json").write_text("{}", encoding="utf-8")
+        (folder / "model.safetensors.incomplete").write_bytes(b"x" * 300)
+    else:
+        (folder / "weights.safetensors").write_bytes(b"x" * 300)
+    result = plan_model_download(
+        PRIMARY_MODEL_ID, str(cache_dir), max_total_cache_gb=quota_gb
+    )
+    _assert_total_limit_rejected(
+        empty_plan, result, current_bytes=302 if partial else 300
+    )
+    if not partial:
+        assert str(folder) in result.cleanup_candidates
+        assert disallowed_cache_candidates(str(cache_dir)) == [str(folder)]
 
 
 def test_cache_scan_error_fails_closed_instead_of_assuming_zero(
@@ -645,3 +601,51 @@ def test_failed_target_scan_retains_estimate_without_projecting_a_download(
     assert result.estimated_download_bytes > 0
     assert result.projected_cache_bytes == result.current_cache_bytes == 123
     assert PRIMARY_MODEL_ID in result.message
+
+
+@pytest.mark.usefixtures("small_weight_limit")
+def test_deep_pinned_cache_is_verified_and_counted(tmp_path: Path) -> None:
+    cache = tmp_path / ("nested " * 12 + "models") / ("deep-" * 20 + "cache")
+    root = write_model_cache(cache)
+    snapshot = root / "snapshots" / PRIMARY_MODEL_REVISION
+    assert len(str(snapshot)) > 260
+
+    assert model_cache_complete(str(cache), PRIMARY_MODEL_ID)
+    assert cache_usage_bytes(str(cache)) == VALID_TEST_WEIGHT_BYTES + 4
+    check = model_catalog.validate_downloaded_model_cache(
+        PRIMARY_MODEL_ID, str(cache), str(snapshot)
+    )
+    assert check.ok, check.message
+    (snapshot / "partial.incomplete").write_bytes(b"unfinished")
+    assert not model_cache_complete(str(cache), PRIMARY_MODEL_ID)
+
+
+@pytest.mark.platform_contract
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
+@pytest.mark.parametrize("location", ["external", "internal", "model_root"])
+def test_cache_rejects_junctions_before_scanning_their_contents(tmp_path, location):
+    cache = tmp_path / "models"
+    cache.mkdir()
+    model = cache / model_catalog.hf_model_cache_name(PRIMARY_MODEL_ID)
+    parent = cache if location == "internal" else tmp_path
+    target = parent / "target"
+    target.mkdir()
+    (target / "marker").write_bytes(b"other")
+    if location == "model_root":
+        link = model
+    else:
+        model.mkdir()
+        link = model / "redirect"
+    importlib.import_module("_winapi").CreateJunction(str(target), str(link))
+    try:
+        with patch.object(os, "scandir", wraps=os.scandir) as scan:
+            usage = inspect_model_download_consumption(PRIMARY_MODEL_ID, str(cache))
+            preflight = plan_model_download(PRIMARY_MODEL_ID, str(cache))
+        assert not any(
+            cache_io_path(call.args[0]).is_relative_to(cache_io_path(link))
+            for call in scan.call_args_list
+        )
+        assert not usage.ok
+        assert not preflight.ok
+    finally:
+        link.rmdir()

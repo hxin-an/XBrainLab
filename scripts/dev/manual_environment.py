@@ -110,10 +110,22 @@ def verify_environment(source: Path, sha: str) -> Path:
     return source / guards[0]
 
 
+def _native_path(path: Path) -> Path:
+    if sys.platform == "win32":
+        # The launcher must verify the checkout before importing any product code.
+        absolute = os.path.abspath(path)
+        if not absolute.startswith("\\\\?\\"):
+            if absolute.startswith("\\\\"):
+                absolute = "UNC\\" + absolute[2:]
+            path = Path("\\\\?\\" + absolute)
+    return path
+
+
 def _assert_idle(source: Path) -> None:
     import psutil
 
     root = source.resolve()
+    native_root = _native_path(root)
     # Windows venv's redirector stays alive as our Python-named parent.
     own_chain = {os.getpid(), *(parent.pid for parent in psutil.Process().parents())}
     current_user = psutil.Process().username()
@@ -129,7 +141,7 @@ def _assert_idle(source: Path) -> None:
         if owner is not None and owner != current_user:
             continue
         try:
-            cwd = Path(process.cwd()).resolve()
+            cwd = _native_path(Path(process.cwd())).resolve()
             arguments = process.cmdline()
         except psutil.NoSuchProcess:
             continue
@@ -137,12 +149,8 @@ def _assert_idle(source: Path) -> None:
             raise RuntimeError(
                 "Cannot verify whether a Python process uses the source"
             ) from error
-        if (
-            cwd == root
-            or cwd.is_relative_to(root)
-            or any(
-                str(root).casefold() in argument.casefold() for argument in arguments
-            )
+        if cwd.is_relative_to(native_root) or any(
+            str(root).casefold() in argument.casefold() for argument in arguments
         ):
             raise RuntimeError(f"Manual source is in use by Python PID {process.pid}")
 
@@ -191,6 +199,8 @@ def prepare(source: Path, sha: str) -> None:
 
 def _run_root(source: Path, sha: str) -> Path:
     path = source / "build" / "manual-runs" / _sha(sha)
+    _plain(source)
+    path = _native_path(path)
     _plain(path)
     return path
 

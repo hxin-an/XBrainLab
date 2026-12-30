@@ -203,12 +203,11 @@ class ToolExecutionCoordinator:
                     self.study,
                     command_name,
                     params,
-                    availability=context.availability,
-                    state=context.state,
+                    context=context,
                     runtime=runtime,
                 )
                 terminal_result = checked_application_result(
-                    self.study, command_name, raw_result, context, runtime
+                    command_name, raw_result, context
                 )
                 execution_result = terminal_result
             else:

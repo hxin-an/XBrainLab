@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,11 +19,34 @@ from XBrainLab.backend.utils.filesystem_identity import (
     retain_directory_identity,
 )
 
+from . import scan_walk
+from .bids_inheritance import (
+    JsonSidecarIndex,
+    bids_eeg_json_resources_by_recording,
+    index_json,
+    is_bids_events_json_sidecar,
+    matching_sidecars,
+)
 from .parsed_cache import default_parsed_content_cache
-from .path_identity import lexical_path_identity
+from .path_identity import absolute_path_value, resolved_path_value
+from .resource_reader import preflight_file_rows
 
 if TYPE_CHECKING:
     from XBrainLab.backend.application.resource_guard import ResourcePreflightResult
+
+
+__all__ = [
+    "BIDS_EVENTS_JSON_READ_BUDGET_BYTES",
+    "BidsEventsJsonReadBudget",
+    "BidsEventsJsonReader",
+    "bids_eeg_json_resources_by_recording",
+    "bids_events_json_candidates",
+    "bids_events_json_resource_paths",
+    "bids_events_json_resources_by_carrier",
+    "is_bids_events_file",
+    "is_bids_events_json_sidecar",
+    "is_bids_events_name",
+]
 
 
 BIDS_EVENTS_JSON_READ_BUDGET_BYTES = 1_048_576
@@ -39,12 +62,6 @@ def is_bids_events_name(name: str) -> bool:
     return name == "events.tsv" or name.endswith("_events.tsv")
 
 
-def is_bids_events_json_sidecar(path: Path) -> bool:
-    """Return whether a path is named like a BIDS events JSON sidecar."""
-    name = path.name.lower()
-    return name == "events.json" or name.endswith("_events.json")
-
-
 def bids_events_json_candidates(
     path: Path,
     *,
@@ -55,91 +72,32 @@ def bids_events_json_candidates(
         return []
     directories, _ = _bids_inheritance_scope(path)
     if indexed_sidecars is not None:
-        return _indexed_events(path, directories, _index_json(indexed_sidecars))
-    from .scan import _ScanBudget  # noqa: PLC0415
-
+        matches = matching_sidecars(path, directories, index_json(indexed_sidecars))
+        return list(dict.fromkeys(matches))
     return _bids_events_json_candidates_in_directories(
-        path, directories, scan_budget=_ScanBudget()
+        path, directories, scan_budget=scan_walk._ScanBudget(), index={}
     )
-
-
-_JsonIndex = dict[str, list[tuple[Path, dict[str, str]]]]
-
-
-def _index_json(paths: Iterable[Path], *, eeg: bool = False) -> _JsonIndex:
-    """Group an already bounded inventory once per selection, never across scans."""
-    result: _JsonIndex = {}
-    is_sidecar = _is_bids_eeg_json_sidecar if eeg else is_bids_events_json_sidecar
-    for path in paths:
-        if not is_sidecar(path):
-            continue
-        result.setdefault(lexical_path_identity(path.parent), []).append(
-            (path, _bids_filename_entities(path.name))
-        )
-    for entries in result.values():
-        entries.sort(
-            key=lambda row: (len(row[1]) if eeg else 0, row[0].name.casefold())
-        )
-    return result
-
-
-def _indexed_events(
-    path: Path, directories: list[Path], index: _JsonIndex
-) -> list[Path]:
-    entities = _bids_filename_entities(path.name)
-    candidates = (
-        candidate
-        for directory in directories
-        for candidate, required in index.get(lexical_path_identity(directory), [])
-        if required.items() <= entities.items()
-    )
-    return list(dict.fromkeys(candidates))
-
-
-def indexed_events_json_by_carrier(
-    root: Path, carriers: list[str], sidecars: list[str]
-) -> dict[str, tuple[str, ...]]:
-    root_key = lexical_path_identity(root)
-    index = _index_json(map(Path, sidecars))
-    result = {}
-    for carrier in carriers:
-        path = Path(carrier)
-        directories = _bids_inheritance_directories(path.parent, root_key)
-        result[carrier] = tuple(
-            map(str, _indexed_events(path, directories or [], index))
-        )
-    return result
 
 
 def _bids_events_json_candidates_in_directories(
     path: Path,
     directories: Iterable[Path],
     *,
-    scan_budget: Any,
+    scan_budget: scan_walk._ScanBudget,
+    index: JsonSidecarIndex,
 ) -> list[Path]:
-    entities = _bids_filename_entities(path.name)
-    candidates: list[Path] = []
+    # Parse each bounded directory only once, but verify it for every carrier.
+    candidates: dict[Path, None] = {}
     for directory in directories:
-        entries = scan_budget.directory_entries(directory)
-        for candidate in sorted(entries, key=lambda item: item.name.casefold()):
-            if not is_bids_events_json_sidecar(candidate) or not all(
-                entities.get(key) == value
-                for key, value in _bids_filename_entities(candidate.name).items()
-            ):
-                continue
-            try:
-                if not stat.S_ISREG(candidate.stat().st_mode):
-                    continue
-            except OSError as exc:
-                raise _resource_error(
-                    code="events_json_sidecar_unavailable",
-                    message=f"BIDS events sidecar could not be inspected: {candidate}.",
-                    path=candidate,
-                    parse_started=False,
-                    details={"os_error": str(exc)},
-                ) from exc
-            if candidate not in candidates:
-                candidates.append(candidate)
+        key = absolute_path_value(directory)
+        if key not in index:
+            entries = scan_budget.directory_entries(directory)
+            index[key] = index_json(entries).get(key, [])
+        elif not scan_budget.retains_directory_identity(directory):
+            continue
+        for candidate in matching_sidecars(path, [directory], index):
+            if _regular_sidecar(candidate):
+                candidates[candidate] = None
     scan_budget.revalidate_traversed_directories()
     if scan_budget.warnings:
         raise _resource_error(
@@ -149,7 +107,22 @@ def _bids_events_json_candidates_in_directories(
             parse_started=False,
             details={"warnings": list(scan_budget.warnings)},
         )
-    return candidates
+    return list(candidates)
+
+
+def _regular_sidecar(path: Path, *, allow_missing: bool = False) -> bool:
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError as exc:
+        if allow_missing and isinstance(exc, FileNotFoundError):
+            return False
+        raise _resource_error(
+            code="events_json_sidecar_unavailable",
+            message=f"BIDS events sidecar could not be inspected: {path}.",
+            path=path,
+            parse_started=False,
+            details={"os_error": str(exc)},
+        ) from exc
 
 
 def bids_events_json_resource_paths(label_carriers: Iterable[str]) -> list[str]:
@@ -162,9 +135,8 @@ def bids_events_json_resources_by_carrier(
     label_carriers: Iterable[str],
 ) -> dict[str, tuple[str, ...]]:
     """Discover contained existing sidecars once for an admitted scan scope."""
-    from .scan import _ScanBudget  # noqa: PLC0415
-
-    scan_budget = _ScanBudget()
+    scan_budget = scan_walk._ScanBudget()
+    index: JsonSidecarIndex = {}
     result: dict[str, tuple[str, ...]] = {}
     for carrier in label_carriers:
         carrier_path = Path(carrier)
@@ -176,7 +148,7 @@ def bids_events_json_resources_by_carrier(
             if dataset_root is not None
             else None
         )
-        carrier_sidecars: list[str] = []
+        carrier_sidecars: dict[str, None] = {}
         try:
             if root_identity is not None:
                 _canonical_bids_resource_path(
@@ -188,22 +160,11 @@ def bids_events_json_resources_by_carrier(
                 carrier_path,
                 directories,
                 scan_budget=scan_budget,
+                index=index,
             ):
-                try:
-                    candidate_stat = candidate.stat()
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    raise _resource_error(
-                        code="events_json_sidecar_unavailable",
-                        message=(
-                            f"BIDS events sidecar could not be inspected: {candidate}."
-                        ),
-                        path=candidate,
-                        parse_started=False,
-                        details={"os_error": str(exc)},
-                    ) from exc
-                if not stat.S_ISREG(candidate_stat.st_mode):
+                # Recheck after directory validation. A vanished candidate is
+                # tolerated here only if it was present during discovery.
+                if not _regular_sidecar(candidate, allow_missing=True):
                     continue
                 canonical_candidate = (
                     _canonical_bids_resource_path(
@@ -214,78 +175,12 @@ def bids_events_json_resources_by_carrier(
                     if root_identity is not None
                     else candidate.expanduser().resolve(strict=False)
                 )
-                key = str(canonical_candidate)
-                if key in carrier_sidecars:
-                    continue
-                carrier_sidecars.append(key)
+                carrier_sidecars[str(canonical_candidate)] = None
         finally:
             if root_identity is not None:
                 root_identity.close()
         result[str(carrier_path)] = tuple(carrier_sidecars)
     return result
-
-
-def bids_eeg_json_resources_by_recording(
-    bids: dict[str, Any],
-    selected_eeg_files: Iterable[str],
-) -> dict[str, tuple[str, ...]]:
-    """Return indexed inherited EEG JSON sidecars for selected recordings.
-
-    The index has already bounded discovery to the selected BIDS root.  This
-    function only matches that retained catalog against BIDS inheritance and
-    does not walk directories or discover new paths during preview.
-    """
-    root_text = str(bids.get("root") or "").strip()
-    if not root_text:
-        return {}
-    root = Path(root_text)
-    root_key = lexical_path_identity(root)
-    available_by_directory = _index_json(
-        (Path(str(item)) for item in bids.get("json_sidecar_files", []) or []), eeg=True
-    )
-    result: dict[str, tuple[str, ...]] = {}
-    for eeg_file in selected_eeg_files:
-        recording = Path(eeg_file)
-        if not recording.is_relative_to(root):
-            continue
-        directories = _bids_inheritance_directories(recording.parent, root_key)
-        if directories is None:
-            continue
-        entities = _bids_filename_entities(recording.name)
-        candidates: list[str] = []
-        seen: set[str] = set()
-        # Broader sidecars apply before the more specific overrides.
-        for directory in reversed(directories):
-            matching = [
-                (path, required)
-                for path, required in available_by_directory.get(
-                    lexical_path_identity(directory), []
-                )
-                if required.items() <= entities.items()
-                and lexical_path_identity(path) not in seen
-            ]
-            for sidecar, _ in matching:
-                candidates.append(str(sidecar))
-                seen.add(lexical_path_identity(sidecar))
-        result[str(recording)] = tuple(candidates)
-    return result
-
-
-def _bids_inheritance_directories(
-    local_directory: Path,
-    root_key: str,
-) -> list[Path] | None:
-    """Return retained ancestor paths without reopening or resolving them."""
-    directories: list[Path] = []
-    directory = local_directory
-    while True:
-        directories.append(directory)
-        if lexical_path_identity(directory) == root_key:
-            return directories
-        parent = directory.parent
-        if parent == directory:
-            return None
-        directory = parent
 
 
 @dataclass
@@ -386,52 +281,16 @@ class BidsEventsJsonReader:
         return reader
 
     def __post_init__(self) -> None:
-        admitted_total = sum(
-            identity.file_bytes for identity in self.admitted_files.values()
+        _check_admission_budget(
+            {key: item.file_bytes for key, item in self.admitted_files.items()},
+            self.budget.limit_bytes,
         )
-        oversized = [
-            (path, identity.file_bytes)
-            for path, identity in self.admitted_files.items()
-            if identity.file_bytes > self.budget.limit_bytes
-        ]
-        if oversized:
-            path, file_bytes = oversized[0]
-            raise _resource_error(
-                code="events_json_sidecar_too_large",
-                message=(
-                    f"BIDS events sidecar exceeds the {self.budget.limit_bytes}-byte "
-                    f"read limit: {path}."
-                ),
-                path=Path(path),
-                parse_started=False,
-                details={
-                    "admitted_bytes": file_bytes,
-                    "admitted_total_bytes": admitted_total,
-                    "read_limit_bytes": self.budget.limit_bytes,
-                },
-            )
-        if admitted_total > self.budget.limit_bytes:
-            raise _resource_error(
-                code="events_json_read_budget_exceeded",
-                message=(
-                    "BIDS events sidecars exceed the shared workflow read limit of "
-                    f"{self.budget.limit_bytes} bytes."
-                ),
-                parse_started=False,
-                details={
-                    "admitted_total_bytes": admitted_total,
-                    "admitted_path_count": len(self.admitted_files),
-                    "read_limit_bytes": self.budget.limit_bytes,
-                },
-            )
 
     @classmethod
     def from_paths(cls, paths: Iterable[str]) -> BidsEventsJsonReader:
         """Create a bounded standalone reader from current file identities."""
-        admitted: dict[str, _AdmittedFileIdentity] = {}
-        for raw_path in paths:
-            path = Path(raw_path)
-            admitted[_path_key(path)] = _admit_file_identity(path)
+        keys = dict.fromkeys(map(resolved_path_value, paths))
+        admitted = _admit_files(keys)
         return cls(
             admitted_files=admitted,
             canonical_path_aliases=_canonical_path_aliases(admitted),
@@ -446,23 +305,14 @@ class BidsEventsJsonReader:
         candidates_by_carrier: dict[str, tuple[str, ...]] | None = None,
     ) -> BidsEventsJsonReader:
         """Build a reader only from files recorded by authoritative preflight."""
-        expected = {_path_key(Path(path)) for path in paths}
-        admitted_bytes: dict[str, int] = {}
-        diagnostics = preflight.to_diagnostics()
-        file_rows = diagnostics.get("files")
-        if isinstance(file_rows, list):
-            for row in file_rows:
-                if not isinstance(row, dict):
-                    continue
-                raw_path = str(row.get("path") or "").strip()
-                if not raw_path:
-                    continue
-                key = _path_key(Path(raw_path))
-                if key not in expected:
-                    continue
-                file_bytes = row.get("file_bytes")
-                if isinstance(file_bytes, int) and file_bytes >= 0:
-                    admitted_bytes[key] = file_bytes
+        expected = {resolved_path_value(path) for path in paths}
+        admitted_bytes = {
+            key: size
+            for key, row in preflight_file_rows(
+                preflight.to_diagnostics().get("files"), expected
+            )
+            if isinstance(size := row.get("file_bytes"), int) and size >= 0
+        }
         missing = sorted(expected - admitted_bytes.keys())
         if missing:
             raise _resource_error(
@@ -480,26 +330,7 @@ class BidsEventsJsonReader:
                     "read_limit_bytes": BIDS_EVENTS_JSON_READ_BUDGET_BYTES,
                 },
             )
-        admitted: dict[str, _AdmittedFileIdentity] = {}
-        for key, expected_bytes in admitted_bytes.items():
-            path = Path(key)
-            identity = _admit_file_identity(path)
-            if identity.file_bytes != expected_bytes:
-                raise _resource_error(
-                    code="events_json_sidecar_changed_after_admission",
-                    message=(
-                        f"BIDS events sidecar changed after resource admission: {path}."
-                    ),
-                    path=path,
-                    parse_started=False,
-                    details={
-                        "admitted_bytes": expected_bytes,
-                        "observed_bytes": identity.file_bytes,
-                        "bytes_read": 0,
-                        "read_limit_bytes": BIDS_EVENTS_JSON_READ_BUDGET_BYTES,
-                    },
-                )
-            admitted[key] = identity
+        admitted = _admit_files(admitted_bytes)
         candidate_catalog = _normalize_candidate_catalog(
             candidates_by_carrier,
             admitted=set(admitted),
@@ -512,7 +343,7 @@ class BidsEventsJsonReader:
 
     def candidate_paths_for(self, carrier: Path) -> tuple[Path, ...]:
         """Return the admitted inheritance order captured during discovery."""
-        carrier_key = lexical_path_identity(carrier)
+        carrier_key = absolute_path_value(carrier)
         cached = self.candidates_by_carrier.get(carrier_key)
         if cached is not None:
             candidates = tuple(Path(path) for path in cached)
@@ -530,7 +361,7 @@ class BidsEventsJsonReader:
             )
         by_directory: dict[str, list[Path]] = {}
         for candidate in candidates:
-            by_directory.setdefault(lexical_path_identity(candidate.parent), []).append(
+            by_directory.setdefault(absolute_path_value(candidate.parent), []).append(
                 candidate
             )
         for matching in by_directory.values():
@@ -602,6 +433,13 @@ class BidsEventsJsonReader:
         self._verified_cache_keys.add(key)
         if cached is not None:
             return cached
+        payload = self._parse_object(path, encoded, admitted)
+        self._materialized_objects[key] = payload
+        return payload
+
+    def _parse_object(
+        self, path: Path, encoded: bytes, admitted: _AdmittedFileIdentity
+    ) -> dict[str, Any]:
         try:
             payload, _parsed_key = (
                 default_parsed_content_cache().json_value_from_verified_bytes(
@@ -626,7 +464,6 @@ class BidsEventsJsonReader:
                 path=path,
                 parse_started=True,
             )
-        self._materialized_objects[key] = payload
         return payload
 
     def _check_file_stat(
@@ -692,8 +529,8 @@ class BidsEventsJsonReader:
         )
 
     def _path_key(self, path: Path) -> str:
-        lexical = lexical_path_identity(path)
-        return self.canonical_path_aliases.get(lexical) or _path_key(path)
+        lexical = absolute_path_value(path)
+        return self.canonical_path_aliases.get(lexical) or resolved_path_value(path)
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -719,41 +556,6 @@ class BidsEventsJsonReader:
             path=path,
             details={**self.diagnostics(), **dict(details or {})},
         )
-
-
-def _is_bids_eeg_json_sidecar(path: Path) -> bool:
-    name = path.name.casefold()
-    return name == "eeg.json" or name.endswith("_eeg.json")
-
-
-def _bids_filename_entities(name: str) -> dict[str, str]:
-    stem = name
-    lowered = stem.casefold()
-    for extension in (
-        ".fif.gz",
-        ".json",
-        ".tsv",
-        ".fif",
-        ".set",
-        ".edf",
-        ".bdf",
-        ".cnt",
-        ".vhdr",
-        ".eeg",
-    ):
-        if lowered.endswith(extension):
-            stem = stem[: -len(extension)]
-            break
-    if stem.casefold().endswith("_eeg"):
-        stem = stem[: -len("_eeg")]
-    result: dict[str, str] = {}
-    for part in stem.split("_"):
-        if "-" not in part:
-            continue
-        key, value = part.split("-", 1)
-        if key and value:
-            result[key.casefold()] = value
-    return result
 
 
 def _bids_inheritance_scope(path: Path) -> tuple[list[Path], Path | None]:
@@ -840,27 +642,82 @@ def _canonical_bids_resource_path(
     return resolved_path
 
 
-def _admit_file_identity(path: Path) -> _AdmittedFileIdentity:
-    try:
-        with path.open("rb") as handle:
-            file_stat = os.fstat(handle.fileno())
-            if not stat.S_ISREG(file_stat.st_mode):
-                raise _resource_error(
-                    code="events_json_sidecar_unavailable",
-                    message=f"BIDS events sidecar is not a regular file: {path}.",
-                    path=path,
-                    parse_started=False,
-                )
-            file_bytes = max(int(file_stat.st_size), 0)
-            encoded = (
-                handle.read(file_bytes)
-                if file_bytes <= BIDS_EVENTS_JSON_READ_BUDGET_BYTES
-                else b""
+def _check_admission_budget(sizes: dict[str, int], limit: int) -> None:
+    total = sum(sizes.values())
+    for path, size in sizes.items():
+        if size > limit:
+            raise _resource_error(
+                code="events_json_sidecar_too_large",
+                message=(
+                    f"BIDS events sidecar exceeds the {limit}-byte read limit: {path}."
+                ),
+                path=Path(path),
+                parse_started=False,
+                details={
+                    "admitted_bytes": size,
+                    "admitted_total_bytes": total,
+                    "read_limit_bytes": limit,
+                },
             )
-            if (
-                file_bytes <= BIDS_EVENTS_JSON_READ_BUDGET_BYTES
-                and len(encoded) != file_bytes
-            ):
+    if total > limit:
+        raise _resource_error(
+            code="events_json_read_budget_exceeded",
+            message=(
+                "BIDS events sidecars exceed the shared workflow read limit of "
+                f"{limit} bytes."
+            ),
+            parse_started=False,
+            details={
+                "admitted_total_bytes": total,
+                "admitted_path_count": len(sizes),
+                "read_limit_bytes": limit,
+            },
+        )
+
+
+def _checked_size(path: Path, info: os.stat_result, expected: int | None) -> int:
+    if not stat.S_ISREG(info.st_mode):
+        raise _resource_error(
+            code="events_json_sidecar_unavailable",
+            message=f"BIDS events sidecar is not a regular file: {path}.",
+            path=path,
+            parse_started=False,
+        )
+    size = max(int(info.st_size), 0)
+    if expected is not None and size != expected:
+        raise _resource_error(
+            code="events_json_sidecar_changed_after_admission",
+            message=f"BIDS events sidecar changed after resource admission: {path}.",
+            path=path,
+            parse_started=False,
+            details={
+                "admitted_bytes": expected,
+                "observed_bytes": size,
+                "bytes_read": 0,
+                "read_limit_bytes": BIDS_EVENTS_JSON_READ_BUDGET_BYTES,
+            },
+        )
+    return size
+
+
+def _admit_files(
+    expected: Mapping[str, int | None],
+) -> dict[str, _AdmittedFileIdentity]:
+    """Check the entire scope before opening any file, then verify each handle."""
+    sizes: dict[str, int] = {}
+    admitted: dict[str, _AdmittedFileIdentity] = {}
+    try:
+        for key, expected_size in expected.items():
+            path = Path(key)
+            sizes[key] = _checked_size(path, path.stat(), expected_size)
+        _check_admission_budget(sizes, BIDS_EVENTS_JSON_READ_BUDGET_BYTES)
+        for key, size in sizes.items():
+            path = Path(key)
+            with path.open("rb", buffering=0) as handle:
+                _checked_size(path, os.fstat(handle.fileno()), size)
+                encoded = handle.read(size)
+                _checked_size(path, os.fstat(handle.fileno()), size)
+            if len(encoded) != size:
                 raise _resource_error(
                     code="events_json_sidecar_changed_after_admission",
                     message=(
@@ -870,11 +727,14 @@ def _admit_file_identity(path: Path) -> _AdmittedFileIdentity:
                     path=path,
                     parse_started=False,
                     details={
-                        "admitted_bytes": file_bytes,
+                        "admitted_bytes": size,
                         "observed_bytes": len(encoded),
                         "bytes_read": 0,
                     },
                 )
+            admitted[key] = _AdmittedFileIdentity(
+                size, hashlib.sha256(encoded).hexdigest()
+            )
     except OSError as exc:
         raise _resource_error(
             code="events_json_sidecar_unavailable",
@@ -883,22 +743,11 @@ def _admit_file_identity(path: Path) -> _AdmittedFileIdentity:
             parse_started=False,
             details={"os_error": str(exc)},
         ) from exc
-    return _AdmittedFileIdentity(
-        file_bytes=file_bytes,
-        content_sha256=(
-            hashlib.sha256(encoded).hexdigest()
-            if file_bytes <= BIDS_EVENTS_JSON_READ_BUDGET_BYTES
-            else ""
-        ),
-    )
-
-
-def _path_key(path: Path) -> str:
-    return str(path.expanduser().resolve(strict=False))
+    return admitted
 
 
 def _canonical_path_aliases(paths: Iterable[str]) -> dict[str, str]:
-    return {lexical_path_identity(Path(path)): path for path in paths}
+    return {absolute_path_value(Path(path)): path for path in paths}
 
 
 def _normalize_candidate_catalog(
@@ -911,7 +760,7 @@ def _normalize_candidate_catalog(
         normalized = tuple(
             candidate for candidate in candidates if candidate in admitted
         )
-        result[lexical_path_identity(Path(carrier))] = normalized
+        result[absolute_path_value(Path(carrier))] = normalized
     return result
 
 
@@ -932,7 +781,7 @@ def _resource_error(
         **dict(details or {}),
     }
     if path is not None:
-        diagnostics["path"] = _path_key(path)
+        diagnostics["path"] = resolved_path_value(path)
     return PreconditionError(
         message,
         diagnostics={"bids_events_json": diagnostics},

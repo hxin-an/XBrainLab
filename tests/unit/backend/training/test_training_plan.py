@@ -2,6 +2,7 @@ import datetime
 import time
 import weakref
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -9,8 +10,9 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
-from torch import Generator, randperm
+from torch import Generator, randperm  # pyright: ignore[reportPrivateImportUsage]
 
+from scripts.validation.capture_artifacts import publication_io_path
 from tests.unit.backend.training import plan_fixtures
 from tests.unit.backend.training.plan_fixtures import (
     BS,
@@ -19,7 +21,7 @@ from tests.unit.backend.training.plan_fixtures import (
     FakeModel,
     prediction_record,
 )
-from XBrainLab.backend.application.training_history import project_training_history_rows
+from XBrainLab.backend.application.training_history import project_plan_history
 from XBrainLab.backend.exceptions import (
     SaliencyCancellationTimeoutError,
     StaleSaliencyUpdateError,
@@ -49,8 +51,6 @@ from XBrainLab.backend.training.saliency_update import publish_prepared_saliency
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
     TrainingOutcomeState,
-    TrainingRunIdentity,
-    TrainingTerminalOutcome,
 )
 from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import (
@@ -60,7 +60,6 @@ from XBrainLab.backend.training.training_plan import (
     TrainingPlanHolder,
     TrainRecord,
 )
-from XBrainLab.backend.utils import set_seed
 from XBrainLab.backend.utils.seed import get_random_state
 
 epoch_template = plan_fixtures.epoch_template
@@ -86,12 +85,9 @@ def _observe_saliency(before_evaluation):
         yield results
 
 
-def _fail_second_evaluation(error):
-    def fail_second(index):
-        if index == 1:
-            raise error
-
-    return _observe_saliency(fail_second)
+def _artifact_dir(target_path: str | None) -> Path:
+    assert target_path is not None
+    return publication_io_path(Path(target_path).absolute())
 
 
 def _finish_validation(holder, record):
@@ -110,14 +106,21 @@ def _pending_evaluation(holder):
     return record
 
 
-def _gradient_training_manager(base_holder):
-    trainer = Trainer([base_holder])
-    manager = TrainingManager()
-    manager.trainer = trainer
-    old_params = {"_methods": ["Gradient"]}
-    manager.saliency_params = old_params
-    base_holder.saliency_params = old_params
-    return manager, trainer, old_params
+def test_auc_needs_all_four_validation_classes(model_holder, dataset, training_option):
+    training_option.evaluation_option = TrainingEvaluation.VAL_AUC
+    epochs = dataset.get_epoch_data()
+    validation = np.flatnonzero(dataset.val_mask)
+    labels = epochs.get_label_list_by_mask(dataset.val_mask)
+    assert set(labels) == set(range(CLASS_NUM))
+    missing = validation[labels == 3]
+    dataset.val_mask[missing] = False
+    dataset.train_mask[missing] = True
+    with pytest.raises(ValueError, match="validation AUC"):
+        TrainingPlanHolder(model_holder, dataset, training_option, {})
+
+    dataset.val_mask[missing] = True
+    dataset.train_mask[missing] = False
+    assert TrainingPlanHolder(model_holder, dataset, training_option, {}).get_plans()
 
 
 def test_training_manager_installs_each_fold_and_appends_without_losing_previous_runs(
@@ -180,20 +183,24 @@ def test_training_plan_holder_check_data(
     assert all(isinstance(record, TrainRecord) for record in holder.train_record_list)
 
 
-def test_balanced_weighting_is_fold_local_and_does_not_mutate_shared_option(
-    model_holder, dataset, training_option
-):
+@pytest.fixture
+def balanced_holder(model_holder, dataset, training_option):
     class_map = dataset.get_epoch_data().get_label_map()
     training_option.class_weight_mode = ClassWeightMode.BALANCED
     training_option.class_map_fingerprint = class_map_fingerprint(class_map)
-    holder = TrainingPlanHolder(model_holder, dataset, training_option, {})
+    return TrainingPlanHolder(model_holder, dataset, training_option, {})
 
+
+def test_balanced_weighting_is_fold_local_and_does_not_mutate_shared_option(
+    balanced_holder, dataset, training_option
+):
+    class_map = dataset.get_epoch_data().get_label_map()
     labels = dataset.get_epoch_data().get_label_list()[dataset.train_mask]
     expected_counts = [int((labels == index).sum()) for index in sorted(class_map)]
     expected_weights = [
         len(labels) / (len(class_map) * count) for count in expected_counts
     ]
-    record = holder.get_plans()[0]
+    record = balanced_holder.get_plans()[0]
     assert record.class_weighting_resolution["class_counts"] == expected_counts
     assert record.class_weighting_resolution["class_names"] == [
         class_map[index] for index in sorted(class_map)
@@ -250,15 +257,9 @@ def test_off_weighting_preserves_an_unweighted_record_criterion(base_holder):
 
 
 def test_weighted_criterion_moves_with_the_record_and_is_released_to_cpu(
-    model_holder,
-    dataset,
-    training_option,
+    balanced_holder,
 ):
-    class_map = dataset.get_epoch_data().get_label_map()
-    training_option.class_weight_mode = ClassWeightMode.BALANCED
-    training_option.class_map_fingerprint = class_map_fingerprint(class_map)
-    holder = TrainingPlanHolder(model_holder, dataset, training_option, {})
-    record = holder.get_plans()[0]
+    record = balanced_holder.get_plans()[0]
     criterion = record.criterion
     assert criterion.weight is not None
     with (
@@ -266,27 +267,39 @@ def test_weighted_criterion_moves_with_the_record_and_is_released_to_cpu(
         patch.object(criterion, "cpu", wraps=criterion.cpu) as cpu,
     ):
         record.get_training_model("cpu")
-        holder._safe_move_to_cpu(record)
+        balanced_holder._safe_move_to_cpu(record)
     move.assert_called_once_with("cpu")
     cpu.assert_called_once_with()
 
 
-def test_epoch_runner_receives_a_distinct_unweighted_validation_criterion(
-    base_holder,
-):
+@pytest.fixture
+def one_epoch(base_holder):
     record = base_holder.get_plans()[0]
     train, validation, _ = base_holder.get_loader(record)
-    with patch("XBrainLab.backend.training.epoch_runner.EpochRunner.run") as run:
-        base_holder.train_one_epoch(
-            record.model,
-            train,
-            validation,
-            record.optim,
-            record.criterion,
-            record,
-        )
+    return record, partial(
+        base_holder.train_one_epoch,
+        record.model,
+        train,
+        validation,
+        record.optim,
+        record.criterion,
+        record,
+    )
 
-    validation_criterion = run.call_args.kwargs["validation_criterion"]
+
+def test_epoch_runner_receives_a_distinct_unweighted_validation_criterion(one_epoch):
+    record, train_epoch = one_epoch
+    criteria = []
+
+    def observe(module, inputs, output):
+        if isinstance(module, torch.nn.CrossEntropyLoss):
+            criteria.append(module)
+
+    with torch.nn.modules.module.register_module_forward_hook(observe):
+        train_epoch()
+
+    assert criteria[0] is record.criterion
+    validation_criterion = criteria[-1]
     assert validation_criterion is not record.criterion
     assert validation_criterion.weight is None
 
@@ -327,36 +340,47 @@ def test_training_plan_fails_if_epoch_data_becomes_nonfinite_after_configuration
     assert all(not record.is_finished() for record in base_holder.get_plans())
 
 
-def test_explicit_seed_derives_repeat_seeds_before_model_creation(
+def _assert_same_weights(first, second):
+    expected = first.model.state_dict()
+    actual = second.model.state_dict()
+    assert expected.keys() == actual.keys()
+    for name, tensor in expected.items():
+        assert tensor.equal(actual[name]), name
+
+
+@pytest.mark.parametrize("seed, repeats", [(8128, 3), (None, 2)])
+def test_seed_derives_repeat_seeds_before_model_creation(
+    seed,
+    repeats,
     model_holder,
     dataset,
     training_option,
 ):
-    training_option.repeat_num = 3
-    training_option.seed = 8128
+    training_option.repeat_num = repeats
+    training_option.seed = seed
     training_option.validate()
 
     first = TrainingPlanHolder(model_holder, dataset, training_option, {})
     second = TrainingPlanHolder(model_holder, dataset, training_option, {})
 
-    assert [record.seed for record in first.get_plans()] == [8128, 8129, 8130]
-    assert [record.seed for record in second.get_plans()] == [8128, 8129, 8130]
+    base = training_option.seed
+    assert type(base) is int
+    if seed is not None:
+        assert base == seed
+    for holder in (first, second):
+        assert [record.seed for record in holder.get_plans()] == list(
+            range(base, base + repeats)
+        )
     for first_record, second_record in zip(
         first.get_plans(),
         second.get_plans(),
         strict=True,
     ):
-        assert all(
-            first_weight.equal(second_weight)
-            for first_weight, second_weight in zip(
-                first_record.model.state_dict().values(),
-                second_record.model.state_dict().values(),
-                strict=True,
-            )
-        )
+        _assert_same_weights(first_record, second_record)
 
-    training_option.seed = 8129
+    training_option.seed = base + 1
     different = TrainingPlanHolder(model_holder, dataset, training_option, {})
+    _assert_same_weights(first.get_plans()[1], different.get_plans()[0])
     assert any(
         not first_weight.equal(different_weight)
         for first_weight, different_weight in zip(
@@ -396,64 +420,37 @@ def test_explicit_repeat_seed_owns_each_data_loader_rng(seeded_plan):
         assert list(train_loader.sampler) == expected_order
 
 
-def test_each_fresh_repeat_reapplies_seed_before_stochastic_training(seeded_plan):
-    holder = seeded_plan
-    events = []
-    expected_draws = {
-        seed: torch.rand((), generator=Generator().manual_seed(seed)).item()
-        for seed in (8128, 8129)
-    }
+def test_each_fresh_repeat_reapplies_seed_before_stochastic_training(
+    seeded_plan, monkeypatch
+):
+    seeded_plan.option.epoch = 1
+    get_loader = seeded_plan.get_loader
 
-    def apply_seed(*, seed):
-        events.append(("seed", seed))
-        return set_seed(seed=seed)
+    def seeded_loader(record):
+        assert torch.initial_seed() == record.seed
+        return get_loader(record)
 
-    original_get_loader = holder.get_loader
+    draws = []
 
-    def observe_loader_creation(train_record):
-        events.append(("loaders", train_record.repeat, torch.initial_seed()))
-        return original_get_loader(train_record)
+    def random_scale(model, inputs):
+        if model.training:
+            scale = torch.rand(())
+            draws.append(scale.item())
+            return (inputs[0] * scale,)
+        return None
 
-    def observe_training_start(*args):
-        train_record = args[-1]
-        events.append(
-            (
-                "train",
-                train_record.repeat,
-                torch.initial_seed(),
-                torch.rand(()).item(),
-            )
-        )
-        holder.set_interrupt()
-
-    with (
-        patch(
-            "XBrainLab.backend.training.training_plan.set_seed",
-            side_effect=apply_seed,
-        ),
-        patch.object(
-            holder,
-            "get_loader",
-            side_effect=observe_loader_creation,
-        ),
-        patch.object(
-            holder,
-            "train_one_epoch",
-            side_effect=observe_training_start,
-        ),
-    ):
-        for record in reversed(holder.get_plans()):
-            holder.clear_interrupt()
-            holder.train_one_repeat(record)
-
-    assert events == [
-        ("seed", 8129),
-        ("loaders", 1, 8129),
-        ("train", 1, 8129, expected_draws[8129]),
-        ("seed", 8128),
-        ("loaders", 0, 8128),
-        ("train", 0, 8128, expected_draws[8128]),
-    ]
+    monkeypatch.setattr(seeded_plan, "get_loader", seeded_loader)
+    for record in reversed(seeded_plan.get_plans()):
+        draws.clear()
+        torch.manual_seed(0)
+        with record.model.register_forward_pre_hook(random_scale):
+            seeded_plan.train_one_repeat(record)
+        assert record.is_finished()
+        generator = Generator().manual_seed(record.seed)
+        assert draws == [
+            torch.rand((), generator=generator).item()
+            for _ in range(0, seeded_plan.dataset.get_train_len(), BS)
+        ]
 
 
 @pytest.mark.parametrize(
@@ -484,31 +481,6 @@ def test_partial_repeat_cannot_resume_without_optimizer_and_loader_state(
     assert (record.start_timestamp, record.end_timestamp) == timestamps
 
 
-def test_default_training_seed_resolves_one_base_for_all_repeats(
-    model_holder,
-    dataset,
-    training_option,
-):
-    training_option.repeat_num = 2
-
-    with patch(
-        "XBrainLab.backend.training.training_plan.set_seed",
-        wraps=set_seed,
-    ) as apply_seed:
-        holder = TrainingPlanHolder(model_holder, dataset, training_option, {})
-
-    assert type(training_option.seed) is int
-    assert len(holder.get_plans()) == 2
-    assert [record.seed for record in holder.get_plans()] == [
-        training_option.seed,
-        training_option.seed + 1,
-    ]
-    assert [item.kwargs["seed"] for item in apply_seed.call_args_list] == [
-        training_option.seed,
-        training_option.seed + 1,
-    ]
-
-
 def test_training_plan_holder_get_loader(base_holder):
     train, validation, test = base_holder.get_loader(base_holder.get_plans()[0])
     dataset = base_holder.dataset
@@ -528,10 +500,8 @@ def test_training_plan_holder_get_loader(base_holder):
     torch.testing.assert_close(next(iter(test)), next(iter(validation)))
 
 
-@pytest.mark.parametrize("change", ["weights", "early_stopping"])
-def test_saliency_identity_tracks_training_settings_separately_from_weights(
-    base_holder, change
-):
+@pytest.fixture
+def saliency_identity(base_holder):
     record = base_holder.get_plans()[0]
     record.best_val_loss_model = record.model.state_dict()
 
@@ -540,11 +510,21 @@ def test_saliency_identity_tracks_training_settings_separately_from_weights(
             record, evaluation_split="test"
         )
 
+    return record, identity
+
+
+@pytest.mark.parametrize("change", ["weights", "early_stopping", "seed"])
+def test_saliency_identity_tracks_training_settings_separately_from_weights(
+    base_holder, saliency_identity, change
+):
+    record, identity = saliency_identity
     baseline = identity()
     unchanged = identity()
     assert unchanged == baseline
     assert unchanged.fingerprint == baseline.fingerprint
-    if change == "weights":
+    if change == "seed":
+        record.seed += 1
+    elif change == "weights":
         resolved = record.class_weighting["resolved"]
         resolved["weights"] = [2.0] * len(resolved["class_order"])
     else:
@@ -557,89 +537,52 @@ def test_saliency_identity_tracks_training_settings_separately_from_weights(
     assert changed.model_fingerprint == baseline.model_fingerprint
 
 
-def test_saliency_rejects_holder_identity_different_from_captured_run(base_holder):
-    record = base_holder.get_plans()[0]
-    record.best_val_loss_model = record.model.state_dict()
-    baseline = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    original_provider = base_holder.model_holder.provider
-    original_revision = base_holder.model_holder.source_revision
-    base_holder.model_holder.provider = "legacy-braindecode"
-    base_holder.model_holder.source_revision = "braindecode==1.6.1+xbrainlab-reviewed"
-
-    with pytest.raises(ValueError, match="no longer matches"):
-        base_holder.build_saliency_producer_identity(
-            record,
-            evaluation_split="test",
-        )
-
-    base_holder.model_holder.provider = original_provider
-    base_holder.model_holder.source_revision = original_revision
-    assert baseline.model_fingerprint
-
-
-def test_saliency_producer_identity_separates_dataset_split_run_and_model(
-    base_holder,
+def test_saliency_rejects_holder_identity_different_from_captured_run(
+    base_holder, saliency_identity, monkeypatch
 ):
-    record = base_holder.get_plans()[0]
-    record.best_val_loss_model = record.model.state_dict()
-    epoch_data = base_holder.dataset.get_epoch_data()
-    baseline = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
+    _, identity = saliency_identity
+    assert identity().model_fingerprint
+    holder = base_holder.model_holder
+    monkeypatch.setattr(holder, "provider", "legacy-braindecode")
+    monkeypatch.setattr(
+        holder, "source_revision", "braindecode==1.6.1+xbrainlab-reviewed"
+    )
+    with pytest.raises(ValueError, match="no longer matches"):
+        identity()
+
+
+@pytest.mark.parametrize("change", ["data", "split"])
+def test_saliency_identity_separates_dataset_and_split(
+    base_holder, saliency_identity, change
+):
+    _, identity = saliency_identity
+    baseline = identity()
+    dataset = base_holder.dataset
+    if change == "data":
+        dataset.get_epoch_data().data.flat[-1] += 1.0
+    else:
+        dataset.test_mask[0] = not dataset.test_mask[0]
+    changed = identity()
+    assert (changed.dataset_fingerprint != baseline.dataset_fingerprint) == (
+        change == "data"
+    )
+    assert (changed.split_fingerprint != baseline.split_fingerprint) == (
+        change == "split"
     )
 
-    original_value = float(epoch_data.data.flat[-1])
-    epoch_data.data.flat[-1] = original_value + 1.0
-    dataset_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    epoch_data.data.flat[-1] = original_value
 
-    original_test_mask = base_holder.dataset.test_mask.copy()
-    base_holder.dataset.test_mask[0] = not base_holder.dataset.test_mask[0]
-    split_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    base_holder.dataset.test_mask = original_test_mask
-
-    original_seed = record.seed
-    record.seed = original_seed + 1
-    run_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    record.seed = original_seed
-
-    with torch.no_grad():
-        original_weight = record.model.fc.weight.flatten()[0].item()
-        record.model.fc.weight.flatten()[0] = original_weight + 1.0
-    model_state_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    with torch.no_grad():
-        record.model.fc.weight.flatten()[0] = original_weight
-
-    original_model_holder = base_holder.model_holder
-    base_holder.model_holder = ModelHolder(FakeModel, {"variant": 1})
-    model_changed = base_holder.build_saliency_producer_identity(
-        record,
-        evaluation_split="test",
-    )
-    base_holder.model_holder = original_model_holder
-
-    assert dataset_changed.dataset_fingerprint != baseline.dataset_fingerprint
-    assert dataset_changed.split_fingerprint == baseline.split_fingerprint
-    assert split_changed.dataset_fingerprint == baseline.dataset_fingerprint
-    assert split_changed.split_fingerprint != baseline.split_fingerprint
-    assert run_changed.run_fingerprint != baseline.run_fingerprint
-    assert model_state_changed.model_fingerprint != baseline.model_fingerprint
-    assert model_changed.model_fingerprint != baseline.model_fingerprint
+@pytest.mark.parametrize("change", ["state", "variant"])
+def test_saliency_identity_tracks_model_state_and_variant(
+    base_holder, saliency_identity, change
+):
+    record, identity = saliency_identity
+    baseline = identity()
+    if change == "state":
+        with torch.no_grad():
+            record.model.fc.weight.flatten()[0] += 1.0
+    else:
+        base_holder.model_holder = ModelHolder(FakeModel, {"variant": 1})
+    assert identity().model_fingerprint != baseline.model_fingerprint
 
 
 @pytest.mark.parametrize(
@@ -710,19 +653,17 @@ def test_unavailable_final_evaluation_saves_progress_without_predictions(
         base_holder.dataset.val_mask[:] = False
         base_holder.dataset.test_mask[:] = False
 
+    def unavailable(*args, **kwargs):
+        pytest.fail("evaluation attempted with no selected model or held-out data")
+
     with (
-        patch.object(Evaluator, "evaluate") as evaluate,
-        patch.object(
-            record, "export_checkpoint", wraps=record.export_checkpoint
-        ) as export,
+        patch.object(Evaluator, "evaluate", unavailable),
         pytest.raises(FinalEvaluationUnavailableError, match=reason),
     ):
         base_holder.train_one_repeat(record)
-    evaluate.assert_not_called()
-    export.assert_called_once_with()
     assert record.eval_record is None
-    assert (Path(record.target_path) / "record").is_file()
-    assert not list(Path(record.target_path).glob("eval*"))
+    assert (_artifact_dir(record.target_path) / "record").is_file()
+    assert not list(_artifact_dir(record.target_path).glob("eval*"))
 
 
 def test_training_plan_records_unavailable_final_evaluation_as_failure(base_holder):
@@ -733,7 +674,7 @@ def test_training_plan_records_unavailable_final_evaluation_as_failure(base_hold
     base_holder.dataset.test_mask[:] = False
 
     base_holder.train()
-    assert (Path(record.target_path) / "record").is_file()
+    assert (_artifact_dir(record.target_path) / "record").is_file()
 
     assert base_holder.error == (
         "Final evaluation unavailable: no validation or test split is configured."
@@ -770,8 +711,8 @@ def test_training_plan_ids_do_not_collide_within_one_second(
     first_target = first.get_plans()[0].target_path
     second_target = second.get_plans()[0].target_path
     assert first_target is not None and second_target is not None
-    first_path = Path(first_target)
-    second_path = Path(second_target)
+    first_path = _artifact_dir(first_target)
+    second_path = _artifact_dir(second_target)
     assert first_path.is_dir()
     assert second_path.is_dir()
     assert first_path != second_path
@@ -780,9 +721,8 @@ def test_training_plan_ids_do_not_collide_within_one_second(
     assert second_path.parent.name == f"FakeModel_{second.plan_id}"
 
 
-def test_validation_releases_the_last_training_batch_and_graph(base_holder):
-    record = base_holder.get_plans()[0]
-    train, validation, _ = base_holder.get_loader(record)
+def test_validation_releases_the_last_training_batch_and_graph(one_epoch):
+    record, train_epoch = one_epoch
     last_batch = []
     observed = []
 
@@ -795,84 +735,67 @@ def test_validation_releases_the_last_training_batch_and_graph(base_holder):
             )
 
     with record.model.register_forward_hook(inspect_batch):
-        base_holder.train_one_epoch(
-            record.model, train, validation, record.optim, record.criterion, record
-        )
+        train_epoch()
     assert observed and all(observed)
 
 
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("interrupt", [True, False])
-def test_training_plan_holder_one_epoch(base_holder, interrupt):
-    record = base_holder.train_record_list[0]
-    train_loader, val_loader, _ = base_holder.get_loader(record)
+def test_training_plan_holder_one_epoch(base_holder, one_epoch, interrupt):
+    record, train_epoch = one_epoch
     model = record.model
     initial = model.fc.weight.detach().clone()
+    output = _artifact_dir(record.target_path)
+    if interrupt:
+        base_holder.set_interrupt()
+    start = time.monotonic()
+    train_epoch()
+    elapsed = time.monotonic() - start
+    assert not (output / "record").exists()
+    assert not list(output.glob("Epoch-*-model"))
+    if interrupt:
+        assert record.get_epoch() == 0
+        assert all(not values for values in record.train.values())
+        assert all(not values for values in record.val.values())
+        assert initial.equal(model.fc.weight)
+        return
 
-    def train_epoch():
-        base_holder.train_one_epoch(
-            model, train_loader, val_loader, record.optim, record.criterion, record
-        )
-
-    with patch.object(
-        record, "export_checkpoint", wraps=record.export_checkpoint
-    ) as export:
-        if interrupt:
-            base_holder.set_interrupt()
-            train_epoch()
-            assert record.get_epoch() == 0
-            assert all(not values for values in record.train.values())
-            assert all(not values for values in record.val.values())
-            assert initial.equal(model.fc.weight)
-            export.assert_not_called()
-            return
-
-        start = time.monotonic()
-        train_epoch()
-        elapsed = time.monotonic() - start
-        assert record.get_epoch() == 1
-        assert not initial.equal(model.fc.weight)
-        assert record.train["lr"] == [0.01]
-        assert 0 <= record.train["time"][0] <= elapsed + 0.1
-        assert record.train[RecordKey.LOSS][0] > 0
-        assert record.val[RecordKey.LOSS][0] > 0
-        assert record.best_record["best_val_loss"] == record.val[RecordKey.LOSS][0]
-        export.assert_not_called()
-
-        train_epoch()
-        assert record.get_epoch() == 2
-        assert len(record.val[RecordKey.LOSS]) == 2
-        export.assert_called_once()
-        state = torch.load(
-            Path(record.target_path) / "Epoch-2-model",
-            weights_only=True,
-            map_location="cpu",
-        )
-        torch.testing.assert_close(state, model.state_dict())
+    assert record.get_epoch() == 1
+    assert not initial.equal(model.fc.weight)
+    assert record.train["lr"] == [0.01]
+    assert 0 <= record.train["time"][0] <= elapsed + 0.1
+    assert record.train[RecordKey.LOSS][0] > 0
+    assert record.val[RecordKey.LOSS][0] > 0
+    assert record.best_record["best_val_loss"] == record.val[RecordKey.LOSS][0]
+    train_epoch()
+    assert record.get_epoch() == 2
+    assert len(record.val[RecordKey.LOSS]) == 2
+    assert list(output.glob("Epoch-*-model")) == [output / "Epoch-2-model"]
+    state = torch.load(
+        output / "Epoch-2-model",
+        weights_only=True,
+        map_location="cpu",
+    )
+    torch.testing.assert_close(state, model.state_dict())
 
 
 @pytest.mark.timeout(10)
-def test_training_plan_holder_train_one_repeat(base_holder):
-    train_record = base_holder.train_record_list[0]
+def test_interrupt_during_first_batch_exports_unfinished_repeat(base_holder):
+    record = base_holder.train_record_list[0]
+    steps = []
 
-    def set_interrupt(*args, **kwargs):
+    def interrupt_after_update(optimizer, args, kwargs):
+        steps.append(record.epoch)
         base_holder.set_interrupt()
 
-    with (
-        patch.object(
-            base_holder, "train_one_epoch", side_effect=set_interrupt
-        ) as train_one_epoch_mock,
-        patch.object(
-            train_record, "export_checkpoint", wraps=train_record.export_checkpoint
-        ) as export_checkpoint_mock,
-    ):
-        base_holder.train_one_repeat(train_record)
+    with record.optim.register_step_post_hook(interrupt_after_update):
+        base_holder.train_one_repeat(record)
 
-        train_one_epoch_mock.assert_called_once()
-        export_checkpoint_mock.assert_called_once()
-        assert (Path(train_record.target_path) / "record").is_file()
-        assert train_record.get_epoch() == 0
-        assert train_record.eval_record is None
+    assert steps == [0]
+    assert (_artifact_dir(record.target_path) / "record").is_file()
+    assert (_artifact_dir(record.target_path) / "Epoch-0-model").is_file()
+    assert record.get_epoch() == 0
+    assert record.eval_record is None
 
 
 @pytest.mark.timeout(15)
@@ -1028,13 +951,13 @@ def test_stop_does_not_start_or_export_later_repeats(
     assert first.start_timestamp is not None
     assert first.end_timestamp is not None
     assert first.target_path is not None
-    assert (Path(first.target_path) / "record").is_file()
+    assert (_artifact_dir(first.target_path) / "record").is_file()
     for record in pending:
         assert record.epoch == 0
         assert record.start_timestamp is None
         assert record.end_timestamp is None
         assert record.target_path is not None
-        assert list(Path(record.target_path).iterdir()) == []
+        assert list(_artifact_dir(record.target_path).iterdir()) == []
 
 
 @pytest.mark.parametrize("configured", [False, True], ids=["default", "configured"])
@@ -1043,20 +966,23 @@ def test_train_one_repeat_keeps_saliency_out_of_training_thread(
 ):
     base_holder.option.evaluation_option = TrainingEvaluation.LAST_EPOCH
     if configured:
-        prepared = base_holder.prepare_saliency_update(
+        selection = base_holder.prepare_saliency_update_plan(
             {
                 "SmoothGrad": {"nt_samples": 1},
                 "SmoothGrad_Squared": {"nt_samples": 1},
                 "VarGrad": {"nt_samples": 1},
             }
         )
+        prepared = base_holder.compute_saliency_update(selection)
         publish_prepared_saliency_updates([prepared])
     record = _pending_evaluation(base_holder)
     record.eval_record = None
 
-    with patch.object(attribution, "evaluate_with_saliency") as saliency:
+    def unexpected_saliency(*args, **kwargs):
+        pytest.fail("training thread attempted saliency")
+
+    with patch.object(attribution, "evaluate_with_saliency", unexpected_saliency):
         base_holder.train_one_repeat(record)
-    saliency.assert_not_called()
     assert list(record.evaluation_records) == ["training", "validation", "test"]
     evaluation = record.get_eval_record()
     assert evaluation is not None and evaluation is record.evaluation_records["test"]
@@ -1106,7 +1032,8 @@ def test_safe_move_to_cpu_releases_model_and_optimizer_gpu_state(base_holder):
 def test_prepared_update_cannot_cross_trainers_at_identical_generation(base_holder):
     first = Trainer([base_holder])
     previous = base_holder.saliency_params
-    update = base_holder.prepare_saliency_update({"Gradient": {}})
+    selection = base_holder.prepare_saliency_update_plan({"Gradient": {}})
+    update = base_holder.compute_saliency_update(selection)
     replacement = Trainer([base_holder])
     assert replacement.get_state_generation() == first.get_state_generation()
 
@@ -1118,13 +1045,14 @@ def test_prepared_update_cannot_cross_trainers_at_identical_generation(base_hold
 
 def test_saliency_update_recomputes_finished_metric_only_record(base_holder):
     (record,), (original,) = _mark_finished_records(base_holder, 1)
-    prepared = base_holder.prepare_saliency_update(
+    selection = base_holder.prepare_saliency_update_plan(
         {
             "SmoothGrad": {"nt_samples": 2},
             "SmoothGrad_Squared": {"nt_samples": 2},
             "VarGrad": {"nt_samples": 2},
         }
     )
+    prepared = base_holder.compute_saliency_update(selection)
     assert record.eval_record is original
     publish_prepared_saliency_updates([prepared])
     result = record.eval_record
@@ -1150,9 +1078,10 @@ def test_saliency_uses_validation_when_test_split_misses_a_model_class(
             np.array([0, 1]), np.array([[0.8, 0.2], [0.3, 0.7]]), split="validation"
         ),
     }
-    update = base_holder.prepare_saliency_update(
+    selection = base_holder.prepare_saliency_update_plan(
         {"_methods": ["Gradient"]}, records=[record]
     )
+    update = base_holder.compute_saliency_update(selection)
     prepared = update.eval_records[0][2]
     assert prepared.evaluation_split == "validation"
     assert len(prepared.label) == base_holder.dataset.get_val_len()
@@ -1162,9 +1091,10 @@ def test_saliency_uses_validation_when_test_split_misses_a_model_class(
     assert record.evaluation_records["validation"] is prepared
     assert record.get_saliency_eval_record() is prepared
 
-    next_update = base_holder.prepare_saliency_update(
+    selection = base_holder.prepare_saliency_update_plan(
         {"_methods": ["Gradient * Input"]}, records=[record]
     )
+    next_update = base_holder.compute_saliency_update(selection)
     combined = next_update.eval_records[0][2]
     assert set(combined.gradient_input) == set(range(CLASS_NUM))
     for key, values in prepared.gradient.items():
@@ -1197,60 +1127,23 @@ def test_saliency_marks_a_fold_unavailable_when_every_evaluation_split_lacks_cla
 
 
 def test_saliency_update_binds_epoch_identity_before_publication(base_holder):
-    record = base_holder.get_plans()[0]
-    _finish_validation(base_holder, record)
-    record.eval_record = prediction_record(
-        np.array([0]), np.array([[1.0, 0.0, 0.0, 0.0]])
+    (record,), (original,) = _mark_finished_records(base_holder, 1)
+    selection = base_holder.prepare_saliency_update_plan(
+        {"_methods": ["Gradient"]}, records=[record]
     )
-    prepared = EvalRecord(
-        np.arange(CLASS_NUM),
-        np.eye(CLASS_NUM),
-        {
-            class_index: np.ones((1, 1, CLASS_NUM), dtype=np.float32)
-            * (class_index + 1)
-            for class_index in range(CLASS_NUM)
-        },
-        {},
-        {},
-        {},
-        {},
+    update = base_holder.compute_saliency_update(selection)
+    prepared = update.eval_records[0][2]
+
+    assert record.eval_record is original
+    dataset = base_holder.dataset
+    np.testing.assert_array_equal(
+        prepared.label, dataset.get_epoch_data().get_label_list()[dataset.test_mask]
     )
-
-    with patch.object(attribution, "evaluate_with_saliency", return_value=prepared):
-        plan = base_holder.prepare_saliency_update_plan(
-            {"_methods": ["Gradient"]},
-            records=[record],
-        )
-        update = base_holder.compute_saliency_update(plan)
-
-    assert update.eval_records[0][2] is prepared
+    assert set(prepared.gradient) == set(range(CLASS_NUM))
     assert prepared.saliency_context is not None
     assert prepared.saliency_context_status == "verified"
     assert prepared.saliency_context.channel_names == ("C1",)
     assert prepared.saliency_context.epoch_sample_count == CLASS_NUM
-
-
-@contextmanager
-def _post_training_job(
-    manager, trainer, records, *, state=TrainingOutcomeState.COMPLETED, release=None
-):
-    """Keep the same trainer outcome visible until the worker has finished."""
-    run = TrainingRunIdentity(trainer_id="trainer-under-test", run_id=1)
-    target = PostTrainingSaliencyTarget(run=run, finished_runs_after=len(records))
-    outcome = TrainingTerminalOutcome(state=state, run=run)
-    params = {
-        "_profile": "recommended",
-        "_methods": ["Gradient", "Gradient * Input"],
-    }
-    with patch.object(trainer, "get_terminal_outcome", return_value=outcome):
-        try:
-            with post_training_saliency_target(target):
-                manager.set_saliency_params(params)
-            yield params
-        finally:
-            if release is not None:
-                release.set()
-                assert manager.wait_for_saliency_job(timeout=2.0)
 
 
 def _mark_finished_records(base_holder, count: int, split="test"):
@@ -1264,99 +1157,121 @@ def _mark_finished_records(base_holder, count: int, split="test"):
     return records, [record.eval_record for record in records]
 
 
-def test_post_training_saliency_computes_all_finished_records_off_thread(
-    base_holder,
-):
-    records, old_eval_records = _mark_finished_records(base_holder, 2)
-    manager, trainer, _old_params = _gradient_training_manager(base_holder)
-    compute_started = Event()
-    release_compute = Event()
+class _SaliencyRun:
+    """A real run with existing predictions that must survive any cancelled update."""
+
+    def __init__(self, holder, count=1):
+        self.holder = holder
+        self.records, self.previous = _mark_finished_records(holder, count)
+        self.trainer = Trainer([holder])
+        self.manager = TrainingManager()
+        self.manager.trainer = self.trainer
+        self.original = {"_methods": ["Gradient"]}
+        self.manager.saliency_params = holder.saliency_params = self.original
+        self.started = Event()
+        self.release = Event()
+
+    def block_evaluation(self):
+        self.started.set()
+        assert self.release.wait(timeout=2.0)
+
+    def assert_unchanged(self):
+        assert self.manager.saliency_params is self.original
+        assert self.holder.saliency_params is self.original
+        for record, result in zip(self.records, self.previous, strict=True):
+            assert record.eval_record is result
+
+    @contextmanager
+    def schedule(self, state=TrainingOutcomeState.COMPLETED):
+        if state is TrainingOutcomeState.COMPLETED:
+            # The fixture has already evaluated this holder.
+            self.trainer.current_idx = 1
+            self.trainer.run()
+        elif state is TrainingOutcomeState.CANCELLED:
+            self.trainer.set_interrupt()
+            self.trainer.job()
+        else:
+            self.holder.dataset.get_epoch_data().data[0, 0, 0] = np.nan
+            self.trainer.run()
+        outcome = self.trainer.get_terminal_outcome()
+        assert outcome.state is state and outcome.run is not None
+        target = PostTrainingSaliencyTarget(
+            run=outcome.run, finished_runs_after=len(self.records)
+        )
+        params = {
+            "_profile": "recommended",
+            "_methods": ["Gradient", "Gradient * Input"],
+        }
+        try:
+            with post_training_saliency_target(target):
+                schedule = self.manager.set_saliency_params(params)
+            assert schedule is not None and schedule.scheduled == outcome.successful
+            yield params
+        finally:
+            self.release.set()
+            assert self.manager.wait_for_saliency_job(timeout=2.0)
+
+
+def test_post_training_saliency_computes_all_finished_records_off_thread(base_holder):
+    run = _SaliencyRun(base_holder, count=2)
+    observed = []
 
     def block_evaluation(_index):
-        compute_started.set()
-        assert release_compute.wait(timeout=2.0)
+        observed.append([record.eval_record for record in run.records])
+        run.block_evaluation()
 
-    with (
-        patch.object(
-            base_holder, "get_eval_pair", wraps=base_holder.get_eval_pair
-        ) as get_eval_pair,
-        _observe_saliency(block_evaluation) as prepared,
-        _post_training_job(
-            manager, trainer, records, release=release_compute
-        ) as params,
-    ):
-        assert compute_started.wait(timeout=2.0)
-        assert records[0].eval_record is old_eval_records[0]
-        assert records[1].eval_record is old_eval_records[1]
+    with _observe_saliency(block_evaluation) as prepared, run.schedule() as params:
+        assert run.started.wait(timeout=2.0)
+        run.assert_unchanged()
 
-    assert [args.args[0] for args in get_eval_pair.call_args_list] == records
-    assert [record.eval_record for record in records] == prepared
-    assert manager.saliency_params == params
+    assert observed == [run.previous, run.previous]
+    for record, result in zip(run.records, prepared, strict=True):
+        assert record.eval_record is result
+        assert result.saliency_context is not None
+        assert result.saliency_context.producer_identity == (
+            base_holder.build_saliency_producer_identity(
+                record, evaluation_split="test"
+            )
+        )
+    assert run.manager.saliency_params == params
 
 
 def test_post_training_saliency_append_race_discards_prepared_result(base_holder):
-    records, old_eval_records = _mark_finished_records(base_holder, 2)
-    manager, trainer, old_params = _gradient_training_manager(base_holder)
-
-    def race_with_append(_index):
-        trainer.add_training_plan_holders([])
-
-    with (
-        _observe_saliency(race_with_append),
-        _post_training_job(manager, trainer, records),
-    ):
-        assert manager.wait_for_saliency_job(timeout=2.0)
-
-    assert [record.eval_record for record in records] == old_eval_records
-    assert manager.saliency_params is old_params
-    assert base_holder.saliency_params is old_params
-    assert (
-        manager.get_post_training_saliency_status().phase
-        is PostTrainingSaliencyPhase.CANCELLED
+    run = _SaliencyRun(base_holder, count=2)
+    pending = TrainingPlanHolder(
+        base_holder.model_holder, base_holder.dataset, base_holder.option, {}
     )
+
+    def race_with_append(index):
+        if index == 0:
+            run.trainer.add_training_plan_holders([pending])
+
+    with _observe_saliency(race_with_append), run.schedule():
+        assert run.manager.wait_for_saliency_job(timeout=2.0)
+
+    assert run.trainer.get_training_plan_holders() == [base_holder, pending]
+    run.assert_unchanged()
+    status = run.manager.get_post_training_saliency_status()
+    assert status.phase is PostTrainingSaliencyPhase.CANCELLED
 
 
 @pytest.mark.parametrize(
-    "state",
-    [TrainingOutcomeState.FAILED, TrainingOutcomeState.CANCELLED],
+    "state", [TrainingOutcomeState.FAILED, TrainingOutcomeState.CANCELLED]
 )
 def test_post_training_saliency_never_schedules_non_completed_run(base_holder, state):
-    records, old_eval_records = _mark_finished_records(base_holder, 1)
-    manager, trainer, old_params = _gradient_training_manager(base_holder)
-
+    run = _SaliencyRun(base_holder)
     with (
         patch.object(attribution, "evaluate_with_saliency") as evaluate,
-        _post_training_job(manager, trainer, records, state=state),
+        run.schedule(state),
     ):
-        assert manager.wait_for_saliency_job(timeout=0.1)
-
+        assert run.manager.wait_for_saliency_job(timeout=0.1)
     evaluate.assert_not_called()
-    assert manager.saliency_params is old_params
-    assert base_holder.get_plans()[0].eval_record is old_eval_records[0]
-
-
-def test_post_training_saliency_publishes_multiple_records_atomically(base_holder):
-    records, old_eval_records = _mark_finished_records(base_holder, 2)
-    manager, trainer, _old_params = _gradient_training_manager(base_holder)
-    observed = []
-
-    def observe_records(_index):
-        observed.append([record.eval_record for record in records])
-
-    with (
-        _observe_saliency(observe_records) as prepared,
-        _post_training_job(manager, trainer, records),
-    ):
-        assert manager.wait_for_saliency_job(timeout=2.0)
-
-    assert observed == [old_eval_records, old_eval_records]
-    assert [record.eval_record for record in records] == prepared
+    run.assert_unchanged()
+    assert base_holder.get_plans()[0].eval_record is run.previous[0]
 
 
 def test_post_training_saliency_oom_preserves_existing_record_state(base_holder):
-    records, old_eval_records = _mark_finished_records(base_holder, 1)
-    manager, trainer, old_params = _gradient_training_manager(base_holder)
-
+    run = _SaliencyRun(base_holder)
     with (
         patch.object(
             attribution,
@@ -1364,128 +1279,51 @@ def test_post_training_saliency_oom_preserves_existing_record_state(base_holder)
             side_effect=torch.cuda.OutOfMemoryError("private allocation details"),
         ),
         patch("XBrainLab.backend.training.manager.release_cuda_cache") as release_cache,
-        _post_training_job(manager, trainer, records),
+        run.schedule(),
     ):
-        assert manager.wait_for_saliency_job(timeout=2.0)
+        assert run.manager.wait_for_saliency_job(timeout=2.0)
 
-    status = manager.get_post_training_saliency_status()
+    status = run.manager.get_post_training_saliency_status()
     assert status.phase is PostTrainingSaliencyPhase.FAILED
     assert status.error_code == "cuda_oom"
     assert "private allocation details" not in (status.message or "")
-    assert records[0].eval_record is old_eval_records[0]
-    assert manager.saliency_params is old_params
-    assert base_holder.saliency_params is old_params
+    run.assert_unchanged()
     release_cache.assert_called_once()
 
 
-def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(
-    base_holder,
-):
-    records, old_eval_records = _mark_finished_records(base_holder, 1)
-    manager, trainer, old_params = _gradient_training_manager(base_holder)
-    compute_started = Event()
-    release_compute = Event()
+def test_noncooperative_saliency_cancel_is_bounded_and_never_publishes(base_holder):
+    run = _SaliencyRun(base_holder)
 
     def noncooperative_evaluate(*_args, **_kwargs):
-        compute_started.set()
-        assert release_compute.wait(timeout=2.0)
+        run.block_evaluation()
         return prediction_record(np.arange(CLASS_NUM), np.eye(CLASS_NUM), split="test")
 
     with (
-        patch.object(
-            attribution,
-            "evaluate_with_saliency",
-            side_effect=noncooperative_evaluate,
-        ),
+        patch.object(attribution, "evaluate_with_saliency", noncooperative_evaluate),
         patch(
-            "XBrainLab.backend.training.manager."
-            "_POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS",
+            "XBrainLab.backend.training.manager._POST_TRAINING_SALIENCY_CANCEL_WAIT_SECONDS",
             0.01,
         ),
-        _post_training_job(manager, trainer, records, release=release_compute),
+        run.schedule(),
     ):
-        assert compute_started.wait(timeout=2.0)
-
+        assert run.started.wait(timeout=2.0)
         started = time.monotonic()
         with pytest.raises(SaliencyCancellationTimeoutError):
-            manager.clean_trainer(force_update=True)
+            run.manager.clean_trainer(force_update=True)
         assert time.monotonic() - started < 0.5
+        assert run.manager.trainer is run.trainer
+        run.assert_unchanged()
+        status = run.manager.get_post_training_saliency_status()
+        assert status.phase is PostTrainingSaliencyPhase.CANCELLED
 
-        assert manager.trainer is trainer
-        assert records[0].eval_record is old_eval_records[0]
-        assert manager.saliency_params is old_params
-        assert (
-            manager.get_post_training_saliency_status().phase
-            is PostTrainingSaliencyPhase.CANCELLED
-        )
-
-    assert records[0].eval_record is old_eval_records[0]
-    assert manager.saliency_params is old_params
+    run.assert_unchanged()
 
 
-def test_saliency_update_atomically_recomputes_multiple_finished_records(
-    base_holder,
-):
-    records, old_eval_records = _mark_finished_records(base_holder, 2)
-    old_params = {"Gradient": {}}
-    base_holder.saliency_params = old_params
-    trainer = Trainer([base_holder])
-    observed_tokens = []
-
-    def observe_before_commit(_index):
-        observed_tokens.append(trainer.get_state_snapshot_token())
-        assert base_holder.saliency_params is old_params
-        assert [record.eval_record for record in records] == old_eval_records
-
-    generation_before = trainer.get_state_generation()
-    params = {"SmoothGrad": {"nt_samples": 1}}
-    with (
-        _observe_saliency(observe_before_commit) as new_eval_records,
-        patch(
-            "XBrainLab.backend.training.training_plan.fingerprint_saliency_epoch_data",
-            wraps=fingerprint_saliency_epoch_data,
-        ) as hash_epoch_data,
-    ):
-        prepared = base_holder.prepare_saliency_update(params)
-        publish_prepared_saliency_updates([prepared])
-
-    assert hash_epoch_data.call_count == 1
-    assert all(token.stable for token in observed_tokens)
-    assert trainer.get_state_generation() == generation_before + 2
-    assert base_holder.saliency_params == params
-    assert [record.eval_record for record in records] == new_eval_records
-    assert [record.evaluation_split for record in new_eval_records] == [
-        "test",
-        "test",
-    ]
-    for eval_record in new_eval_records:
-        assert eval_record.saliency_context is not None
-        producer_identity = eval_record.saliency_context.producer_identity
-        assert producer_identity is not None
-        assert producer_identity.dataset_fingerprint
-        assert producer_identity.split_fingerprint
-        assert producer_identity.run_fingerprint
-        assert producer_identity.model_fingerprint
-
-
-def test_saliency_update_second_record_failure_preserves_previous_state(
-    base_holder,
-):
-    records, old_eval_records = _mark_finished_records(base_holder, 2)
-    old_params = {"Gradient": {}}
-    base_holder.saliency_params = old_params
-
-    with (
-        _fail_second_evaluation(RuntimeError("second record failed")),
-        pytest.raises(RuntimeError, match="second record failed"),
-    ):
-        prepared = base_holder.prepare_saliency_update(
-            {"SmoothGrad": {"nt_samples": 1}}
-        )
-        publish_prepared_saliency_updates([prepared])
-
-    assert base_holder.saliency_params is old_params
-    assert [record.eval_record for record in records] == old_eval_records
+def _count_epoch_hashes():
+    return patch(
+        "XBrainLab.backend.training.training_plan.fingerprint_saliency_epoch_data",
+        wraps=fingerprint_saliency_epoch_data,
+    )
 
 
 def test_direct_update_never_publishes_only_the_covered_repeat(base_holder):
@@ -1503,8 +1341,7 @@ def test_direct_update_never_publishes_only_the_covered_repeat(base_holder):
     assert not base_holder.saliency_params
 
 
-@pytest.fixture
-def finished_holders(base_holder):
+def _finished_holders(base_holder):
     second = TrainingPlanHolder(
         base_holder.model_holder, base_holder.dataset, base_holder.option, {}
     )
@@ -1514,94 +1351,147 @@ def finished_holders(base_holder):
     return holders
 
 
-def test_training_manager_saliency_success_commits_all_holders_once(finished_holders):
-    holders = finished_holders
-    old_params = {"Gradient": {}}
-    old_eval_records = [holder.get_plans()[0].eval_record for holder in holders]
-    for holder in holders:
-        holder.saliency_params = old_params
+def test_manual_saliency_hashes_shared_epochs_once_per_command(base_holder):
+    finished_holders = _finished_holders(base_holder)
+    manager = TrainingManager()
+    manager.trainer = Trainer(finished_holders)
+    epochs = finished_holders[0].dataset.get_epoch_data()
+    assert finished_holders[1].dataset.get_epoch_data() is epochs
 
+    with _count_epoch_hashes() as fingerprint:
+        for command in (1, 2):
+            manager.set_saliency_params({"_methods": ["Gradient"]})
+            assert fingerprint.call_count == command
+            assert fingerprint.call_args.args[0] is epochs
+
+
+@pytest.fixture(params=["repeats", "holders"])
+def saliency_batch(request, base_holder):
+    """Two finished results, either in one holder or across two holders."""
+    if request.param == "repeats":
+        _mark_finished_records(base_holder, 2)
+        holders = [base_holder]
+        targets = [(base_holder, 0), (base_holder, 1)]
+    else:
+        holders = _finished_holders(base_holder)
+        targets = [(holder, 0) for holder in holders]
+    original = [h.get_plans()[i] for h, i in targets]
+
+    def read_records():
+        # Publication must update the attached runs, never detached copies.
+        current = [h.get_plans()[i] for h, i in targets]
+        for actual, expected in zip(current, original, strict=True):
+            assert actual is expected
+        return current
+
+    return holders, read_records
+
+
+def _publish_saliency(holders, manager, params):
+    if len(holders) > 1:
+        manager.set_saliency_params(params)
+    else:
+        (holder,) = holders
+        selection = holder.prepare_saliency_update_plan(params)
+        publish_prepared_saliency_updates([holder.compute_saliency_update(selection)])
+
+
+def test_saliency_batch_commits_in_one_generation(saliency_batch):
+    holders, read_records = saliency_batch
     trainer = Trainer(holders)
     manager = TrainingManager()
     manager.trainer = trainer
-    manager.saliency_params = old_params
-    observed_tokens = []
-    commit_tokens = []
+    original = {"Gradient": {}}
+    manager.saliency_params = original
+    for holder in holders:
+        holder.saliency_params = original
+    previous = [record.eval_record for record in read_records()]
+    generation = trainer.get_state_generation()
+    requested = {"SmoothGrad": {"nt_samples": 1}}
+    publish = manager._publish_saliency_params
 
-    def observe_before_commit(_index):
-        observed_tokens.append(trainer.get_state_snapshot_token())
-        assert manager.saliency_params is old_params
-        assert all(holder.saliency_params is old_params for holder in holders)
-        assert [holder.get_plans()[0].eval_record for holder in holders] == (
-            old_eval_records
-        )
+    def assert_unpublished():
+        assert all(holder.saliency_params is original for holder in holders)
+        assert [record.eval_record for record in read_records()] == previous
 
-    original_publish_manager_params = manager._publish_saliency_params
+    def before_evaluation(_index):
+        assert trainer.get_state_snapshot_token().stable
+        assert manager.saliency_params is original
+        assert_unpublished()
 
-    def publish_manager_params(params):
-        original_publish_manager_params(params)
-        commit_tokens.append(trainer.get_state_snapshot_token())
-        assert manager.saliency_params == params
-        assert all(holder.saliency_params is old_params for holder in holders)
-        assert [holder.get_plans()[0].eval_record for holder in holders] == (
-            old_eval_records
-        )
+    def during_commit(new_params):
+        publish(new_params)
+        assert not trainer.get_state_snapshot_token().stable
+        assert manager.saliency_params == requested
+        assert_unpublished()
 
-    generation_before = trainer.get_state_generation()
-    params = {"SmoothGrad": {"nt_samples": 1}}
     with (
-        _observe_saliency(observe_before_commit) as new_eval_records,
+        _observe_saliency(before_evaluation) as results,
+        _count_epoch_hashes() as hashes,
         patch.object(
-            manager,
-            "_publish_saliency_params",
-            side_effect=publish_manager_params,
-        ),
+            manager, "_publish_saliency_params", side_effect=during_commit
+        ) as commit,
     ):
-        manager.set_saliency_params(params)
+        _publish_saliency(holders, manager, requested)
 
-    assert all(token.stable for token in observed_tokens)
-    assert [token.stable for token in commit_tokens] == [False]
-    assert trainer.get_state_generation() == generation_before + 2
-    assert manager.saliency_params == params
-    assert [holder.saliency_params for holder in holders] == [params, params]
-    assert [holder.get_plans()[0].eval_record for holder in holders] == new_eval_records
+    assert hashes.call_count == 1
+    assert trainer.get_state_generation() == generation + 2
+    if len(holders) == 2:
+        commit.assert_called_once()
+        assert manager.saliency_params == requested
+    assert all(holder.saliency_params == requested for holder in holders)
+    for record, result in zip(read_records(), results, strict=True):
+        assert record.eval_record is result
+        assert result.evaluation_split == "test"
+        assert result.saliency_context is not None
+        identity = result.saliency_context.producer_identity
+        assert identity is not None
+        assert identity.dataset_fingerprint
+        assert identity.split_fingerprint
+        assert identity.run_fingerprint
+        assert identity.model_fingerprint
 
 
-def test_training_manager_saliency_second_holder_failure_preserves_all_state(
-    finished_holders,
-):
-    holders = finished_holders
-    old_manager_params = {"Gradient": {"source": "manager"}}
-    old_holder_params = [
-        {"Gradient": {"source": "first"}},
-        {"Gradient": {"source": "second"}},
-    ]
-    old_eval_records = [holder.get_plans()[0].eval_record for holder in holders]
-    for holder, holder_params in zip(holders, old_holder_params, strict=True):
-        holder.saliency_params = holder_params
-
+def test_second_evaluation_failure_preserves_whole_batch(saliency_batch):
+    holders, read_records = saliency_batch
     manager = TrainingManager()
-    manager.trainer = Trainer(holders)
-    manager.saliency_params = old_manager_params
-    failure = RuntimeError("second holder failed")
+    original = {"Gradient": {"source": "manager"}}
+    manager.saliency_params = original
+    old_params = [{"Gradient": {}}]
+    if len(holders) == 2:
+        # Rollback must preserve each distinct configuration.
+        manager.trainer = Trainer(holders)
+        old_params = [{"Gradient": {"source": name}} for name in ("first", "second")]
+    for holder, params in zip(holders, old_params, strict=True):
+        holder.saliency_params = params
+    previous = [record.eval_record for record in read_records()]
+    failure = RuntimeError("second evaluation failed")
+
+    def fail_second(index):
+        if index == 1:
+            raise failure
 
     with (
-        _fail_second_evaluation(failure),
-        pytest.raises(type(failure)) as raised,
+        _observe_saliency(fail_second) as results,
+        pytest.raises(RuntimeError) as raised,
     ):
-        manager.set_saliency_params({"SmoothGrad": {"nt_samples": 1}})
+        _publish_saliency(holders, manager, {"SmoothGrad": {"nt_samples": 1}})
 
+    assert len(results) == 1
     assert raised.value is failure
-    assert manager.saliency_params is old_manager_params
-    assert [holder.saliency_params for holder in holders] == old_holder_params
-    assert [holder.get_plans()[0].eval_record for holder in holders] == old_eval_records
+    assert manager.saliency_params is original
+    for holder, old in zip(holders, old_params, strict=True):
+        assert holder.saliency_params is old
+    for record, result in zip(read_records(), previous, strict=True):
+        assert record.eval_record is result
 
 
 def test_empty_saliency_update_atomically_recomputes_metric_only(base_holder):
     records, previous = _mark_finished_records(base_holder, 2, "validation")
     base_holder.saliency_params = {"SmoothGrad": {"nt_samples": 1}}
     base_holder.dataset.test_mask[:] = False
-    prepared = base_holder.prepare_saliency_update({})
+    selection = base_holder.prepare_saliency_update_plan({})
+    prepared = base_holder.compute_saliency_update(selection)
     assert [record.eval_record for record in records] == previous
     publish_prepared_saliency_updates([prepared])
 
@@ -1625,7 +1515,8 @@ def test_empty_saliency_update_propagates_oom_and_preserves_previous_state(
         patch.object(Evaluator, "evaluate", side_effect=[object(), oom]),
         pytest.raises(torch.cuda.OutOfMemoryError) as raised,
     ):
-        prepared = base_holder.prepare_saliency_update({})
+        selection = base_holder.prepare_saliency_update_plan({})
+        prepared = base_holder.compute_saliency_update(selection)
         publish_prepared_saliency_updates([prepared])
 
     assert raised.value is oom
@@ -1639,26 +1530,20 @@ def test_saliency_update_does_not_open_test_split_before_training_finishes(
     record = base_holder.get_plans()[0]
     assert record.is_finished() is False
 
-    # With no checkpoint the real get_eval_pair would raise. Guard the
-    # data and inference boundaries as well as checking the published result.
     assert record.selected_evaluation_state() is None
-    with (
-        patch.object(base_holder, "get_loader") as get_loader,
-        patch.object(Evaluator, "evaluate") as evaluate,
-        patch.object(attribution, "evaluate_with_saliency") as evaluate_with_saliency,
+    with patch.object(
+        base_holder.dataset, "get_epoch_data", side_effect=AssertionError
     ):
-        prepared = base_holder.prepare_saliency_update(
+        selection = base_holder.prepare_saliency_update_plan(
             {"SmoothGrad": {"nt_samples": 1}}
         )
+        prepared = base_holder.compute_saliency_update(selection)
         assert prepared.plan.records == ()
         assert prepared.eval_records == ()
         publish_prepared_saliency_updates([prepared])
 
     assert base_holder.saliency_params == {"SmoothGrad": {"nt_samples": 1}}
     assert record.eval_record is None
-    get_loader.assert_not_called()
-    evaluate.assert_not_called()
-    evaluate_with_saliency.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1681,6 +1566,66 @@ def test_training_plan_holder_init_error(
 
     with pytest.raises(error, match=match):
         TrainingPlanHolder(ModelHolder(fail_model, {}), dataset, training_option, {})
+
+
+def test_early_stop_reopens_selected_checkpoint_and_all_splits(training_option):
+    """A tied validation score stops training but selects the latest checkpoint."""
+    labels = np.array([0, 1, 1, 0, 1, 0, 1])
+    data = plan_fixtures.binary_dataset("early-stop", np.eye(2)[labels, None], labels)
+    data.train_mask[:3] = True
+    data.val_mask[3:5] = True
+    data.test_mask[5:] = True
+    data.remaining_mask[:] = False
+    training_option.repeat_num = 1
+    training_option.bs = 3
+    training_option.evaluation_option = TrainingEvaluation.VAL_ACC
+    training_option.early_stopping_enabled = True
+    training_option.early_stopping_patience = 1
+    training_option.class_weight_mode = ClassWeightMode.BALANCED
+    training_option.class_map_fingerprint = class_map_fingerprint(
+        data.get_epoch_data().get_label_map()
+    )
+    manager = TrainingManager()
+    manager.apply_configuration(
+        model_holder=ModelHolder(plan_fixtures.TinyClassifier, {}),
+        training_option=training_option,
+    )
+    manager.generate_plan([data])
+    manager.train()
+    assert manager.get_training_terminal_outcome().successful
+    (holder,) = manager.get_training_plan_holders_snapshot()
+    (record,) = holder.get_plans()
+    assert record.get_epoch() == 2
+    assert record.early_stopping["best_epoch"] == 1
+    before = record.get_eval_record()
+    assert before is not None
+    assert before.evaluation_split == "test"
+    assert holder.get_saliency_evaluation_split(record) == "test"
+
+    record.load()
+    assert record.is_finished()
+    assert record.early_stopping["stop_epoch"] == 2
+    assert record.criterion.weight is not None
+    assert record.criterion.weight.tolist() == pytest.approx([1.5, 0.75])
+    assert record.get_available_evaluation_splits() == [
+        "test",
+        "training",
+        "validation",
+    ]
+    reopened = record.get_eval_record()
+    assert reopened is not None
+    assert reopened is not before
+    assert reopened is record.get_evaluation_record_for_split("test")
+    assert holder.get_saliency_evaluation_split(record) == "test"
+    np.testing.assert_array_equal(reopened.output, before.output)
+    np.testing.assert_array_equal(reopened.label, [0, 1])
+
+    (row,) = project_plan_history(
+        holder, [record], 0, holder.model_holder.target_model.__name__, active=False
+    )
+
+    assert row["status"] == "Completed early"
+    assert "selected checkpoint epoch 2" in row["status_detail"]
 
 
 def test_early_stopping_strict_min_delta_and_none_auc_hold_counter(base_holder):
@@ -1712,31 +1657,3 @@ def test_early_stopping_strict_min_delta_and_none_auc_hold_counter(base_holder):
     assert record.observe_early_stopping() is True
     assert record.early_stopping["stopped_early"] is True
     assert record.early_stopping["best_epoch"] == 1
-
-
-def test_early_stop_history_uses_checkpoint_tie_epoch_not_monitor_epoch(base_holder):
-    option = base_holder.option
-    option.evaluation_option = TrainingEvaluation.VAL_LOSS
-    record = base_holder.get_plans()[0]
-    record.early_stopping.update(
-        enabled=True,
-        stopped_early=True,
-        best_value=0.5,
-        best_epoch=1,
-        consecutive_non_improvements=1,
-        stop_epoch=2,
-    )
-    record.update_validation({RecordKey.LOSS: 0.5})
-    record.step()
-    record.update_validation({RecordKey.LOSS: 0.5})
-    record.step()
-    record.eval_record = prediction_record(
-        np.arange(CLASS_NUM), np.eye(CLASS_NUM), split="test"
-    )
-
-    row = project_training_history_rows(
-        [{"plan": base_holder, "record": record, "run_name": "Repeat-0"}]
-    )[0]
-
-    assert row["status"] == "Completed early"
-    assert "selected checkpoint epoch 2" in row["status_detail"]

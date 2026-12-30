@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping
 from contextlib import nullcontext
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -33,6 +33,7 @@ from ..option import (
 )
 from ._training_metadata import (
     _disabled_early_stopping,
+    _EarlyStopping,
     _normalize_model_identity,
     _off_class_weighting,
     _validate_loaded_model_identity,
@@ -53,7 +54,17 @@ if TYPE_CHECKING:
     from ..state_tracker import TrainingStateTracker
 
 TRAIN_RECORD_SCHEMA_VERSION = 3
+_VALIDATION_METRICS = {
+    TrainingEvaluation.VAL_LOSS: RecordKey.LOSS,
+    TrainingEvaluation.VAL_ACC: RecordKey.ACC,
+    TrainingEvaluation.VAL_AUC: RecordKey.AUC,
+}
 _History = dict[str, list[float | None]]
+
+
+def validation_metric(strategy: TrainingEvaluation) -> str | None:
+    """Identify the validation series used for stopping and checkpoint selection."""
+    return _VALIDATION_METRICS.get(strategy)
 
 
 class _TrainingStats(NamedTuple):
@@ -65,7 +76,7 @@ class _TrainingStats(NamedTuple):
     epoch: int
     model_identity: dict[str, str] | None
     class_weighting: dict[str, object]
-    early_stopping: dict[str, object]
+    early_stopping: _EarlyStopping
 
 
 def _serialize_history(
@@ -337,7 +348,7 @@ class TrainRecord:
         for key in RecordKey():
             self.best_record[f"best_val_{key}"] = None
             self.best_record[f"best_val_{key}_epoch"] = None
-        self.early_stopping = {
+        self.early_stopping: _EarlyStopping = {
             **_disabled_early_stopping(),
             "enabled": getattr(self.option, "early_stopping_enabled", False),
             "patience": getattr(self.option, "early_stopping_patience", 3),
@@ -489,21 +500,17 @@ class TrainRecord:
         """
         return (
             self.get_epoch() >= self.option.epoch
-            or bool(
-                getattr(self, "early_stopping", _disabled_early_stopping()).get(
-                    "stopped_early", False
-                )
-            )
+            or bool(getattr(self, "early_stopping", {}).get("stopped_early", False))
         ) and self.eval_record is not None
 
     def _append_record(self, val: Any, arr: list) -> None:
         """Append one value while the caller owns the mutation interval."""
-        while len(arr) < self.epoch:
-            arr.append(None)
         if len(arr) > self.epoch:
             arr[self.epoch] = val
-        elif len(arr) == self.epoch:
-            arr.append(val)
+            return
+        while len(arr) < self.epoch:
+            arr.append(None)
+        arr.append(val)
 
     def update_validation(self, result: dict[str, float | None]) -> None:
         """Capture the model once per epoch, even when several metrics improve."""
@@ -534,59 +541,45 @@ class TrainRecord:
                 self.best_record[f"{best_key}_epoch"] = self.get_epoch()
                 setattr(self, f"{best_key}_model", weights)
 
-    def _validation_metric(self) -> str | None:
-        return {
-            TrainingEvaluation.VAL_LOSS: RecordKey.LOSS,
-            TrainingEvaluation.VAL_ACC: RecordKey.ACC,
-            TrainingEvaluation.VAL_AUC: RecordKey.AUC,
-        }.get(self.option.evaluation_option)
-
     def selected_evaluation_state(self) -> dict | None:
         """Use the selected checkpoint for both metrics and attribution."""
         if self.option.evaluation_option == TrainingEvaluation.LAST_EPOCH:
             return self.model.state_dict()
-        metric = self._validation_metric()
+        metric = validation_metric(self.option.evaluation_option)
         if metric is None:
             raise NotImplementedError
         return getattr(self, f"best_val_{metric}_model")
 
     def observe_early_stopping(self) -> bool:
         """Update this repeat's stopping state from its latest validation value."""
-        enabled = cast(bool, self.early_stopping["enabled"])
-        if not enabled:
+        stopping = self.early_stopping
+        if not stopping["enabled"]:
             return False
-        metric = self._validation_metric()
+        metric = validation_metric(self.option.evaluation_option)
         if metric is None or not self.val[metric]:
             return False
         value = self.val[metric][-1]
         if value is None:
             return False
-        best = cast(float | None, self.early_stopping["best_value"])
-        min_delta = cast(float, self.early_stopping["min_delta"])
+        best = stopping["best_value"]
+        min_delta = stopping["min_delta"]
         improves = best is None or (
-            value < float(best) - min_delta
+            value < best - min_delta
             if metric == RecordKey.LOSS
-            else value > float(best) + min_delta
+            else value > best + min_delta
         )
         with self._state_mutation():
             if improves:
-                self.early_stopping["best_value"] = float(value)
-                self.early_stopping["best_epoch"] = self.get_epoch()
-                self.early_stopping["consecutive_non_improvements"] = 0
+                stopping["best_value"] = float(value)
+                stopping["best_epoch"] = self.get_epoch()
+                stopping["consecutive_non_improvements"] = 0
                 return False
-            consecutive_non_improvements = (
-                cast(int, self.early_stopping["consecutive_non_improvements"]) + 1
-            )
-            self.early_stopping["consecutive_non_improvements"] = (
-                consecutive_non_improvements
-            )
-            if consecutive_non_improvements >= cast(
-                int, self.early_stopping["patience"]
-            ):
-                self.early_stopping["stopped_early"] = True
-                self.early_stopping["stop_epoch"] = self.get_epoch()
-                return True
-        return False
+            stopping["consecutive_non_improvements"] += 1
+            if stopping["consecutive_non_improvements"] < stopping["patience"]:
+                return False
+            stopping["stopped_early"] = True
+            stopping["stop_epoch"] = self.get_epoch()
+            return True
 
     def update_train(self, test_result: dict[str, float | None]) -> None:
         """Append training statistics for the current epoch.
@@ -669,6 +662,13 @@ class TrainRecord:
         export remains a sequence of files, not a crash-atomic transaction.
         """
         with self._state_mutation():
+            # Each repeat completes once. Re-exporting that same checkpoint
+            # (e.g. after adding saliency) does not replace the prediction set.
+            path = self._artifact_io_path
+            if path:
+                with self._retain_artifact_identity(path) as identity:
+                    if identity.regular_file_exists(os.path.join(path, "eval")):
+                        raise ValueError("Evaluation already published for this repeat")
             previous_primary = self.eval_record
             previous_records = self.evaluation_records
             try:
@@ -690,21 +690,22 @@ class TrainRecord:
         target_path = self._artifact_io_path
         if not target_path:
             return
+        sidecars = {
+            split: record
+            for split, record in self.evaluation_records.items()
+            if record is not self.eval_record
+        }
         with self._retain_artifact_identity(target_path) as identity:
-            if self.eval_record:
-                self.eval_record.export(
-                    target_path,
-                    directory_identity=identity,
-                )
-            for split, eval_record in self.evaluation_records.items():
-                if eval_record is self.eval_record:
-                    continue
-                eval_record.export(
-                    target_path,
-                    artifact_basename=f"eval-{split}",
-                    directory_identity=identity,
-                )
-
+            # Publishing the primary would expose every surviving sidecar,
+            # including an earlier attempt's predictions for the new primary.
+            if self.eval_record is not None:
+                for split in EVALUATION_SPLITS:
+                    if split not in sidecars and identity.regular_file_exists(
+                        os.path.join(target_path, f"eval-{split}")
+                    ):
+                        raise ValueError(
+                            f"Retry would reuse unpublished {split} predictions"
+                        )
             for key in RecordKey():
                 full_key = f"best_val_{key}_model"
                 model = getattr(self, full_key)
@@ -750,6 +751,22 @@ class TrainRecord:
                 arrays=arrays,
                 directory_identity=identity,
             )
+
+            # A periodic checkpoint can already contain the final epoch.
+            # Publish its primary predictions last so a partial export cannot
+            # turn that checkpoint into a completed run on reload.
+            for split, eval_record in sidecars.items():
+                eval_record.export(
+                    target_path,
+                    artifact_basename=f"eval-{split}",
+                    requires_primary=True,
+                    directory_identity=identity,
+                )
+            if self.eval_record:
+                self.eval_record.export(
+                    target_path,
+                    directory_identity=identity,
+                )
 
     def load(self) -> None:
         """Load a previously saved training record from disk.
@@ -820,6 +837,10 @@ class TrainRecord:
         for split in (None, *EVALUATION_SPLITS):
             basename = "eval" if split is None else f"eval-{split}"
             if not identity.regular_file_exists(os.path.join(target_path, basename)):
+                if split is None:
+                    # A checkpoint without primary predictions still owns its
+                    # saved history. No split predictions are published yet.
+                    return None, {}
                 continue
             loaded = EvalRecord.load(
                 target_path, artifact_basename=basename, directory_identity=identity
@@ -889,27 +910,15 @@ class TrainRecord:
 
     def get_saliency_eval_record(self) -> EvalRecord | None:
         """Return the split record containing saliency without changing metrics."""
-        evaluation_records = self._evaluation_record_store()
-        candidates = [
-            self.eval_record,
-            evaluation_records.get("test"),
-            evaluation_records.get("validation"),
-            evaluation_records.get("training"),
-        ]
-        seen: set[int] = set()
-        for candidate in candidates:
-            if candidate is None or id(candidate) in seen:
-                continue
-            seen.add(id(candidate))
-            if any(
-                bool(getattr(candidate, attribute, None))
-                for attribute in (
-                    "gradient",
-                    "gradient_input",
-                    "smoothgrad",
-                    "smoothgrad_sq",
-                    "vargrad",
-                )
+        records = self._evaluation_record_store()
+        if self.eval_record is not None and self.eval_record.has_saliency_data():
+            return self.eval_record
+        for split in ("test", "validation", "training"):
+            candidate = records.get(split)
+            if (
+                candidate is not None
+                and candidate is not self.eval_record
+                and candidate.has_saliency_data()
             ):
                 return candidate
         return self.eval_record

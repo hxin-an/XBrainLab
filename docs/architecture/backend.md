@@ -1,6 +1,6 @@
 # Backend architecture
 
-最後更新：`2026-12-12`
+最後更新：`2026-12-20`
 
 這份文件說明目前 source 的 backend 邊界與責任，不是功能清單、歷史改造紀錄或本次施工的
 驗收紀錄。可對外宣稱的產品能力以 [current.md](../current.md) 為準；正在施工的範圍、
@@ -21,16 +21,29 @@ Desktop UI / Local Assistant / approved scripts
  dataset, preprocessing, split/training, results and visualization state
 ```
 
-`ApplicationService` 是 GUI、Assistant 與受支援 scripts 共用的產品 command spine。它不是第二
-個 dataset 或 training state owner：`Study` 的 domain ports 仍保存可變資料與 domain operations，
-而 application layer 決定 command 是否可進入、如何以同一 error/result envelope 回覆，以及何時
-把一致的 view publication 交給外界。lower-level `Study`/manager tests 可以直接建構 domain
-objects，但產品 UI mutation 不能繞過這條 spine。
+GUI、Assistant 和 Python 共用 `ApplicationService` 的命令、確認與查詢。每個 `Study`
+持有分析資料與寫入權。服務從準備到提交保留寫入權，衝突立即拒絕。耗時準備可放開資料鎖，
+讓已提交的結果保持可讀。不同研究各自運作。
 
-產品入口不得建立自己的 capability policy、confirmation authority、async lifecycle 或可變 state。
-Assistant 的 tool contract 也只能經過相同 command/query boundary；已退役的 MCP executable
-surface 不在 current architecture 內。Headless JSON command CLI 與專屬 automation adapter 已移除；
-受支援 scripts 直接使用 typed Command/query API，不保留另一套 JSON command schema 或便利匯出。
+同一研究中開啟的服務共用已提交的版本、匯入決策、電極位置和切分設定。各服務分別管理
+自己的畫面簽收與關閉狀態。寫入者重入 `get_state()` 可讀到正在處理的資料。
+只有同一服務的寫入執行緒能看到暫存中的版本。其他執行緒與其他服務透過
+`get_view_publication()` 或狀態查詢讀取上一次提交的版本。重設資料後，舊版確認會失效。
+
+每個研究共用一組訓練與 Saliency 訂閱。訓練完成時先發布結果，所有要求簽收的畫面
+都收到該版本後，再送出一次完成通知。若等待中的畫面關閉，原有交付機制會重新檢查
+其餘畫面。最後一個服務離開時解除訂閱。
+
+訓練啟動與關閉互斥，背景執行期間仍可請求停止。關閉先阻擋新修改、停止訓練，
+再取得同一份寫入權完成清理。若命令回呼要求關閉自己的服務，先阻擋新修改，
+待命令完成後可重試關閉。替代服務啟用時，舊服務已完成共用工作清理。
+
+| 同步範圍 | 保護的操作 | 等待限制 |
+| --- | --- | --- |
+| Study 寫入權與資料鎖 | 寫入權涵蓋同一修改的準備、提交與通知。資料鎖只保護讀寫一致性 | 第二個寫入者立即被拒，已提交的查詢不排隊 |
+| 服務快取 | 同一 Study 只建立一個共用服務，關閉成功後依實例身分移除 | 關閉期間不持有快取鎖等候資料鎖或背景工作。失敗時保持原服務 |
+| 訓練與 Saliency | 管理器以同一把鎖維護訓練身分和 Saliency 世代。訓練啟動與關閉另行互斥 | 工作結束與回呼交付在管理器鎖外等候 |
+| 發布與畫面簽收 | 寫入端一次替換整個版本，讀取端保留該版本後自行複製。發送者交付期間記住較新的待送版本 | 複製歷史不阻塞新版本。呼叫觀察者時放開發送狀態鎖，直到畫面簽收才算送達 |
 
 ## Current responsibilities
 
@@ -54,7 +67,7 @@ explicitly reviewed decisions. Event codes keep their original identity when sor
 | Preprocess, epoch and montage | `PreprocessCommandService` owns preprocessing commands and pipeline invalidation. `BidsMontagePreparationCoordinator` prepares BIDS montage promotion and only commits through the application publication boundary. |
 | Split and training | `TrainingCommandService` owns saved-split start/discard orchestration: it asks dataset generation for an unpublished audited candidate, admits its resources, commits it and starts training. Failed starts restore the earlier dataset/trainer publication. `ApplicationService` retains command admission and synchronous terminal publication, not a second training-start path. |
 | Evaluation, visualization and saliency | `AnalysisCommandService` owns those analysis commands. Detached render publishers/work controllers publish only against an admitted, current training/publication boundary. |
-| Reset, close and cancellation | `LifecycleCommandService`, `ApplicationShutdownLifecycleCoordinator`, `OwnedWorkRegistry` and the synchronous-training coordinator own reset/close/terminal-delivery seams. No view owns worker lifetime. |
+| Reset, close and cancellation | `ApplicationService` resets the session and coordinates synchronous training completion. `ApplicationShutdownLifecycleCoordinator` handles shutdown. `OwnedWorkRegistry` tracks cancellable operations. |
 
 Epoch dialog setup and command execution share the validated setup builder in `PreprocessCommandService`.
 Interpretation, dataset generation and training command services are cached lazily on first use;

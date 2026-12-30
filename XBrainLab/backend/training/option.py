@@ -5,8 +5,9 @@ import json
 import math
 import os
 import secrets
+from dataclasses import InitVar, dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -22,8 +23,16 @@ from .input_contract import (
     normalize_positive_integer,
 )
 
+if TYPE_CHECKING:
+    from ..dataset.dataset import Dataset
+
 MIN_TRAINING_SEED = 0
 MAX_TRAINING_SEED = 0xFFFF_FFFF
+
+
+def _is_training_seed(value: object) -> bool:
+    """Repeat and loader seeds share the exact unsigned 32-bit domain."""
+    return type(value) is int and MIN_TRAINING_SEED <= value <= MAX_TRAINING_SEED
 
 
 def _normalize_output_dir(value: Any) -> str:
@@ -158,6 +167,11 @@ def validate_custom_class_weight_names(
     return normalized
 
 
+def balanced_class_weights(counts: list[int], *, total: int) -> list[float]:
+    """Inverse-frequency criterion shared by fold creation and artifact checks."""
+    return [total / (len(counts) * count) for count in counts]
+
+
 def resolve_class_weighting(
     *,
     mode: ClassWeightMode | str,
@@ -175,10 +189,9 @@ def resolve_class_weighting(
     """
     normalized_mode = normalize_class_weight_mode(mode)
     normalized_map = _normalize_class_map(class_map)
-    actual_fingerprint = class_map_fingerprint(normalized_map)
     if normalized_mode is not ClassWeightMode.OFF and (
         not is_canonical_class_map_fingerprint(class_map_fingerprint_value)
-        or class_map_fingerprint_value != actual_fingerprint
+        or class_map_fingerprint_value != class_map_fingerprint(normalized_map)
     ):
         raise ValueError(
             "Reviewed class mapping changed. Reopen Training Settings before training."
@@ -194,7 +207,7 @@ def resolve_class_weighting(
         raise ValueError("Training split labels are invalid")
     train_labels = label_values[mask_values]
     class_order = list(normalized_map)
-    class_names = [normalized_map[index] for index in class_order]
+    class_names = list(normalized_map.values())
     counts = [int(np.sum(train_labels == index)) for index in class_order]
     missing_names = [
         name for name, count in zip(class_names, counts, strict=True) if count == 0
@@ -205,9 +218,7 @@ def resolve_class_weighting(
         )
 
     if normalized_mode is ClassWeightMode.BALANCED:
-        total = int(train_labels.shape[0])
-        class_count = len(class_order)
-        weights = [total / (class_count * count) for count in counts]
+        weights = balanced_class_weights(counts, total=len(train_labels))
     elif normalized_mode is ClassWeightMode.CUSTOM:
         requested = validate_custom_class_weight_names(
             custom_class_weights,
@@ -225,18 +236,55 @@ def resolve_class_weighting(
     }
 
 
-def class_weighting_request(
-    option: object,
-    *,
-    class_map: dict[int, str] | None = None,
-) -> dict[str, object]:
-    """Detach the complete requested policy persisted with a training run."""
+def validate_auc_selection(option: "TrainingOption", dataset: "Dataset") -> None:
+    """A fixed validation fold missing any model class can never select by AUC."""
+    if option.evaluation_option is not TrainingEvaluation.VAL_AUC:
+        return
+    epochs = dataset.get_epoch_data()
+    expected = epochs.get_label_map()
+    present = set(epochs.get_label_list_by_mask(dataset.val_mask))
+    if len(expected) < 2 or present != set(expected):
+        raise ValueError(
+            "Best validation AUC requires every class in each validation split. "
+            "Choose another evaluation metric or change the split."
+        )
+
+
+def fold_class_weighting(
+    option: "TrainingOption",
+    dataset: "Dataset",
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Use the same label order, mask and saved request at admission and execution."""
+    epochs = dataset.get_epoch_data()
+    class_map = dict(epochs.get_label_map())
+    resolved = resolve_class_weighting(
+        mode=option.class_weight_mode,
+        custom_class_weights=option.custom_class_weights,
+        class_map_fingerprint_value=option.class_map_fingerprint,
+        class_map=class_map,
+        labels=epochs.get_label_list(),
+        train_mask=dataset.train_mask,
+    )
+    return class_weighting_request(option, class_map=class_map), resolved
+
+
+def _weighting_settings(option: object) -> tuple[ClassWeightMode, dict[str, float]]:
     mode = normalize_class_weight_mode(getattr(option, "class_weight_mode", "off"))
     custom = (
         normalize_custom_class_weights(getattr(option, "custom_class_weights", None))
         if mode is ClassWeightMode.CUSTOM
         else {}
     )
+    return mode, custom
+
+
+def class_weighting_request(
+    option: object,
+    *,
+    class_map: dict[int, str] | None = None,
+) -> dict[str, object]:
+    """Detach the complete requested policy persisted with a training run."""
+    mode, custom = _weighting_settings(option)
     fingerprint = (
         class_map_fingerprint(class_map)
         if class_map is not None
@@ -322,90 +370,40 @@ def parse_optim_name(optim: type, optim_params: dict) -> str:
     return f"{optim.__name__} ({options})"
 
 
+@dataclass(eq=False, repr=False)
 class TrainingOption:
-    """Utility class for storing training options
+    """Validated runtime settings shared by all folds in one training round.
 
-    Attributes:
-        output_dir: Output directory
-        optim: Optimizer class of type :class:`torch.optim.Optimizer`
-        optim_params: Optimizer parameters
-        use_cpu: Whether to use CPU
-        gpu_idx: GPU index
-        epoch: Number of epochs
-        bs: Batch size
-        lr: Learning rate
-        checkpoint_epoch: Checkpoint epoch
-        evaluation_option: Model selection option
-        repeat_num: Number of repeats
-        seed: Unsigned 32-bit base seed. A base is generated once when omitted;
-            repeat ``i`` uses ``seed + i``.
-        criterion: Loss function
-
+    An omitted base seed is chosen once so that all repeat seeds fit in
+    unsigned 32 bits. Revalidating a copied option preserves that base seed.
     """
 
-    def __init__(
-        self,
-        output_dir: str,
-        optim: type | None,
-        optim_params: dict | None,
-        use_cpu: bool,
-        gpu_idx: int | None,
-        epoch: int,
-        bs: int,
-        lr: float,
-        checkpoint_epoch: int,
-        evaluation_option: TrainingEvaluation,
-        repeat_num: int,
-        seed: int | None = None,
-        class_weight_mode: ClassWeightMode | str = ClassWeightMode.OFF,
-        custom_class_weights: dict[str, float] | None = None,
-        class_map_fingerprint_value: str | None = None,
-        early_stopping_enabled: bool = False,
-        early_stopping_patience: int = 3,
-        early_stopping_min_delta: float = 0.0,
-    ):
-        """Initialize training options and validate them.
+    output_dir: str
+    optim: type | None
+    optim_params: dict | None
+    use_cpu: bool
+    gpu_idx: int | None
+    epoch: int
+    bs: int
+    lr: float
+    checkpoint_epoch: int
+    evaluation_option: TrainingEvaluation
+    repeat_num: int
+    seed: int | None = None
+    class_weight_mode: ClassWeightMode | str = ClassWeightMode.OFF
+    custom_class_weights: dict[str, float] | None = None
+    class_map_fingerprint_value: InitVar[str | None] = None
+    early_stopping_enabled: bool = False
+    early_stopping_patience: int = 3
+    early_stopping_min_delta: float = 0.0
 
-        Args:
-            output_dir: Directory path for saving training outputs.
-            optim: Optimizer class (subclass of :class:`torch.optim.Optimizer`),
-                or ``None``.
-            optim_params: Dictionary of optimizer-specific parameters, or ``None``.
-            use_cpu: Whether to train on CPU.
-            gpu_idx: GPU device index, or ``None`` if using CPU.
-            epoch: Total number of training epochs.
-            bs: Batch size.
-            lr: Learning rate.
-            checkpoint_epoch: Save checkpoint every N epochs.
-            evaluation_option: Model selection strategy.
-            repeat_num: Number of training repetitions.
-            seed: Optional reproducibility base seed in ``0..2^32-1``. When
-                omitted, one base is generated during validation. Each repeat
-                derives ``seed + repeat_index`` without wraparound.
+    class_map_fingerprint: str | None = field(init=False)
+    criterion: nn.CrossEntropyLoss = field(
+        init=False, default_factory=nn.CrossEntropyLoss
+    )
 
-        Raises:
-            ValueError: If any option is invalid or not set.
-
-        """
-        self.output_dir = output_dir
-        self.optim: type | None = optim
-        self.optim_params: dict | None = optim_params
-        self.use_cpu = use_cpu
-        self.gpu_idx = gpu_idx
-        self.epoch = epoch
-        self.bs = bs
-        self.lr = lr
-        self.checkpoint_epoch = checkpoint_epoch
-        self.evaluation_option = evaluation_option
-        self.repeat_num = repeat_num
-        self.seed = seed
-        self.class_weight_mode = class_weight_mode
-        self.custom_class_weights = custom_class_weights
+    def __post_init__(self, class_map_fingerprint_value: str | None) -> None:
         self.class_map_fingerprint = class_map_fingerprint_value
-        self.early_stopping_enabled = early_stopping_enabled
-        self.early_stopping_patience = early_stopping_patience
-        self.early_stopping_min_delta = early_stopping_min_delta
-        self.criterion = nn.CrossEntropyLoss()
         self.validate()
         self._normalize_runtime_device()
 
@@ -441,31 +439,9 @@ class TrainingOption:
             normalized_output_dir = _normalize_output_dir(self.output_dir)
         except ValueError:
             errors.append("Output directory not set")
-        if (
-            not isinstance(self.optim, type)
-            or not issubclass(self.optim, torch.optim.Optimizer)
-            or not isinstance(self.optim_params, dict)
-        ):
-            errors.append("Optimizer not set")
-        if not isinstance(self.use_cpu, bool):
-            errors.append("Device not set")
-        if not self.use_cpu and self.gpu_idx is None:
-            errors.append("Device not set")
-        if not isinstance(self.evaluation_option, TrainingEvaluation):
-            errors.append("Evaluation option not set")
-        if not isinstance(self.early_stopping_enabled, bool):
-            errors.append("Invalid early stopping setting")
-        if self.early_stopping_enabled and (
-            self.evaluation_option is TrainingEvaluation.LAST_EPOCH
-        ):
-            errors.append("Early stopping requires a validation evaluation option")
+        self._validate_configuration(errors)
         try:
-            mode = normalize_class_weight_mode(self.class_weight_mode)
-            custom = (
-                normalize_custom_class_weights(self.custom_class_weights)
-                if mode is ClassWeightMode.CUSTOM
-                else {}
-            )
+            mode, custom = _weighting_settings(self)
             if mode is not ClassWeightMode.OFF and (
                 not is_canonical_class_map_fingerprint(self.class_map_fingerprint)
             ):
@@ -495,18 +471,31 @@ class TrainingOption:
         if normalized_output_dir is None:
             raise ValueError("output_dir must be a non-empty path.")
         self.output_dir = normalized_output_dir
-        self.epoch = int(normalized["epoch"])
-        self.bs = int(normalized["bs"])
-        self.lr = float(normalized["lr"])
-        self.checkpoint_epoch = int(normalized["checkpoint_epoch"])
-        self.repeat_num = int(normalized["repeat_num"])
-        self.early_stopping_patience = int(normalized["early_stopping_patience"])
-        self.early_stopping_min_delta = float(normalized["early_stopping_min_delta"])
+        for key, value in normalized.items():
+            setattr(self, key, value)
         self.seed = normalized_seed
         self.class_weight_mode = mode
         self.custom_class_weights = custom
-        if self.gpu_idx is not None:
-            self.gpu_idx = int(normalized["gpu_idx"])
+
+    def _validate_configuration(self, errors: list[str]) -> None:
+        if (
+            not isinstance(self.optim, type)
+            or not issubclass(self.optim, torch.optim.Optimizer)
+            or not isinstance(self.optim_params, dict)
+        ):
+            errors.append("Optimizer not set")
+        if not isinstance(self.use_cpu, bool):
+            errors.append("Device not set")
+        if not self.use_cpu and self.gpu_idx is None:
+            errors.append("Device not set")
+        if not isinstance(self.evaluation_option, TrainingEvaluation):
+            errors.append("Evaluation option not set")
+        if not isinstance(self.early_stopping_enabled, bool):
+            errors.append("Invalid early stopping setting")
+        if self.early_stopping_enabled and (
+            self.evaluation_option is TrainingEvaluation.LAST_EPOCH
+        ):
+            errors.append("Early stopping requires a validation evaluation option")
 
     def _normalize_numeric_fields(self, errors: list[str]) -> dict[str, int | float]:
         """Collect errors in display order before changing any field."""
@@ -564,10 +553,7 @@ class TrainingOption:
             repeat_count = repeat_num if repeat_num is not None else 1
             max_base_seed = MAX_TRAINING_SEED - (repeat_count - 1)
             return secrets.randbelow(max_base_seed + 1)
-        if (
-            type(value) is not int
-            or not MIN_TRAINING_SEED <= value <= MAX_TRAINING_SEED
-        ):
+        if not _is_training_seed(value):
             raise ValueError(
                 "Invalid seed (must be an integer between 0 and 4294967295)"
             )
@@ -593,7 +579,7 @@ class TrainingOption:
         """Return every effective seed derived from the configured base."""
         if type(self.seed) is not int:
             raise RuntimeError("Training base seed is unavailable")
-        return [self.seed + repeat_index for repeat_index in range(self.repeat_num)]
+        return [self.get_seed_for_repeat(i) for i in range(self.repeat_num)]
 
     def get_optim(self, model: torch.nn.Module) -> torch.optim.Optimizer:
         """Create and return an optimizer instance for the given model.

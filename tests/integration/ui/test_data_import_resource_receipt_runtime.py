@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QWidget
 
 from tests.integration.data_interpretation_support import (
     MNE_BIDS_EEG,
     MNE_BIDS_ROOT,
     mne_bids_choices,
 )
-from tests.integration.ui.modal_helpers import visible_modal_dialog
+from tests.integration.ui.data_import_wizard_harness import build_dataset_panel
+from tests.integration.ui.modal_helpers import answer_dialogs
 from XBrainLab.backend.application import (
     ApplyInterpretationCommand,
     CommandName,
@@ -34,7 +31,6 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightView,
 )
 from XBrainLab.backend.application.service import ApplicationService
-from XBrainLab.backend.study import Study
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components.modal_presentation import ModalAlertDialog
 from XBrainLab.ui.interaction_outcome import (
@@ -44,11 +40,10 @@ from XBrainLab.ui.interaction_outcome import (
     InteractionStatus,
     bind_interaction_completion,
 )
-from XBrainLab.ui.panels.dataset.actions import DatasetActionHandler
-from XBrainLab.ui.panels.dataset.data_interpretation_action_coordinator import (
+from XBrainLab.ui.panels.dataset.import_review import (
     _InterpretationReviewState,
+    verified_review,
 )
-from XBrainLab.ui.panels.dataset.panel import DatasetPanel
 
 pytestmark = [
     pytest.mark.optional_public_fixture,
@@ -57,42 +52,20 @@ pytestmark = [
 IMPORT_COMPLETION_TIMEOUT_MS = 45_000
 
 
-class _RuntimeHost(QWidget):
-    def __init__(self, study: Study) -> None:
-        super().__init__()
-        self.study = study
-        self.dataset_panel: DatasetPanel | None = None
-
-
-@dataclass
-class _ConfirmationAnswer:
-    timer: QTimer
-    observed: list[tuple[str, str]] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
-
-
-@dataclass
-class _ImportRuntime:
-    study: Study
-    service: ApplicationService
-    host: _RuntimeHost
-    panel: DatasetPanel
-    handler: DatasetActionHandler
-    review_state: _InterpretationReviewState
-    candidate_id: str
-
-
-def _build_runtime(qtbot) -> _ImportRuntime:
+@pytest.fixture
+def challenged_import(qtbot, monkeypatch):
+    """Start each real import with a warning and a pending Apply challenge."""
     if not MNE_BIDS_EEG.exists():
         pytest.skip(
             "MNE-BIDS tiny fixture not downloaded; run "
             "scripts/validation/fetch_public_eeg_fixtures.py first."
         )
 
-    study = Study()
-    service = get_application_service(study)
-    assert service is get_application_service(study)
-
+    host, panel, _ = build_dataset_panel(qtbot)
+    host.resize(640, 480)
+    qtbot.wait(0)
+    service = get_application_service(host.study)
+    assert service is get_application_service(host.study)
     review_result = service.execute(
         ReviewInterpretationCommand(
             source_path=str(MNE_BIDS_ROOT),
@@ -102,31 +75,24 @@ def _build_runtime(qtbot) -> _ImportRuntime:
     )
     assert review_result.ok, review_result.message
 
-    host = _RuntimeHost(study)
-    qtbot.addWidget(host)
-    panel = DatasetPanel(parent=host)
-    host.dataset_panel = panel
-    handler = DatasetActionHandler(panel)
-    review_state = handler._data_interpretation._review_state_from_review_result(
-        review_result
-    )
-    candidate_id = review_state.identity.candidate_id
+    review = verified_review(panel, review_result)
+    _force_warning_preflight(monkeypatch, review)
+    candidate_id = review.identity.candidate_id
     assert candidate_id
-
-    host.resize(640, 480)
-    panel.resize(620, 460)
-    host.show()
-    panel.show()
-    qtbot.wait(0)
-    return _ImportRuntime(
-        study=study,
-        service=service,
-        host=host,
-        panel=panel,
-        handler=handler,
-        review_state=review_state,
-        candidate_id=candidate_id,
+    result = service.execute(
+        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
     )
+    preflight = ResourcePreflightView.from_diagnostics(result.diagnostics)
+    assert result.failed is True
+    assert result.error_type is ErrorType.CONFIRMATION_REQUIRED
+    assert preflight is not None
+    assert preflight.risk_level == "warning"
+    challenge = preflight.challenge
+    assert challenge is not None and challenge.command_name == "apply_interpretation"
+    assert host.study.loaded_data_list == []
+    assert panel.table.rowCount() == 0
+    assert _pending_receipt(service, challenge) is not None
+    yield panel, service, review, challenge
 
 
 def _candidate_resource_paths(review_state: _InterpretationReviewState) -> list[str]:
@@ -157,34 +123,12 @@ def _force_warning_preflight(
     return available
 
 
-def _issue_apply_challenge(runtime: _ImportRuntime) -> ResourceConfirmationChallenge:
-    result = runtime.service.execute(
-        ApplyInterpretationCommand(
-            candidate_id=runtime.candidate_id,
-            confirmed=True,
-        )
-    )
-    preflight = ResourcePreflightView.from_diagnostics(result.diagnostics)
-    assert result.failed is True
-    assert result.error_type is ErrorType.CONFIRMATION_REQUIRED
-    assert preflight is not None
-    assert preflight.risk_level == "warning"
-    assert preflight.challenge is not None
-    assert preflight.challenge.command_name == "apply_interpretation"
-    assert runtime.study.loaded_data_list == []
-    assert runtime.panel.table.rowCount() == 0
-    assert _pending_receipt(runtime, preflight.challenge) is not None
-    return preflight.challenge
-
-
 def _pending_receipt(
-    runtime: _ImportRuntime,
+    service: ApplicationService,
     challenge: ResourceConfirmationChallenge,
 ) -> Any | None:
     # Read after the UI operation settles. Never consume or invalidate a challenge from an assertion.
-    authority = runtime.service.interpretation._receipts[
-        CommandName.APPLY_INTERPRETATION
-    ]
+    authority = service.interpretation._receipts[CommandName.APPLY_INTERPRETATION]
     record = authority._records.get(challenge.challenge_id)
     if record is not None:
         assert record.challenge == challenge
@@ -192,162 +136,96 @@ def _pending_receipt(
     return record
 
 
-def _answer_next_confirmation(
-    *,
-    confirm: bool,
-    before_click: Callable[[], None] | None = None,
-) -> _ConfirmationAnswer:
-    answer = _ConfirmationAnswer(timer=QTimer())
-    answer.timer.setInterval(5)
+def _answer_warning(qtbot, panel, review, *, confirm, delete_owner=False):
+    terminal: list[InteractionCompletionEvent] = []
 
-    def _poll() -> None:
-        widget = visible_modal_dialog()
-        if not isinstance(widget, ModalAlertDialog) or not widget.is_confirmation:
-            return
-        target = widget.confirm_button if confirm else widget.cancel_button
-        if target is None or not target.isVisibleTo(widget):
-            action = "confirm" if confirm else "cancel"
-            answer.errors.append(f"Confirmation dialog did not expose {action}.")
-            widget.reject()
-            answer.timer.stop()
-            return
-        answer.observed.append((widget.windowTitle(), widget.message_label.text()))
-        if before_click is not None:
-            before_click()
+    def answer(dialog):
+        assert dialog.is_confirmation
+        assert dialog.windowTitle() == "Dataset Resource Check"
+        assert "Continue importing this dataset?" in dialog.message_label.text()
+        target = dialog.confirm_button if confirm else dialog.cancel_button
+        assert target is not None and target.isVisibleTo(dialog)
+        if delete_owner:
+            panel.deleteLater()
         target.click()
-        answer.timer.stop()
 
-    answer.timer.timeout.connect(_poll)
-    answer.timer.start()
-    return answer
-
-
-def _start_apply(
-    runtime: _ImportRuntime,
-    terminal: list[InteractionCompletionEvent],
-) -> None:
     completion = InteractionCompletionSession(
         request_id="data-import-resource-warning",
         command_name="apply_interpretation",
         on_terminal=terminal.append,
     )
-    with bind_interaction_completion(completion):
-        outcome = runtime.handler._data_interpretation._apply_interpretation_async(
-            runtime.review_state,
-            {"confirmed": True, "save_recipe": False},
+    with answer_dialogs(
+        (ModalAlertDialog, answer),
+        expected_result=None,
+        timeout_ms=IMPORT_COMPLETION_TIMEOUT_MS,
+    ):
+        with bind_interaction_completion(completion):
+            outcome = (
+                panel.action_handler._data_interpretation._apply_interpretation_async(
+                    review, {"confirmed": True, "save_recipe": False}
+                )
+            )
+        assert outcome.status is InteractionStatus.ACCEPTED
+        if delete_owner:
+            qtbot.waitUntil(
+                lambda: sip.isdeleted(panel), timeout=IMPORT_COMPLETION_TIMEOUT_MS
+            )
+        qtbot.waitUntil(
+            lambda: len(terminal) == 1, timeout=IMPORT_COMPLETION_TIMEOUT_MS
         )
-    assert outcome.status is InteractionStatus.ACCEPTED
-
-
-def _wait_for_commands(qtbot, runtime: _ImportRuntime) -> None:
     qtbot.waitUntil(
-        lambda: application_command_registry().active_count(runtime.panel) == 0,
+        lambda: application_command_registry().active_count(panel) == 0,
         timeout=IMPORT_COMPLETION_TIMEOUT_MS,
     )
     qtbot.wait(200)
+    return terminal
 
 
 def test_warning_confirmation_retries_exact_receipt_and_mutates_once(
-    qtbot,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = _build_runtime(qtbot)
-    _force_warning_preflight(monkeypatch, runtime.review_state)
-    challenge = _issue_apply_challenge(runtime)
-    publication_before = runtime.service.get_view_publication()
-    answer = _answer_next_confirmation(confirm=True)
-    terminal: list[InteractionCompletionEvent] = []
-
-    _start_apply(runtime, terminal)
-
+    qtbot, challenged_import
+):
+    panel, service, review, challenge = challenged_import
+    publication_before = service.get_view_publication()
+    terminal = _answer_warning(qtbot, panel, review, confirm=True)
     qtbot.waitUntil(
-        lambda: len(terminal) == 1,
+        lambda: len(service.study.loaded_data_list) == 1,
         timeout=IMPORT_COMPLETION_TIMEOUT_MS,
     )
-    qtbot.waitUntil(
-        lambda: len(runtime.study.loaded_data_list) == 1,
-        timeout=IMPORT_COMPLETION_TIMEOUT_MS,
-    )
-    _wait_for_commands(qtbot, runtime)
-
-    assert answer.errors == []
-    assert len(answer.observed) == 1
-    assert answer.observed[0][0] == "Dataset Resource Check"
-    assert "Continue importing this dataset?" in answer.observed[0][1]
     assert terminal[0].status is InteractionCompletionStatus.COMPLETED
-    publication_after = runtime.service.get_view_publication()
+    publication_after = service.get_view_publication()
     # The import must publish newer application truth.  BIDS montage discovery
     # may independently promote a ready montage after the import, so one user
     # mutation does not imply an exact single generation increment.
     assert publication_after.generation > publication_before.generation
     assert publication_after.state.active_dataset.has_raw_data is True
-    qtbot.waitUntil(lambda: runtime.panel.table.rowCount() == 1)
-    item = runtime.panel.table.item(0, 0)
+    qtbot.waitUntil(lambda: panel.table.rowCount() == 1)
+    item = panel.table.item(0, 0)
     assert item is not None and item.text() == MNE_BIDS_EEG.name
-    assert Path(runtime.study.loaded_data_list[0].get_filepath()).resolve() == (
+    assert Path(service.study.loaded_data_list[0].get_filepath()).resolve() == (
         MNE_BIDS_EEG.resolve()
     )
-    assert _pending_receipt(runtime, challenge) is None
-    assert len(runtime.study.loaded_data_list) == 1
+    assert _pending_receipt(service, challenge) is None
+    assert len(service.study.loaded_data_list) == 1
     assert len(terminal) == 1
 
 
 def test_warning_refusal_has_no_mutation_and_one_cancelled_terminal(
-    qtbot,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = _build_runtime(qtbot)
-    _force_warning_preflight(monkeypatch, runtime.review_state)
-    challenge = _issue_apply_challenge(runtime)
-    answer = _answer_next_confirmation(confirm=False)
-    terminal: list[InteractionCompletionEvent] = []
-
-    _start_apply(runtime, terminal)
-
-    qtbot.waitUntil(
-        lambda: len(terminal) == 1,
-        timeout=IMPORT_COMPLETION_TIMEOUT_MS,
-    )
-    _wait_for_commands(qtbot, runtime)
-
-    assert answer.errors == []
-    assert len(answer.observed) == 1
-    assert terminal[0].status is InteractionCompletionStatus.CANCELLED
-    assert "cancelled" in terminal[0].message.lower()
-    assert runtime.study.loaded_data_list == []
-    assert runtime.panel.table.rowCount() == 0
-    assert _pending_receipt(runtime, challenge) is not None
-    assert len(terminal) == 1
+    qtbot, challenged_import
+):
+    panel, service, review, challenge = challenged_import
+    [event] = _answer_warning(qtbot, panel, review, confirm=False)
+    assert event.status is InteractionCompletionStatus.CANCELLED
+    assert "cancelled" in event.message.lower()
+    assert service.study.loaded_data_list == []
+    assert panel.table.rowCount() == 0
+    assert _pending_receipt(service, challenge) is not None
 
 
 def test_owner_deletion_before_confirmed_retry_drops_late_mutation(
-    qtbot,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime = _build_runtime(qtbot)
-    _force_warning_preflight(monkeypatch, runtime.review_state)
-    challenge = _issue_apply_challenge(runtime)
-    answer = _answer_next_confirmation(
-        confirm=True,
-        before_click=runtime.panel.deleteLater,
-    )
-    terminal: list[InteractionCompletionEvent] = []
-
-    _start_apply(runtime, terminal)
-
-    qtbot.waitUntil(
-        lambda: sip.isdeleted(runtime.panel),
-        timeout=IMPORT_COMPLETION_TIMEOUT_MS,
-    )
-    qtbot.waitUntil(
-        lambda: len(terminal) == 1,
-        timeout=IMPORT_COMPLETION_TIMEOUT_MS,
-    )
-    _wait_for_commands(qtbot, runtime)
-
-    assert answer.errors == []
-    assert len(answer.observed) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
-    assert runtime.study.loaded_data_list == []
-    assert _pending_receipt(runtime, challenge) is not None
-    assert len(terminal) == 1
+    qtbot, challenged_import
+):
+    panel, service, review, challenge = challenged_import
+    [event] = _answer_warning(qtbot, panel, review, confirm=True, delete_owner=True)
+    assert event.status is InteractionCompletionStatus.FAILED
+    assert service.study.loaded_data_list == []
+    assert _pending_receipt(service, challenge) is not None

@@ -24,9 +24,10 @@ from .eeglab_set_preflight import (
 from .formats import (
     is_bids_metadata_table,
 )
-from .path_identity import resolved_path_identity
+from .path_identity import resolved_path_value
 from .resource_label_estimation import (
     SUPPORTED_EXTERNAL_LABEL_EXTENSIONS,
+    MatPreflightReadBudget,
     create_mat_preflight_read_budget,
     estimate_label_carrier_working_set,
 )
@@ -55,16 +56,52 @@ class _CarrierMemory:
             self.parser_peak, int(details.get("parser_transient_bytes", 0))
         )
 
+    def report(self, prefix: str, parser: str) -> dict[str, int]:
+        return {
+            f"{prefix}_file_bytes": self.file_bytes,
+            f"{prefix}_working_set_bytes": self.persistent + self.parser_peak,
+            f"{prefix}_persistent_bytes": self.persistent,
+            f"{parser}_transient_peak_bytes": self.parser_peak,
+        }
+
 
 def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
     """Estimate EEG and label-carrier RAM without loading their payloads."""
+    sources = _inspect_sources(paths)
+    budget = create_mat_preflight_read_budget()
+    details = []
+    resource_count = len(sources.paths)
+    for index, path in enumerate(sources.paths.values()):
+        owned_work_checkpoint(
+            f"Inspecting import resource {index + 1} of {resource_count}",
+            completed=index,
+            total=resource_count,
+        )
+        details.append(_estimate_resource(path, sources, budget))
+    owned_work_checkpoint(
+        "Import resource estimate ready",
+        completed=resource_count,
+        total=resource_count or None,
+    )
+    return _memory_summary(details, budget)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportSources:
+    paths: dict[str, str]
+    dependencies: dict[str, tuple[str, str]]
+    eeglab: dict[str, EeglabSetHeaderInspection]
+    brainvision: dict[str, dict[str, Any]]
+
+
+def _inspect_sources(paths: Iterable[str]) -> _ImportSources:
     # Keep the first source spelling for the report, even for symlinks.
     sources: dict[str, str] = {}
     for raw_path in paths:
         text = str(raw_path).strip()
         if text:
             source = Path(text).expanduser()
-            sources.setdefault(resolved_path_identity(source), str(source))
+            sources.setdefault(resolved_path_value(source), str(source))
     eeglab_headers: dict[str, EeglabSetHeaderInspection] = {}
     dependency_details: dict[str, tuple[str, str]] = {}
     brainvision_headers: dict[str, dict[str, Any]] = {}
@@ -77,9 +114,9 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
             continue
         # A link can change between discovery and I/O. Resolve again when
         # caching and consuming a header, never bind it to the discovery key.
-        brainvision_headers[resolved_path_identity(Path(path))] = header
+        brainvision_headers[resolved_path_value(Path(path))] = header
         for dependency in brainvision_parser_dependencies(path):
-            dependency_key = resolved_path_identity(Path(dependency))
+            dependency_key = resolved_path_value(Path(dependency))
             dependency_details[dependency_key] = (
                 path,
                 "brainvision_parser_dependency",
@@ -97,117 +134,86 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
             total=eeglab_path_count,
         )
         inspection = inspect_eeglab_set_header(resource_path)
-        eeglab_headers[resolved_path_identity(resource_path)] = inspection
+        eeglab_headers[resolved_path_value(resource_path)] = inspection
         dependency = str(inspection.external_data_file or "").strip()
         if not dependency:
             continue
-        dependency_key = resolved_path_identity(Path(dependency))
+        dependency_key = resolved_path_value(Path(dependency))
         dependency_details[dependency_key] = (
             str(resource_path),
             "eeglab_external_data_dependency",
         )
         sources.setdefault(dependency_key, dependency)
 
-    raw_bytes = metadata_bytes = eeg_path_count = 0
-    labels = _CarrierMemory()
-    metadata = _CarrierMemory()
-    unbounded_eeg_files: list[dict[str, str]] = []
-    file_details: list[dict[str, Any]] = []
-    mat_read_budget = create_mat_preflight_read_budget()
-
-    resource_count = len(sources)
-    for index, path in enumerate(sources.values()):
-        owned_work_checkpoint(
-            f"Inspecting import resource {index + 1} of {resource_count}",
-            completed=index,
-            total=resource_count,
-        )
-        resource_path = Path(path)
-        resource_key = resolved_path_identity(resource_path)
-        suffix = _normalized_suffix(resource_path)
-        dependency_detail = dependency_details.get(resource_key)
-        if dependency_detail is not None:
-            dependency_owner, dependency_source = dependency_detail
-            file_bytes = _path_size(path)
-            file_details.append(
-                {
-                    "path": path,
-                    "resource_kind": "eeg_data_sidecar",
-                    "format": suffix,
-                    "file_bytes": file_bytes,
-                    "estimated_working_set_bytes": 0,
-                    "estimate_source": dependency_source,
-                    "referenced_by": dependency_owner,
-                }
-            )
-            continue
-        is_scan_metadata = _is_scan_metadata_path(resource_path)
-        if is_scan_metadata or suffix in SUPPORTED_EXTERNAL_LABEL_EXTENSIONS:
-            file_bytes = _path_size(path)
-            working_set_bytes, carrier_details = estimate_label_carrier_working_set(
-                path,
-                suffix=suffix,
-                file_bytes=file_bytes,
-                mat_read_budget=mat_read_budget,
-            )
-            resource_kind = "scan_metadata" if is_scan_metadata else "label_carrier"
-            memory = metadata if is_scan_metadata else labels
-            memory.include(file_bytes, working_set_bytes, carrier_details)
-            file_details.append(
-                {
-                    "path": path,
-                    "resource_kind": resource_kind,
-                    "format": suffix,
-                    "file_bytes": file_bytes,
-                    "estimated_working_set_bytes": working_set_bytes,
-                    **carrier_details,
-                }
-            )
-            continue
-
-        eeg_path_count += 1
-        header = brainvision_headers.get(resource_key) or (
-            _estimate_eeg_file_from_header(
-                path,
-                eeglab_inspection=eeglab_headers.get(resource_key),
-            )
-        )
-        if header is None:
-            file_bytes = _path_size(path)
-            fallback_bytes = int(file_bytes * IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER)
-            raw_bytes += fallback_bytes
-            metadata_bytes += IMPORT_METADATA_BYTES_PER_FILE
-            file_details.append(
-                {
-                    "path": path,
-                    "resource_kind": "eeg",
-                    "estimate_source": "file_size_fallback",
-                    "file_bytes": file_bytes,
-                    "estimated_raw_bytes": fallback_bytes,
-                }
-            )
-            continue
-
-        header = {**header, "resource_kind": "eeg"}
-        if not bool(header.get("size_bound_known", True)):
-            unbounded_eeg_files.append(
-                {
-                    "path": str(path),
-                    "reason_code": str(header.get("reason_code") or "unknown"),
-                    "reason": str(header.get("estimate_reason") or ""),
-                }
-            )
-        else:
-            raw_bytes += int(header["raw_bytes"])
-        annotations_bytes = int(header.get("annotations_bytes") or 0)
-        metadata_bytes += IMPORT_METADATA_BYTES_PER_FILE + annotations_bytes
-        file_details.append(header)
-
-    owned_work_checkpoint(
-        "Import resource estimate ready",
-        completed=resource_count,
-        total=resource_count or None,
+    return _ImportSources(
+        sources, dependency_details, eeglab_headers, brainvision_headers
     )
+
+
+def _estimate_resource(
+    path: str,
+    sources: _ImportSources,
+    budget: MatPreflightReadBudget,
+) -> dict[str, Any]:
+    resource_path = Path(path)
+    key = resolved_path_value(resource_path)
+    suffix = _normalized_suffix(resource_path)
+    dependency = sources.dependencies.get(key)
+    if dependency is not None:
+        owner, source = dependency
+        return {
+            "path": path,
+            "resource_kind": "eeg_data_sidecar",
+            "format": suffix,
+            "file_bytes": _path_size(path),
+            "estimated_working_set_bytes": 0,
+            "estimate_source": source,
+            "referenced_by": owner,
+        }
+    is_metadata = _is_scan_metadata_path(resource_path)
+    if is_metadata or suffix in SUPPORTED_EXTERNAL_LABEL_EXTENSIONS:
+        size = _path_size(path)
+        working_set, details = estimate_label_carrier_working_set(
+            path, suffix=suffix, file_bytes=size, mat_read_budget=budget
+        )
+        return {
+            "path": path,
+            "resource_kind": "scan_metadata" if is_metadata else "label_carrier",
+            "format": suffix,
+            "file_bytes": size,
+            "estimated_working_set_bytes": working_set,
+            **details,
+        }
+    header = sources.brainvision.get(key) or _estimate_eeg_file_from_header(
+        path, eeglab_inspection=sources.eeglab.get(key)
+    )
+    if header is not None:
+        return {**header, "resource_kind": "eeg"}
+    size = _path_size(path)
+    return {
+        "path": path,
+        "resource_kind": "eeg",
+        "estimate_source": "file_size_fallback",
+        "file_bytes": size,
+        "estimated_raw_bytes": int(size * IMPORT_FILE_SIZE_FALLBACK_MULTIPLIER),
+    }
+
+
+def _memory_summary(
+    file_details: list[dict[str, Any]], mat_read_budget: MatPreflightReadBudget
+) -> dict[str, Any]:
+    labels, metadata = _CarrierMemory(), _CarrierMemory()
+    carriers = {"label_carrier": labels, "scan_metadata": metadata}
+    eeg = []
+    for item in file_details:
+        kind = item["resource_kind"]
+        if kind in carriers:
+            carriers[kind].include(
+                item["file_bytes"], item["estimated_working_set_bytes"], item
+            )
+        elif kind == "eeg":
+            eeg.append(item)
+    raw_bytes, metadata_bytes, unbounded_eeg_files = _eeg_memory(eeg)
     parser_peak = max(labels.parser_peak, metadata.parser_peak)
     labels_metadata_bytes = (
         metadata_bytes + labels.persistent + metadata.persistent + parser_peak
@@ -221,21 +227,15 @@ def estimate_dataset_ram(paths: Iterable[str]) -> dict[str, Any]:
     )
     required: int | None = None if unbounded_eeg_files else partial_required
     return {
-        "path_count": resource_count,
-        "eeg_path_count": eeg_path_count,
+        "path_count": len(file_details),
+        "eeg_path_count": len(eeg),
         "label_carrier_count": labels.count,
         "scan_metadata_count": metadata.count,
         "file_bytes": sum(item["file_bytes"] for item in file_details),
         "raw_eeg_bytes": raw_bytes,
         "metadata_bytes": metadata_bytes,
-        "label_carrier_file_bytes": labels.file_bytes,
-        "label_carrier_working_set_bytes": labels.persistent + labels.parser_peak,
-        "label_carrier_persistent_bytes": labels.persistent,
-        "label_parser_transient_peak_bytes": labels.parser_peak,
-        "scan_metadata_file_bytes": metadata.file_bytes,
-        "scan_metadata_working_set_bytes": metadata.persistent + metadata.parser_peak,
-        "scan_metadata_persistent_bytes": metadata.persistent,
-        "scan_metadata_parser_transient_peak_bytes": metadata.parser_peak,
+        **labels.report("label_carrier", "label_parser"),
+        **metadata.report("scan_metadata", "scan_metadata_parser"),
         "external_parser_transient_peak_bytes": parser_peak,
         "mat_preflight_read_budget_bytes": mat_read_budget.limit_bytes,
         "mat_preflight_bytes_read": mat_read_budget.bytes_read,
@@ -406,3 +406,25 @@ def _path_size(path: str) -> int:
     except OSError:
         return 0
     return 0
+
+
+def _eeg_memory(eeg: list[dict[str, Any]]) -> tuple[int, int, list[dict[str, str]]]:
+    """Keep unbounded sources visible, without treating a partial bound as safe."""
+    unbounded_eeg_files = [
+        {
+            "path": str(item["path"]),
+            "reason_code": str(item.get("reason_code") or "unknown"),
+            "reason": str(item.get("estimate_reason") or ""),
+        }
+        for item in eeg
+        if not item.get("size_bound_known", True)
+    ]
+    raw_bytes = sum(
+        int(item["raw_bytes"] if "raw_bytes" in item else item["estimated_raw_bytes"])
+        for item in eeg
+        if item.get("size_bound_known", True)
+    )
+    metadata_bytes = len(eeg) * IMPORT_METADATA_BYTES_PER_FILE + sum(
+        int(item.get("annotations_bytes") or 0) for item in eeg
+    )
+    return raw_bytes, metadata_bytes, unbounded_eeg_files

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -11,6 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.unit.ui.visualization.render_view_spy import publish_panel_state
 from XBrainLab.backend.application import (
     ChangedState,
     CommandResult,
@@ -18,6 +20,10 @@ from XBrainLab.backend.application import (
     SaliencyCommand,
 )
 from XBrainLab.backend.application.capabilities import CommandCapability
+from XBrainLab.backend.application.state import (
+    ApplicationStateSnapshot,
+    SaliencyRunCoverageSnapshot,
+)
 from XBrainLab.backend.study import Study
 from XBrainLab.ui.application_capabilities import CommandReviewContext
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
@@ -34,16 +40,24 @@ def mock_panel(qtbot):
     def unexpected_refresh(*_args, **_kwargs):
         pytest.fail("Staging settings must not refresh results or start computation")
 
-    return SimpleNamespace(
+    staged = []
+
+    def stage(params, *, reviewed_generation):
+        staged.append((params, reviewed_generation))
+        return True
+
+    panel = SimpleNamespace(
+        staged=staged,
         main_window=window,
         pending_saliency_params=None,
         saliency_combo=QComboBox(window),
         saliency_settings_generation=lambda: None,
-        stage_saliency_params=Mock(return_value=True),
+        stage_saliency_params=stage,
         on_update=unexpected_refresh,
         update_info=unexpected_refresh,
         mark_refresh_dirty=unexpected_refresh,
     )
+    return panel
 
 
 @pytest.fixture
@@ -53,12 +67,16 @@ def sidebar(qtbot, mock_panel):
     return widget
 
 
+def _study_sidebar(window):
+    panel = window._materialize_panel(4)
+    assert panel is window.visualization_panel
+    assert panel.sidebar.application_runtime is window.application_runtime
+    return panel.sidebar
+
+
 @pytest.fixture
-def study_sidebar(mock_panel, qtbot, monkeypatch):
-    monkeypatch.setattr(mock_panel.main_window, "study", Study(), raising=False)
-    widget = ControlSidebar(mock_panel)
-    qtbot.addWidget(widget)
-    return widget
+def study_sidebar(make_main_window):
+    return _study_sidebar(make_main_window())
 
 
 def test_sidebar_init(sidebar):
@@ -128,7 +146,7 @@ def test_3d_controls_are_grouped_and_hidden_until_the_ready_3d_tab(mock_panel, q
     ],
 )
 def test_sidebar_set_saliency_uses_query_configuration_readiness(
-    qtbot, monkeypatch, has_epochs, reason
+    make_main_window, modal_alerts, has_epochs, reason
 ):
     from tests.unit.backend.application.application_test_support import (
         _positive_epoch_data,
@@ -139,29 +157,19 @@ def test_sidebar_set_saliency_uses_query_configuration_readiness(
     study = Study()
     if has_epochs:
         study.data_manager.epoch_data = _positive_epoch_data()
-    window = QMainWindow()
-    qtbot.addWidget(window)
-    monkeypatch.setattr(window, "study", study, raising=False)
-    sidebar = ControlSidebar(
-        SimpleNamespace(main_window=window, pending_saliency_params=None)
-    )
-    qtbot.addWidget(sidebar)
-
+    sidebar = _study_sidebar(make_main_window(study))
     service = get_application_service(study)
-    try:
-        capability = service.get_view_publication().capabilities.get("saliency")
-        assert capability.enabled is has_epochs
-        with patch(
-            "XBrainLab.ui.panels.visualization.control_sidebar.show_warning"
-        ) as warning:
-            outcome = sidebar.set_saliency()
+    capability = service.get_view_publication().capabilities.get("saliency")
+    assert capability.enabled is has_epochs
 
-        assert outcome.status is InteractionStatus.BLOCKED
-        assert outcome.message == reason
-        assert not sidebar.findChildren(SaliencySettingDialog)
-        warning.assert_called_once_with(sidebar, "Saliency blocked", reason)
-    finally:
-        service.close()
+    outcome = sidebar.set_saliency()
+
+    assert outcome.status is InteractionStatus.BLOCKED
+    assert outcome.message == reason
+    assert not sidebar.findChildren(SaliencySettingDialog)
+    assert modal_alerts == [
+        (sidebar, AlertSeverity.WARNING, "Saliency blocked", reason)
+    ]
 
 
 def _summary(params):
@@ -178,6 +186,7 @@ def _summary(params):
 def settings_io(monkeypatch, modal_alerts):
     io = SimpleNamespace(
         opened=[],
+        on_open=None,
         choice={"SmoothGrad": {"nt_samples": 5}},
         execute=Mock(return_value=_summary({"SmoothGrad": {"nt_samples": 4}})),
         alerts=modal_alerts,
@@ -185,6 +194,8 @@ def settings_io(monkeypatch, modal_alerts):
 
     def choose(dialog):
         io.opened.append((dialog.parentWidget(), dialog.saliency_params))
+        if io.on_open is not None:
+            io.on_open()
         if io.choice is None:
             return dialog.DialogCode.Rejected
         dialog.saliency_params = io.choice
@@ -207,8 +218,7 @@ def _review(monkeypatch, context, *, fallback=True):
     )
 
 
-def _review_generation(monkeypatch, panel, generation):
-    panel.saliency_settings_generation = lambda: generation
+def _review_generation(monkeypatch, generation):
     _review(
         monkeypatch,
         CommandReviewContext(
@@ -235,7 +245,7 @@ def test_sidebar_set_saliency_dialog_rejection_returns_cancelled(
 
     assert sidebar.set_saliency().status is InteractionStatus.CANCELLED
     assert settings_io.opened == [(sidebar, {})]
-    sidebar.panel.stage_saliency_params.assert_not_called()
+    assert not sidebar.panel.staged
 
 
 def test_sidebar_set_saliency_nonrecoverable_query_failure_returns_failed(
@@ -272,18 +282,56 @@ def test_sidebar_set_saliency_refuses_missing_product_review(
     assert "could not safely complete" in alert[3]
 
 
-def test_sidebar_set_saliency_stages_for_real_study(
-    study_sidebar, settings_io, monkeypatch
+@pytest.mark.parametrize(
+    "republish", [False, True], ids=["current", "changed-during-dialog"]
+)
+def test_sidebar_stages_only_for_the_reviewed_publication(
+    study_sidebar, settings_io, monkeypatch, republish
 ):
-    sidebar = study_sidebar
-    _review_generation(monkeypatch, sidebar.panel, 29)
-
-    assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}},
-        reviewed_generation=29,
+    panel = study_sidebar.panel
+    state = ApplicationStateSnapshot.empty()
+    run = SaliencyRunCoverageSnapshot(plan_index=0, run_index=0, model_name="EEGNet")
+    result = CommandResult.success_result(
+        command_name="visualize",
+        message="Ready",
+        state=replace(
+            state, visualization=replace(state.visualization, saliency_coverage=[run])
+        ),
+        changed_state=ChangedState(),
+        diagnostics={"payload_type": "visualization_summary", "available": True},
     )
-    assert not settings_io.alerts
+    reviewed = publish_panel_state(panel, result)
+    assert panel.saliency_settings_generation() == reviewed.generation
+    _review_generation(monkeypatch, reviewed.generation)
+
+    def publish_newer_result():
+        newer = replace(
+            reviewed, generation=reviewed.generation + 1, revision=reviewed.revision + 1
+        )
+        publish_panel_state(panel, result, publication=newer)
+        assert panel.saliency_settings_generation() == newer.generation
+
+    if republish:
+        settings_io.on_open = publish_newer_result
+    outcome = study_sidebar.set_saliency()
+
+    _assert_query_only(settings_io.execute)
+    assert (
+        settings_io.execute.call_args.kwargs["expected_publication_generation"]
+        == reviewed.generation
+    )
+    assert len(settings_io.opened) == 1
+    if republish:
+        assert outcome.status is InteractionStatus.BLOCKED
+        assert panel.pending_saliency_params is None
+        [alert] = settings_io.alerts
+        assert alert[1] is AlertSeverity.WARNING
+        assert alert[2] == "Review Saliency Settings Again"
+        assert "selected run changed" in alert[3]
+    else:
+        assert outcome.status is InteractionStatus.ACCEPTED
+        assert panel.pending_saliency_params == settings_io.choice
+        assert not settings_io.alerts
 
 
 def test_sidebar_set_saliency_stages_params_without_starting_compute(
@@ -294,18 +342,14 @@ def test_sidebar_set_saliency_stages_params_without_starting_compute(
 
     assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
     _assert_query_only(settings_io.execute)
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"method": "gradient"}, reviewed_generation=None
-    )
+    assert sidebar.panel.staged == [({"method": "gradient"}, None)]
 
 
 def test_sidebar_set_saliency_uses_query_defaults(sidebar, settings_io):
     assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
     assert settings_io.opened == [(sidebar, {"SmoothGrad": {"nt_samples": 4}})]
     _assert_query_only(settings_io.execute)
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}}, reviewed_generation=None
-    )
+    assert sidebar.panel.staged == [({"SmoothGrad": {"nt_samples": 5}}, None)]
 
 
 @pytest.mark.parametrize("query_available", [True, False])
@@ -319,7 +363,7 @@ def test_sidebar_preserves_pending_settings_before_query_defaults(
 
     assert sidebar.set_saliency().status is InteractionStatus.CANCELLED
     assert settings_io.opened == [(sidebar, pending)]
-    sidebar.panel.stage_saliency_params.assert_not_called()
+    assert not sidebar.panel.staged
 
 
 def test_sidebar_missing_query_and_pending_settings_fails_closed(sidebar, settings_io):
@@ -328,7 +372,7 @@ def test_sidebar_missing_query_and_pending_settings_fails_closed(sidebar, settin
     outcome = sidebar.set_saliency()
     assert outcome.status is InteractionStatus.BLOCKED
     assert not settings_io.opened
-    sidebar.panel.stage_saliency_params.assert_not_called()
+    assert not sidebar.panel.staged
     assert settings_io.alerts == [
         (sidebar, AlertSeverity.WARNING, "Saliency blocked", outcome.message)
     ]
@@ -337,33 +381,13 @@ def test_sidebar_missing_query_and_pending_settings_fails_closed(sidebar, settin
 def test_sidebar_set_saliency_binds_reviewed_generation_and_selected_run(
     sidebar, settings_io, monkeypatch
 ):
-    _review_generation(monkeypatch, sidebar.panel, 41)
+    sidebar.panel.saliency_settings_generation = lambda: 41
+    _review_generation(monkeypatch, 41)
 
     assert sidebar.set_saliency().status is InteractionStatus.ACCEPTED
     _assert_query_only(settings_io.execute)
     assert settings_io.execute.call_args.kwargs["expected_publication_generation"] == 41
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}},
-        reviewed_generation=41,
-    )
-
-
-def test_sidebar_set_saliency_surfaces_selection_change_while_dialog_is_open(
-    sidebar, settings_io, monkeypatch
-):
-    _review_generation(monkeypatch, sidebar.panel, 17)
-    sidebar.panel.stage_saliency_params.return_value = False
-    settings_io.execute.return_value = _summary({})
-
-    assert sidebar.set_saliency().status is InteractionStatus.BLOCKED
-    sidebar.panel.stage_saliency_params.assert_called_once_with(
-        {"SmoothGrad": {"nt_samples": 5}},
-        reviewed_generation=17,
-    )
-    [alert] = settings_io.alerts
-    assert alert[1] is AlertSeverity.WARNING
-    assert alert[2] == "Review Saliency Settings Again"
-    assert "selected run changed" in alert[3]
+    assert sidebar.panel.staged == [({"SmoothGrad": {"nt_samples": 5}}, 41)]
 
 
 @pytest.mark.parametrize(

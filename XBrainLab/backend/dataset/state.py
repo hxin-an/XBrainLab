@@ -77,16 +77,10 @@ class DatasetInterpretationPort(DatasetLoadedDataReadPort, Protocol):
     def commit_prepared_import(self, prepared: PreparedDatasetImport) -> None: ...
 
 
-class DatasetLifecyclePort(Protocol):
-    """Dataset reset operations used by lifecycle commands."""
+class DatasetPreprocessPort(Protocol):
+    """Raw recording operations used by preprocessing commands."""
 
-    def clean_dataset(self) -> None: ...
     def reset_preprocess(self) -> None: ...
-
-
-class DatasetChannelSelectionPort(Protocol):
-    """Raw channel-selection mutation used by preprocess commands."""
-
     def prepare_channel_selection(
         self,
         selected_channels: Sequence[str],
@@ -133,6 +127,17 @@ class DatasetStateReadPort(DatasetLoadedDataReadPort, Protocol):
         data: Any,
         target_count: int,
     ) -> list[int]: ...
+
+
+def _optional_int(value: Any, *, nonnegative: bool = False) -> int | None:
+    """Project numeric metadata without treating boolean flags as counts or IDs."""
+    if value is None or type(value) is bool:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return None if nonnegative and number < 0 else number
 
 
 def _read_recording(path: str) -> Any:
@@ -189,12 +194,14 @@ class DatasetStateService:
         target_count: int,
     ) -> list[dict[str, Any]]:
         """Project selected label targets without exposing mutable EEG objects."""
-        if isinstance(target_count, bool) or not isinstance(target_count, int):
-            raise ValueError("target_count must be a non-negative integer.")
-        if target_count < 0:
+        if (
+            isinstance(target_count, bool)
+            or not isinstance(target_count, int)
+            or target_count < 0
+        ):
             raise ValueError("target_count must be a non-negative integer.")
 
-        data_list = list(self.get_loaded_data_list())
+        data_list = self.get_loaded_data_list()
         indices: list[int] = []
         for raw_index in target_indices:
             if isinstance(raw_index, bool):
@@ -225,10 +232,7 @@ class DatasetStateService:
         index: int,
         target_count: int,
     ) -> dict[str, Any]:
-        filepath = self._safe_text_call(data, "get_filepath")
-        filename = self._safe_text_call(data, "get_filename")
-        if not filename:
-            filename = filepath.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        filepath, filename = self._recording_path(data)
         is_raw = self._safe_bool_call(data, "is_raw")
         event_names: list[str] = []
         suggested_event_names: list[str] = []
@@ -243,7 +247,7 @@ class DatasetStateService:
                 event_names = sorted(str(name) for name in raw_event_ids)
                 names_by_code: dict[int, str] = {}
                 for name, raw_code in raw_event_ids.items():
-                    code = self._event_code_or_none(raw_code)
+                    code = _optional_int(raw_code)
                     if code is not None:
                         names_by_code[code] = str(name)
                 if target_count > 0 and names_by_code:
@@ -280,10 +284,7 @@ class DatasetStateService:
     @classmethod
     def project_data_row(cls, data: Any) -> dict[str, Any]:
         """Project one mutable EEG wrapper into an immutable read payload."""
-        filepath = cls._safe_text_call(data, "get_filepath")
-        filename = cls._safe_text_call(data, "get_filename")
-        if not filename:
-            filename = filepath.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        filepath, filename = cls._recording_path(data)
 
         is_raw = cls._safe_bool_call(data, "is_raw")
         mne_data = cls._safe_call(data, "get_mne")
@@ -296,11 +297,15 @@ class DatasetStateService:
             "filename": filename,
             "subject": cls._safe_text_call(data, "get_subject_name"),
             "session": cls._safe_text_call(data, "get_session_name"),
-            "n_channels": cls._safe_int_call(data, "get_nchan"),
+            "n_channels": _optional_int(
+                cls._safe_call(data, "get_nchan"), nonnegative=True
+            ),
             "sampling_frequency": finite_float_or_none(
                 cls._safe_call(data, "get_sfreq")
             ),
-            "epochs_length": cls._safe_int_call(data, "get_epochs_length"),
+            "epochs_length": _optional_int(
+                cls._safe_call(data, "get_epochs_length"), nonnegative=True
+            ),
             "is_raw": is_raw,
             "labels_imported": cls._safe_bool_call(data, "is_labels_imported"),
             "channels": channels,
@@ -560,6 +565,12 @@ class DatasetStateService:
         loader = EventLoader(data)
         return [int(item) for item in loader.smart_filter(int(target_count))]
 
+    @classmethod
+    def _recording_path(cls, data: Any) -> tuple[str, str]:
+        filepath = cls._safe_text_call(data, "get_filepath")
+        filename = cls._safe_text_call(data, "get_filename")
+        return filepath, filename or filepath.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
     @staticmethod
     def _read_raw_event_ids(data: Any) -> Mapping[Any, Any]:
         event_reader = getattr(data, "get_raw_event_list", None)
@@ -572,15 +583,6 @@ class DatasetStateService:
         if not isinstance(raw_event_ids, Mapping):
             raise RuntimeError("raw event-code mapping is unavailable")
         return raw_event_ids
-
-    @staticmethod
-    def _event_code_or_none(raw_code: Any) -> int | None:
-        if type(raw_code) is bool:
-            return None
-        try:
-            return int(raw_code)
-        except (TypeError, ValueError, OverflowError):
-            return None
 
     @staticmethod
     def _safe_call(data: Any, method_name: str) -> Any | None:
@@ -603,17 +605,6 @@ class DatasetStateService:
         return value if type(value) is bool else False
 
     @classmethod
-    def _safe_int_call(cls, data: Any, method_name: str) -> int | None:
-        value = cls._safe_call(data, method_name)
-        if value is None or type(value) is bool:
-            return None
-        try:
-            converted = int(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return converted if converted >= 0 else None
-
-    @classmethod
     def _safe_filter_range(
         cls,
         data: Any,
@@ -632,18 +623,11 @@ class DatasetStateService:
             summary = {"source": "error"}
         if not isinstance(summary, dict):
             summary = {}
-        count = summary.get("count")
-        if type(count) is bool:
-            count = None
-        elif count is not None:
-            try:
-                count = max(0, int(count))
-            except (TypeError, ValueError, OverflowError):
-                count = None
+        count = _optional_int(summary.get("count"))
         labels = summary.get("labels")
         return {
             "available": bool(summary.get("available", False)),
-            "count": count,
+            "count": max(0, count) if count is not None else None,
             "labels": (
                 [str(label) for label in labels]
                 if isinstance(labels, (list, tuple, set))

@@ -1,5 +1,6 @@
 """Tests for frame-aware multi-screen window placement helpers."""
 
+import pytest
 from PyQt6.QtCore import QPoint, QRect, QSize
 
 from XBrainLab.ui.window_placement import (
@@ -41,50 +42,28 @@ def _reported_offset_screens() -> list[ScreenGeometry]:
     ]
 
 
-def test_choose_screen_prefers_restored_window_center_on_second_monitor():
-    restored_top_edge = QRect(2200, 0, 760, 520)
-
+@pytest.mark.parametrize(
+    ("restored", "cursor", "expected"),
+    [
+        (QRect(2200, 0, 760, 520), QPoint(200, 200), 1),
+        (QRect(-8000, -8000, 760, 520), QPoint(2300, 400), 1),
+        (QRect(-8000, -8000, 760, 520), QPoint(-1000, -1000), 0),
+    ],
+    ids=["restored", "cursor", "primary"],
+)
+def test_screen_selection_priority(restored, cursor, expected):
     assert (
         choose_screen_index_for_rect(
-            restored_top_edge,
-            _dual_screens(),
-            cursor_pos=QPoint(200, 200),
-            primary_index=0,
+            restored, _dual_screens(), cursor_pos=cursor, primary_index=0
         )
-        == 1
-    )
-
-
-def test_choose_screen_falls_back_to_cursor_then_primary():
-    offscreen = QRect(-8000, -8000, 760, 520)
-
-    assert (
-        choose_screen_index_for_rect(
-            offscreen,
-            _dual_screens(),
-            cursor_pos=QPoint(2300, 400),
-            primary_index=0,
-        )
-        == 1
-    )
-    assert (
-        choose_screen_index_for_rect(
-            offscreen,
-            _dual_screens(),
-            cursor_pos=QPoint(-1000, -1000),
-            primary_index=0,
-        )
-        == 0
+        == expected
     )
 
 
 def test_offset_monitor_gap_cursor_falls_back_to_primary():
     assert (
         choose_screen_index_for_rect(
-            None,
-            _reported_offset_screens(),
-            cursor_pos=QPoint(0, 0),
-            primary_index=1,
+            None, _reported_offset_screens(), cursor_pos=QPoint(0, 0), primary_index=1
         )
         == 1
     )
@@ -115,26 +94,17 @@ def test_geometry_health_rejects_top_edge_and_frame_outside_screen():
     healthy = QRect(2180, 96, 760, 520)
     bad_frame = QRect(2172, -4, 776, 552)
 
-    for client in (top_center, top_right):
+    for client, frame in ((top_center, None), (top_right, None), (healthy, bad_frame)):
         assert not is_window_geometry_usable(
             client,
             available_geometry=available,
             screen_geometry=full,
+            frame_geometry=frame,
             min_size=min_size,
             edge_margin=16,
             top_drag_margin=48,
             bottom_margin=24,
         )
-    assert not is_window_geometry_usable(
-        healthy,
-        available_geometry=available,
-        screen_geometry=full,
-        frame_geometry=bad_frame,
-        min_size=min_size,
-        edge_margin=16,
-        top_drag_margin=48,
-        bottom_margin=24,
-    )
 
 
 def test_bounded_position_preserves_native_titlebar_space():

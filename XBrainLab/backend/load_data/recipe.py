@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Any, BinaryIO
 from XBrainLab.backend.event_semantics import nonblank_class_map
 
 from .applied import AppliedInterpretation, serialize_interpretation
-from .choices import CARRIER_CHOICE_FIELDS, nested_string_mapping, string_mapping
+from .choices import nested_string_mapping, reviewed_carrier_fields, string_mapping
 from .event_values import external_label_decisions
 from .metadata import (
     RECORDING_ENTITIES,
@@ -20,8 +21,8 @@ from .metadata import (
 )
 from .path_identity import file_choice_keys
 from .public_projection import (
-    project_bids_review,
     project_label_carrier_plan,
+    project_review_evidence,
 )
 
 IMPORT_RECIPE_MAX_BYTES = 1_048_576
@@ -79,7 +80,9 @@ class ImportRecipe:
     def _project(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
         """Bound derived evidence before traversing the replay payload."""
         return replace(
-            self, label_carrier_plan=rows, bids=_persisted_bids_review(self.bids)
+            self,
+            label_carrier_plan=rows,
+            bids=project_review_evidence(self.bids, "event_validation"),
         ).to_dict()
 
     def write_json(self, path: str) -> None:
@@ -89,11 +92,7 @@ class ImportRecipe:
         encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode(
             "utf-8",
         )
-        if len(encoded) > IMPORT_RECIPE_MAX_BYTES:
-            raise ImportRecipeTooLargeError(
-                path=target,
-                file_bytes_at_least=len(encoded),
-            )
+        _check_recipe_size(target, encoded)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(encoded)
 
@@ -102,35 +101,20 @@ def _persisted_label_carrier_plan(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Bound only known derived review sections; preserve replay choices verbatim."""
-    persisted: list[dict[str, Any]] = []
+    # A raw label can itself be named "event_code_label_counts". Only discard
+    # the preview count at the top level of each carrier.
+    persisted = []
     for row in rows:
-        item = dict(row)
-        # This top-level count map is preview-only.  Do not project the whole
-        # row: arbitrary raw label values can legitimately equal this key.
-        item.pop("event_code_label_counts", None)
-        for key in (
+        item = project_review_evidence(
+            row,
             "placement_reviews",
             "bids_event_review",
             "bids_event_review_by_target",
             "selected_anchor_stats",
             "selected_duration_stats",
-        ):
-            evidence = item.get(key)
-            if isinstance(evidence, dict):
-                [projected] = project_label_carrier_plan([{key: evidence}])
-                item[key] = projected[key]
+        )
+        item.pop("event_code_label_counts", None)
         persisted.append(item)
-    return persisted
-
-
-def _persisted_bids_review(bids: dict[str, Any]) -> dict[str, Any]:
-    """Bound BIDS event-validation evidence without changing BIDS admission data."""
-    persisted = dict(bids)
-    event_validation = persisted.get("event_validation")
-    if isinstance(event_validation, dict):
-        persisted["event_validation"] = project_bids_review(
-            {"event_validation": event_validation},
-        )["event_validation"]
     return persisted
 
 
@@ -145,12 +129,16 @@ def load_import_recipe(path: str) -> ImportRecipe:
 def read_import_recipe_bytes(target: Path, handle: BinaryIO) -> bytes:
     """Read at most one byte beyond the limit from the already opened file."""
     encoded = handle.read(IMPORT_RECIPE_MAX_BYTES + 1)
+    _check_recipe_size(target, encoded)
+    return encoded
+
+
+def _check_recipe_size(target: Path, encoded: bytes) -> None:
     if len(encoded) > IMPORT_RECIPE_MAX_BYTES:
         raise ImportRecipeTooLargeError(
             path=target,
             file_bytes_at_least=len(encoded),
         )
-    return encoded
 
 
 def parse_import_recipe(encoded: bytes) -> ImportRecipe:
@@ -174,7 +162,7 @@ def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
         selected_eeg_files=[
             str(item) for item in payload.get("selected_eeg_files", [])
         ],
-        bids=_mapping_copy(payload.get("bids")),
+        bids=dict(_choice_mapping(payload, "bids")),
         metadata=[
             file_metadata_from_dict(item) for item in payload.get("metadata", [])
         ],
@@ -193,10 +181,12 @@ def import_recipe_from_dict(payload: dict[str, Any]) -> ImportRecipe:
         ],
         event_roles=string_mapping(labels.get("event_roles")),
         class_map=string_mapping(labels.get("class_map")),
-        internal_event_selection=_mapping_copy(labels.get("internal_event_selection")),
+        internal_event_selection=dict(
+            _choice_mapping(labels, "internal_event_selection")
+        ),
         run_event_mappings=nested_string_mapping(labels.get("run_event_mappings")),
         label_imports=_mapping_rows(labels.get("label_imports", [])),
-        content_identity=_mapping_copy(labels.get("content_identity")),
+        content_identity=dict(_choice_mapping(labels, "content_identity")),
     )
 
 
@@ -204,8 +194,9 @@ def _mapping_rows(rows: list[Any]) -> list[dict[str, Any]]:
     return [dict(item) for item in rows if isinstance(item, dict)]
 
 
-def _mapping_copy(value: object) -> dict[str, Any]:
-    return dict(value) if isinstance(value, dict) else {}
+def _choice_mapping(row: dict[str, Any], key: str) -> dict[Any, Any]:
+    value = row.get(key)
+    return value if isinstance(value, dict) else {}
 
 
 def build_import_recipe(
@@ -262,35 +253,21 @@ def choices_from_import_recipe(recipe: ImportRecipe) -> dict[str, Any]:
     if recipe.skip_labels:
         choices["skip_labels"] = True
         return choices
-    if recipe.label_sources:
-        choices["label_sources"] = list(recipe.label_sources)
-    if recipe.label_carrier:
-        choices["label_carrier"] = recipe.label_carrier
-    if recipe.excluded_label_carriers:
-        choices["excluded_label_carriers"] = list(recipe.excluded_label_carriers)
-    required_label_carriers = required_label_carriers_from_recipe(recipe)
-    if required_label_carriers:
-        choices["required_label_carriers"] = required_label_carriers
-    label_carrier_choices = _label_carrier_choices_from_recipe(
-        recipe.label_carrier_plan,
-        legacy_class_map=recipe.class_map,
-        label_imports=recipe.label_imports,
-    )
-    if label_carrier_choices:
-        choices["label_carrier_choices"] = label_carrier_choices
-    if recipe.event_roles:
-        choices["event_roles"] = dict(recipe.event_roles)
-    internal_event_recipe = bool(recipe.internal_event_selection) or (
-        recipe.label_carrier == "embedded_events"
-    )
-    if recipe.class_map and internal_event_recipe:
-        choices["class_map"] = dict(recipe.class_map)
-    if recipe.internal_event_selection:
-        choices["internal_event_selection"] = dict(recipe.internal_event_selection)
-    if recipe.run_event_mappings:
-        choices["run_event_mappings"] = {
+    labels = {
+        "label_sources": list(recipe.label_sources),
+        "label_carrier": recipe.label_carrier,
+        "excluded_label_carriers": list(recipe.excluded_label_carriers),
+        "required_label_carriers": required_label_carriers_from_recipe(recipe),
+        "label_carrier_choices": _label_carrier_choices_from_recipe(recipe),
+        "event_roles": dict(recipe.event_roles),
+        "internal_event_selection": dict(recipe.internal_event_selection),
+        "run_event_mappings": {
             str(key): dict(value) for key, value in recipe.run_event_mappings.items()
-        }
+        },
+    }
+    if recipe.internal_event_selection or recipe.label_carrier == "embedded_events":
+        labels["class_map"] = dict(recipe.class_map)
+    choices.update((key, value) for key, value in labels.items() if value)
     return choices
 
 
@@ -298,12 +275,14 @@ def required_label_carriers_from_recipe(recipe: ImportRecipe | None) -> list[str
     """Read persisted carrier and plan identities together for replay and review."""
     if recipe is None or recipe.skip_labels:
         return []
-    paths = list(recipe.label_carriers)
-    paths.extend(
-        row.get("path", "")
-        for row in recipe.label_carrier_plan
-        if isinstance(row, dict)
+    planned = (
+        row.get("path") for row in recipe.label_carrier_plan if isinstance(row, dict)
     )
+    return recipe_paths([*recipe.label_carriers, *planned])
+
+
+def recipe_paths(paths: Iterable[Any]) -> list[str]:
+    """Compare and replay the same ordered paths, dropping blank legacy entries."""
     normalized = (str(value or "").strip() for value in paths)
     return list(dict.fromkeys(path for path in normalized if path))
 
@@ -333,28 +312,17 @@ def _choice_values(row: dict[str, Any], key: str) -> list[str]:
     return [text for item in row.get(key, []) if (text := str(item).strip())]
 
 
-def _choice_mapping(row: dict[str, Any], key: str) -> dict[Any, Any]:
-    value = row.get(key)
-    return value if isinstance(value, dict) else {}
-
-
 def _label_carrier_choices_from_recipe(
-    label_carrier_plan: list[dict[str, Any]],
-    *,
-    legacy_class_map: dict[str, str] | None = None,
-    label_imports: list[dict[str, Any]] | None = None,
+    recipe: ImportRecipe,
 ) -> dict[str, dict[str, Any]]:
     choices: dict[str, dict[str, Any]] = {}
+    reviewed_values: set[str] = set()
     suggestions: dict[str, str] | None = None
-    for carrier in label_carrier_plan:
+    for carrier in recipe.label_carrier_plan:
         path = str(carrier.get("path") or "").strip()
         if not path:
             continue
-        carrier_choices: dict[str, Any] = {
-            choice_key: value
-            for choice_key, recipe_key in CARRIER_CHOICE_FIELDS.items()
-            if (value := str(carrier.get(recipe_key) or "").strip())
-        }
+        carrier_choices: dict[str, Any] = reviewed_carrier_fields(carrier)
         target_files = _choice_values(carrier, "selected_target_files")
         if target_files:
             carrier_choices["target_files"] = list(dict.fromkeys(target_files))
@@ -369,10 +337,11 @@ def _label_carrier_choices_from_recipe(
             if isinstance(decision, dict)
         }
         if value_decisions:
+            reviewed_values.add(path)
             carrier_choices["value_decisions"] = value_decisions
-        elif legacy_class_map:
+        elif recipe.class_map:
             if suggestions is None:
-                suggestions = nonblank_class_map(legacy_class_map)
+                suggestions = nonblank_class_map(recipe.class_map)
             carrier_choices["value_decisions"] = {
                 raw_value: {
                     "suggested_name": class_name,
@@ -383,13 +352,46 @@ def _label_carrier_choices_from_recipe(
             }
         if carrier_choices:
             choices[path] = carrier_choices
-    _merge_label_import_audit_choices(choices, label_imports or [])
+    _merge_label_import_audit_choices(
+        choices, recipe.label_imports or [], reviewed_values
+    )
     return choices
+
+
+def _audit_targets(record: dict[str, Any]) -> dict[str, list[str]]:
+    # Resolve duplicate normalized targets before grouping by carrier.
+    file_mapping = {
+        str(target).strip(): str(carrier).strip()
+        for target, carrier in _choice_mapping(record, "file_mapping").items()
+        if str(target).strip() and str(carrier).strip()
+    }
+    targets_by_carrier: dict[str, list[str]] = {}
+    for target, carrier in file_mapping.items():
+        targets_by_carrier.setdefault(carrier, []).append(target)
+    return targets_by_carrier
+
+
+def _restore_carrier_binding(
+    carrier_choices: dict[str, Any],
+    config: dict[str, Any],
+    targets: list[str],
+) -> None:
+    for key in ("label_field", "anchor", "duration_field"):
+        value = str(config.get(key) or "").strip()
+        if value:
+            carrier_choices[key] = value
+    if targets:
+        carrier_choices["target_files"] = targets
+        if len(targets) == 1:
+            carrier_choices["target_file"] = targets[0]
+        else:
+            carrier_choices.pop("target_file", None)
 
 
 def _merge_label_import_audit_choices(
     choices: dict[str, dict[str, Any]],
     label_imports: list[dict[str, Any]],
+    reviewed_values: set[str],
 ) -> None:
     """Replay complete legacy label-import choices retained in recipe audit rows."""
     reviewed_targets = {
@@ -398,15 +400,7 @@ def _merge_label_import_audit_choices(
     for record in label_imports:
         if not isinstance(record, dict):
             continue
-        # Resolve duplicate normalized targets before grouping by carrier.
-        file_mapping = {
-            str(target).strip(): str(carrier).strip()
-            for target, carrier in _choice_mapping(record, "file_mapping").items()
-            if str(target).strip() and str(carrier).strip()
-        }
-        targets_by_carrier: dict[str, list[str]] = {}
-        for target, carrier in file_mapping.items():
-            targets_by_carrier.setdefault(carrier, []).append(target)
+        targets_by_carrier = _audit_targets(record)
         label_configs = {
             str(carrier).strip(): config
             for carrier, config in _choice_mapping(record, "label_configs").items()
@@ -424,17 +418,9 @@ def _merge_label_import_audit_choices(
         for carrier in carriers:
             carrier_choices = choices.setdefault(carrier, {})
             config = label_configs.get(carrier, {})
-            for key in ("label_field", "anchor", "duration_field"):
-                value = str(config.get(key) or "").strip()
-                if value:
-                    carrier_choices[key] = value
-            targets = sorted(targets_by_carrier.get(carrier, []))
-            if targets:
-                carrier_choices["target_files"] = targets
-                if len(targets) == 1:
-                    carrier_choices["target_file"] = targets[0]
-                else:
-                    carrier_choices.pop("target_file", None)
+            _restore_carrier_binding(
+                carrier_choices, config, sorted(targets_by_carrier.get(carrier, []))
+            )
             # The audit summary is a union. A per-file selection takes precedence.
             own_codes = config.get("target_event_codes")
             if isinstance(own_codes, list) and own_codes:
@@ -444,7 +430,7 @@ def _merge_label_import_audit_choices(
                     carrier_choices["target_event_codes"] = selected_events
                 else:
                     carrier_choices.pop("target_event_codes", None)
-            if class_map:
+            if class_map and carrier not in reviewed_values:
                 carrier_choices["value_decisions"] = {
                     **external_label_decisions(class_map),
                     **_choice_mapping(carrier_choices, "value_decisions"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import subprocess
 import sys
 from typing import Any
 
@@ -156,3 +157,65 @@ def test_selectable_upstream_model_builds_and_supports_finite_gradient(
 
     del output, inputs, model
     gc.collect()
+
+
+def test_sleep_lstm_step_preserves_dropout_and_gradients() -> None:
+    from XBrainLab.backend.model_base.model_catalog import _sleep_lstm_step
+
+    layer = torch.nn.LSTM(
+        8, 4, num_layers=2, dropout=0.5, bidirectional=True, batch_first=True
+    )
+    inputs = torch.randn(3, 1, 8, requires_grad=True)
+    params = (inputs, *layer.parameters())
+    for training in (False, True):
+        layer.train(training)
+        torch.manual_seed(421)
+        expected, state = layer(inputs)
+        reference = torch.autograd.grad(expected.sum(), params)
+        torch.manual_seed(421)
+        actual, actual_state = _sleep_lstm_step(layer, inputs)
+        torch.testing.assert_close(actual_state, state)
+        torch.testing.assert_close(actual, expected)
+        for grad, target in zip(
+            torch.autograd.grad(actual.sum(), params), reference, strict=True
+        ):
+            torch.testing.assert_close(grad, target)
+
+
+def test_deepsleepnet_training_process_exits_cleanly() -> None:
+    # The crash occurs during native teardown, after all tensor checks succeed.
+    script = """
+import sys
+import torch
+from XBrainLab.backend.model_base.model_catalog import get_model_spec
+
+use_cuda = sys.platform == "win32" and torch.cuda.is_available()
+device = "cuda" if use_cuda else "cpu"
+spec = get_model_spec("braindecode.deepsleepnet")
+model = spec.factory(n_classes=2, channels=4, samples=257, sfreq=128.0).to(device)
+assert model.bilstm.dropout == 0.5
+x = torch.randn(2, 4, 257, device=device)
+features = torch.randn(2, 1, model.bilstm.input_size, device=device)
+assert not torch.equal(model.bilstm(features)[0], model.bilstm(features)[0])
+model.train()(x).square().mean().backward()
+for param in model.bilstm.parameters():
+    assert param.grad is not None and torch.isfinite(param.grad).all()
+model.eval()
+assert torch.equal(model.bilstm(features)[0], model.bilstm(features)[0])
+saliency, = torch.autograd.grad(model(x.requires_grad_()).sum(), x)
+assert torch.isfinite(saliency).all()
+if device == "cuda":
+    torch.cuda.synchronize()
+print("backward complete", x.device.type, flush=True)
+"""
+    result = subprocess.run(  # noqa: S603 - current interpreter, fixed test code
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    use_cuda = sys.platform == "win32" and torch.cuda.is_available()
+    expected = "cuda" if use_cuda else "cpu"
+    assert f"backward complete {expected}" in result.stdout, result.stderr
+    assert result.returncode == 0, (result.returncode, result.stderr)

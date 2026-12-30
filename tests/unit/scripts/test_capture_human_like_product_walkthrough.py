@@ -46,29 +46,14 @@ from scripts.validation.capture_artifacts import (
 )
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.capture_human_like_product_walkthrough import (
-    REQUIRED_PHASES,
-    SCREENSHOT_NAMES,
-    _assert_assistant_dock_rendered,
-    _assert_main_navigation_rendered,
-    _assert_right_panels_rendered,
-    _assert_step_navigation_rendered,
-    _data_import_visual_evidence_failures,
-    _grab_widget_to_path,
     _required_command_payload,
-    _use_native_window_capture,
-    build_pass_fail_summary,
-    build_ui_quality_review,
-    build_workflow_contract_failures,
-    capture_named,
     claim_boundary,
     dataset_page_geometry,
     finalize_walkthrough_after_close,
-    forbidden_visible_text,
-    is_nearly_black,
     publish_artifact_run,
     settle_window_geometry_for_capture,
-    visible_widget_snapshot,
 )
+from scripts.validation.human_like_walkthrough import rendering, report
 from scripts.validation.human_like_walkthrough.capture import (
     isolated_assistant_settings,
 )
@@ -82,6 +67,8 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_PROCESSING_REQUEST,
     ASSISTANT_STOPPED_MESSAGE,
     ASSISTANT_WORKFLOW_CLARIFICATION_MESSAGE,
+    REQUIRED_PHASES,
+    SCREENSHOT_NAMES,
 )
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
@@ -106,6 +93,28 @@ from scripts.validation.human_like_walkthrough.readiness import (
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block as _assert_region_has_no_unpainted_block,
+)
+from scripts.validation.human_like_walkthrough.readiness import (
+    frame_readiness_payload,
+    is_nearly_black,
+    png_frame_is_nonblank,
+)
+from scripts.validation.human_like_walkthrough.rendering import (
+    _assert_assistant_dock_rendered,
+    _assert_main_navigation_rendered,
+    _assert_right_panels_rendered,
+    _assert_step_navigation_rendered,
+    _grab_widget_to_path,
+    _use_native_window_capture,
+    capture_named,
+    visible_widget_snapshot,
+)
+from scripts.validation.human_like_walkthrough.report import (
+    _data_import_visual_evidence_failures,
+    build_pass_fail_summary,
+    build_ui_quality_review,
+    build_workflow_contract_failures,
+    forbidden_visible_text,
 )
 from scripts.validation.human_like_walkthrough.resources import (
     _ru_maxrss_kb,
@@ -170,7 +179,7 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
     monkeypatch, tmp_path_factory, capture_fails, nested
 ) -> None:
     # Leave room for the real repository/revision cache hierarchy on Windows.
-    tmp_path = tmp_path_factory.mktemp("as")
+    tmp_path = publication_io_path(tmp_path_factory.mktemp("as"))
     host_path = tmp_path / "host" / "settings.json"
     legacy_path = tmp_path / "legacy-settings.json"
     assert LLMConfig().save_to_file(str(host_path))
@@ -182,14 +191,8 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
     monkeypatch.setattr(
         LLMConfig, "_legacy_settings_path", staticmethod(lambda: str(legacy_path))
     )
-    original_bindings = {
-        name: LLMConfig.__dict__[name]
-        for name in (
-            "_default_settings_path",
-            "_legacy_settings_path",
-            "load_from_file",
-        )
-    }
+    protected = ("_default_settings_path", "_legacy_settings_path", "load_from_file")
+    original_bindings = {name: vars(LLMConfig)[name] for name in protected}
 
     expected_exit = (
         pytest.raises(RuntimeError, match="capture failed")
@@ -227,8 +230,7 @@ def test_assistant_settings_isolation_builds_a_complete_pinned_model_snapshot(
     assert LLMConfig._default_settings_path() == str(host_path)
     assert os.environ.get("XBRAINLAB_MODEL_CACHE_DIR") == host_cache
     assert all(
-        LLMConfig.__dict__[name] is binding
-        for name, binding in original_bindings.items()
+        vars(LLMConfig)[name] is binding for name, binding in original_bindings.items()
     )
     if not capture_fails:
         assert isolation.evidence["host_config_unchanged"] is True
@@ -1033,7 +1035,7 @@ def test_capture_named_settles_layout_before_recording(
     qtbot.addWidget(widget)
     widget.resize(420, 760)
     widget.show()
-    capture = walkthrough_module.capture_widget
+    capture = rendering.capture_widget
     calls: list[str] = []
 
     def relayout():
@@ -1046,7 +1048,7 @@ def test_capture_named_settles_layout_before_recording(
         assert widget.text() == "Walkthrough screenshot"
         return capture(target, path)
 
-    monkeypatch.setattr(walkthrough_module, "capture_widget", record)
+    monkeypatch.setattr(rendering, "capture_widget", record)
     QTimer.singleShot(0, relayout)
     readiness = {}
     result = capture_named(
@@ -1119,7 +1121,9 @@ def test_only_current_run_captures_supply_frame_readiness(
 
     first = capture_review()
     assert first["frame_readiness_coverage"]
-    assert first["screenshot_review"][0]["frame_readiness"]["stable"]
+    readiness = first["screenshot_review"][0]["frame_readiness"]
+    assert readiness["stable"]
+    assert readiness["required_regions"] == ["Complete widget"]
 
     second = capture_review()
     previous, current = second["screenshot_review"]
@@ -1146,6 +1150,8 @@ def test_only_current_run_captures_supply_frame_readiness(
         ("max_changed_pixel_ratio", 0.13),
         ("required_regions", [None]),
         ("reference_validated", True),
+        ("reference_comparison_count", False),
+        ("consecutive_complete_frames", 2.0),
     ],
 )
 def test_live_review_rejects_invalid_frame_measurements(tmp_path, field, damage):
@@ -1153,7 +1159,7 @@ def test_live_review_rejects_invalid_frame_measurements(tmp_path, field, damage)
     image = Image.new("RGB", (100, 40))
     ImageDraw.Draw(image).rectangle((20, 10, 80, 30), fill="white")
     image.save(screenshot)
-    readiness = walkthrough_module.frame_readiness_payload(
+    readiness = frame_readiness_payload(
         changed_pixel_ratio=0.01, required_regions=["main navigation"]
     )
 
@@ -1228,10 +1234,6 @@ def test_capture_frame_readiness_requires_stable_consecutive_frames(tmp_path) ->
 
 @pytest.fixture
 def capture_dock(qtbot, monkeypatch, tmp_path):
-    # Control the backing stores independently of the host screen's scale.
-    monkeypatch.setattr(
-        walkthrough_module, "_use_native_window_capture", lambda **_: False
-    )
     window = QMainWindow()
     qtbot.addWidget(window)
     window.resize(640, 420)
@@ -1253,9 +1255,13 @@ def capture_dock(qtbot, monkeypatch, tmp_path):
             composed.fill(QColor("#101418"))
             with QPainter(composed) as painter:
                 painter.fillRect(dock.geometry(), QColor(composed_color))
-        monkeypatch.setattr(window, "grab", lambda: composed)
-        monkeypatch.setattr(dock, "grab", lambda: direct)
-        assert dock.grab().toImage().pixelColor(0, 0) == QColor(direct_color)
+
+        def read_surface(widget):
+            assert widget in (window, dock)
+            return composed if widget is window else direct
+
+        monkeypatch.setattr(rendering, "_grab_capture_surface", read_surface)
+        assert direct.toImage().pixelColor(0, 0) == QColor(direct_color)
         output = tmp_path / "dock.png"
         _grab_widget_to_path(dock, output)
         with Image.open(output) as image:
@@ -1345,7 +1351,11 @@ def import_wizard(qtbot):
 def test_step_navigation_pixel_guard_rejects_unpainted_label(import_wizard, tmp_path):
     wizard = import_wizard
     path = _save_grab(wizard, tmp_path / "stepper.png")
-    _assert_step_navigation_rendered(wizard, path)
+    assert _assert_step_navigation_rendered(wizard, path) == [
+        "Import Review stepper",
+        "Import Review summary",
+        "Import footer",
+    ]
 
     first = wizard.step_labels[0]
     origin = first.mapTo(wizard, QPoint())
@@ -1473,9 +1483,7 @@ def _paint_root(qtbot, *, size: tuple[int, int] | None = None) -> QWidget:
 
 
 def _check_painted(root: QWidget, frame: Path, control: QWidget, name: str) -> None:
-    walkthrough_module._assert_text_controls_rendered(
-        root, frame, [control], surface_name=name
-    )
+    rendering._assert_text_controls_rendered(root, frame, [control], surface_name=name)
 
 
 @pytest.mark.parametrize(
@@ -1518,11 +1526,9 @@ def test_unwrapped_label_probe_uses_widget_logical_font_metrics(
     def reject_device_independent_layout(*_args, **_kwargs):
         raise AssertionError("unwrapped labels must use the widget's logical metrics")
 
-    monkeypatch.setattr(
-        walkthrough_module, "QTextLayout", reject_device_independent_layout
-    )
+    monkeypatch.setattr(rendering, "QTextLayout", reject_device_independent_layout)
 
-    probes = walkthrough_module._label_text_line_probes(
+    probes = rendering._label_text_line_probes(
         label,
         label.text(),
         surface_name="Aligned interpretation summary",
@@ -1631,7 +1637,7 @@ def test_workflow_sidebar_guard_requires_visible_painted_action(
     widget = _show_right_panel(qtbot, action)
 
     complete = _save_grab(widget, tmp_path / "sidebar-complete.png")
-    _assert_right_panels_rendered(widget, complete)
+    assert _assert_right_panels_rendered(widget, complete) == ["Workflow sidebar"]
 
     blank = tmp_path / "sidebar-blank.png"
     Image.new("RGB", (420, 260), "#1e1e1e").save(blank)
@@ -1656,9 +1662,11 @@ def test_right_panel_guard_accepts_declared_read_only_information(
     _assert_right_panels_rendered(widget, screenshot)
 
 
+@pytest.mark.parametrize("hidden_panel", [False, True])
 def test_right_panel_guard_accepts_compact_main_window_layout(
     qtbot,
     tmp_path,
+    hidden_panel,
 ) -> None:
     window = QMainWindow()
     qtbot.addWidget(window)
@@ -1672,9 +1680,16 @@ def test_right_panel_guard_accepts_compact_main_window_layout(
     window_state.nav_btns = [QPushButton("Dataset", central)]
     window_state.stack = object()
     window_state.compact_nav_combo = compact_navigation
+    if hidden_panel:
+        sidebar = QWidget(central)
+        sidebar.setObjectName("RightPanel")
+        sidebar.hide()
     screenshot = _show_and_grab(qtbot, window, tmp_path / "compact-main-window.png")
 
-    _assert_right_panels_rendered(window, screenshot)
+    assert _assert_right_panels_rendered(window, screenshot) == []
+    compact_navigation.hide()
+    with pytest.raises(RuntimeError, match="missing its workflow sidebar"):
+        _assert_right_panels_rendered(window, screenshot)
 
 
 @pytest.fixture
@@ -1694,7 +1709,8 @@ def test_assistant_loading_guard_requires_composer_and_send_to_be_painted(
     panel = ready_chat
     complete = _save_grab(panel, tmp_path / SCREENSHOT_NAMES["assistant_empty"])
     with patch.object(Image, "open", wraps=Image.open) as decoded:
-        walkthrough_module._assert_capture_frame_rendered(panel, complete)
+        regions = rendering._assert_capture_frame_rendered(panel, complete)
+    assert regions == ["Assistant composer", "Assistant activity", "Assistant feedback"]
     decoded.assert_called_once_with(complete)
 
     blank = tmp_path / "assistant-loading-controls-blank.png"
@@ -1775,7 +1791,7 @@ def test_publishing_preserves_references_to_a_sibling_capture(tmp_path):
     staging = tmp_path / "run"
     destination = tmp_path / "current"
     sibling = str(tmp_path / "run-original" / "source.fif")
-    result = walkthrough_module._relocate_artifact_payload(
+    result = report.relocate_artifact_payload(
         {"directory": str(staging), "paths": [str(staging / "frame.png"), sibling]},
         staging,
         destination,
@@ -1845,23 +1861,55 @@ def test_unverified_run_keeps_previous_success_and_publishes_failure(
         assert "phase sequence" in payload["failure_reason"]
 
 
-@pytest.fixture
-def scan_command():
-    return SimpleNamespace(
-        ok=True,
-        command_name="scan_source",
-        message="Scan ready.",
-        error_type=SimpleNamespace(value="none"),
-        diagnostics={
-            "payload_type": "scan_result",
-            "scan_result": {"scan_id": "scan:1", "eeg_files": ["a.fif"]},
-        },
+@pytest.fixture(scope="module")
+def recorded_workflow(tmp_path_factory, qapp):
+    """Capture a real scan, previewed split and confirmed reset once per process."""
+    from scripts.validation.training_evidence_fixture import (
+        write_training_ready_raw_fif,
+    )
+    from tests.integration.data_interpretation_support import (
+        bandpass_for_training,
+        embedded_fif_commands,
+        execute_ok,
+    )
+    from XBrainLab.backend.application import (
+        CreateEpochCommand,
+        NewSessionCommand,
+        get_application_service,
     )
 
+    root = tmp_path_factory.mktemp("split")
+    source = write_training_ready_raw_fif(root / "input_raw.fif")
+    service = get_application_service(Study())
+    try:
+        first, *rest = embedded_fif_commands(source)
+        scan = execute_ok(service, first)
+        execute_ok(service, *rest)
+        bandpass_for_training(service)
+        execute_ok(service, CreateEpochCommand(t_min=0.0, t_max=0.51, event_ids=None))
+        capture = walkthrough_module._Walkthrough(
+            qapp, QMainWindow(), service, source, root, {}
+        )
+        _, handoff = capture._save_split()
+        state = walkthrough_module.compact_state(service.get_state())
+        reset = execute_ok(service, NewSessionCommand(confirmed=True))
+        return {
+            "source": source,
+            "scan": scan,
+            "state": state,
+            "split": handoff,
+            "fresh": walkthrough_module._fresh_session_after_reset(reset),
+        }
+    finally:
+        service.close()
 
-def test_required_command_payload_reads_serializable_diagnostics(scan_command):
-    payload = _required_command_payload(scan_command, "scan_result")
-    assert payload["scan_result"]["scan_id"] == "scan:1"
+
+def test_required_command_payload_reads_serializable_diagnostics(recorded_workflow):
+    scan = recorded_workflow["scan"]
+    payload = _required_command_payload(scan, "scan_result")
+    assert payload["scan_result"]["eeg_files"] == [str(recorded_workflow["source"])]
+    assert payload["scan_result"]["scan_id"]
+    assert payload["scan_result"]["scan_id"] == scan.state.interpretation.latest_scan_id
 
 
 @pytest.mark.parametrize(
@@ -1875,13 +1923,12 @@ def test_required_command_payload_reads_serializable_diagnostics(scan_command):
     ],
 )
 def test_required_command_payload_rejects_missing_or_wrong_diagnostics(
-    scan_command, payload_type, error
+    recorded_workflow, payload_type, error, monkeypatch
 ):
-    result = scan_command.diagnostics.pop("scan_result")
-    scan_command.runtime = (
-        {"scan_result": result} if payload_type == "scan_result" else {}
-    )
-    scan_command.diagnostics["payload_type"] = payload_type
+    scan = recorded_workflow["scan"]
+    scan_command = replace(scan, diagnostics={"payload_type": payload_type})
+    # Runtime-only fields cannot stand in for a missing serializable result.
+    monkeypatch.setattr(type(scan), "runtime", scan.diagnostics, raising=False)
     with pytest.raises(RuntimeError, match=error):
         _required_command_payload(scan_command, "scan_result")
 
@@ -1905,13 +1952,7 @@ def test_failed_walkthrough_cli_publishes_diagnostic_and_source_fingerprint(
     monkeypatch.setattr(
         walkthrough_module, "collect_source_identity", lambda *_, **__: source
     )
-    with patch.object(
-        walkthrough_module,
-        "QApplication",
-        return_value=qapp,
-        platformName=qapp.platformName,
-    ):
-        assert walkthrough_module.main(["--output-dir", str(output_dir)]) == 1
+    assert walkthrough_module.main(["--output-dir", str(output_dir)]) == 1
     assert not output_dir.exists()
     (report,) = output_dir.parent.glob("*/human-like-walkthrough.json")
     payload = json.loads(report.read_text(encoding="utf-8"))
@@ -2056,34 +2097,38 @@ def test_workflow_contract_requires_successful_replay_and_recovery(phase, key, c
     assert f"{phase} command {command} did not succeed" in failures
 
 
-@pytest.mark.parametrize("retained", [None, "raw_loaded", "has_applied_interpretation"])
-def test_recipe_replay_requires_a_measured_empty_session(retained):
-    fresh_session = dict.fromkeys(
-        (
-            "raw_loaded",
-            "preprocessed_available",
-            "epoch_exists",
-            "dataset_available",
-            "has_applied_interpretation",
-            "has_recipe",
-        ),
-        False,
-    )
-    notes = {"fresh_session": fresh_session}
+def _workflow_rejects(phase, reason):
+    return any(reason in issue for issue in build_workflow_contract_failures([phase]))
+
+
+@pytest.mark.parametrize(
+    "retained",
+    [
+        None,
+        {"raw_loaded": True},
+        {"has_applied_interpretation": True},
+        {"has_recipe": 0},
+    ],
+)
+def test_recipe_replay_requires_a_measured_empty_session(recorded_workflow, retained):
+    fresh = recorded_workflow["fresh"]
+    assert set(fresh) == {
+        "raw_loaded",
+        "preprocessed_available",
+        "epoch_exists",
+        "dataset_available",
+        "has_applied_interpretation",
+        "has_recipe",
+    }
+    assert all(value is False for value in fresh.values())
+    notes = {"fresh_session": fresh}
     phase = {"phase": "data_interpretation_reload_recipe", "notes": notes}
-
-    def replay_failed():
-        return any(
-            "fresh session" in issue
-            for issue in build_workflow_contract_failures([phase])
-        )
-
-    assert not replay_failed()
-    if retained:
-        fresh_session[retained] = True
-    else:
+    assert not _workflow_rejects(phase, "fresh session")
+    if retained is None:
         notes.clear()
-    assert replay_failed()
+    else:
+        notes["fresh_session"] = fresh | retained
+    assert _workflow_rejects(phase, "fresh session")
 
 
 @pytest.mark.parametrize("decision", ["safe", "needs_confirmation"])
@@ -2102,6 +2147,8 @@ def test_review_decision_determines_whether_unconfirmed_apply_was_probed(decisio
     assert apply_failed()
     notes["unconfirmed_apply"] = skipped
     assert apply_failed() == (decision == "needs_confirmation")
+    notes["unconfirmed_apply"] = {**skipped, "executed": 0}
+    assert apply_failed()
     notes["unconfirmed_apply"] = rejected
     assert apply_failed() == (decision == "safe")
 
@@ -2111,70 +2158,80 @@ def test_review_decision_determines_whether_unconfirmed_apply_was_probed(decisio
     [
         ("split_specification_fingerprint", "different-preview"),
         ("split_epoch_revision", 8),
+        ("generator_exists", 0),
         ("split_preview_summary", {"rows": []}),
         ("generator_exists", True),
     ],
 )
-def test_saved_split_evidence_matches_the_epoch_state(field, damage):
-    dataset = {
-        "split_spec_saved": True,
-        "split_materialized": False,
-        "available": False,
-        "count": 0,
-        "generator_exists": False,
-        "split_lifecycle": "saved",
-        "split_specification_fingerprint": "accepted-preview",
-        "split_epoch_revision": 7,
-        "split_preview_summary": {"rows": [{"trials": 10}]},
-    }
+def test_saved_split_evidence_matches_the_epoch_state(recorded_workflow, field, damage):
+    state = recorded_workflow["state"]
+    dataset = state["dataset"]
+    assert dataset["split_lifecycle"] == "saved" and not dataset["count"]
     handoff = {
-        "dataset_available": False,
-        **{
-            k: v
-            for k, v in dataset.items()
-            if k not in {"available", "count", "split_lifecycle"}
-        },
+        key: dataset[key]
+        for key in (
+            "split_spec_saved",
+            "split_materialized",
+            "generator_exists",
+            "split_specification_fingerprint",
+            "split_epoch_revision",
+            "split_preview_summary",
+        )
     }
+    handoff["dataset_available"] = dataset["available"]
+    assert recorded_workflow["split"] == handoff
     phase = {
         "phase": "epoch_creation",
         "notes": {"split_handoff": handoff},
-        "workflow_state": {"dataset": dataset},
+        "workflow_state": state,
     }
-
-    def split_failures():
-        return [
-            note
-            for note in build_workflow_contract_failures([phase])
-            if "split" in note
-        ]
-
-    assert split_failures() == []
+    assert not _workflow_rejects(phase, "split")
     handoff[field] = damage
-    assert split_failures()
+    assert _workflow_rejects(phase, "split")
 
 
-def test_workflow_contract_requires_observed_training_completion() -> None:
-    phases = [
-        {
-            "phase": "training_readiness",
-            "workflow_state": {"training": {"finished_run_count": 1}},
-            "notes": {
-                "training": {"command": "configure_training", "ok": True},
-                "train": {"command": "train", "ok": True},
-                "training_wait": {"completed": False},
-            },
-        }
-    ]
-
-    failures = build_workflow_contract_failures(phases)
-
-    assert "training_readiness did not observe training completion" in failures
+@pytest.mark.parametrize(
+    "section,field,invalid,reason",
+    [
+        ("training_wait", "completed", False, "observe training completion"),
+        ("training_wait", "completed", "false", "observe training completion"),
+        ("training_wait", "finished_run_count", 2, "observe training completion"),
+        ("training_wait", "finished_run_count", True, "observe training completion"),
+        ("training", "finished_run_count", True, "finish a training run"),
+        ("training", "finished_run_count", -1, "finish a training run"),
+        ("training", "is_running", True, "finish a training run"),
+        ("dataset", "available", "false", "materialize training datasets"),
+        ("dataset", "split_materialized", 1, "publish the materialized split"),
+    ],
+)
+def test_workflow_contract_requires_observed_training_completion(
+    section, field, invalid, reason
+):
+    wait = {"completed": True, "finished_run_count": 1}
+    state = {
+        "dataset": {"available": True, "split_materialized": True},
+        "training": {"finished_run_count": 1, "is_running": False},
+    }
+    phase = {
+        "phase": "training_readiness",
+        "workflow_state": state,
+        "notes": {
+            "training": {"command": "configure_training", "ok": True},
+            "train": {"command": "train", "ok": True},
+            "training_wait": wait,
+        },
+    }
+    assert not _workflow_rejects(phase, "training_readiness")
+    observed = wait if section == "training_wait" else state[section]
+    observed[field] = invalid
+    assert _workflow_rejects(phase, reason)
 
 
 def test_cpu_isolation_applies_only_to_the_walkthrough_command(monkeypatch):
     script = walkthrough_module.__file__
     inherited = {
         "CUDA_VISIBLE_DEVICES": "0",
+        "PYTORCH_NVML_BASED_CUDA_CHECK": "1",
         "OMP_NUM_THREADS": "4",
         "MKL_NUM_THREADS": "3",
     }
@@ -2189,7 +2246,25 @@ def test_cpu_isolation_applies_only_to_the_walkthrough_command(monkeypatch):
         runpy.run_path(script, run_name="__main__")
     assert cli.value.code == 0
     assert os.environ["CUDA_VISIBLE_DEVICES"] == "-1"
+    assert os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] == "0"
     assert os.environ["OMP_NUM_THREADS"] == os.environ["MKL_NUM_THREADS"] == "1"
+
+
+def test_walkthrough_stops_before_capture_if_cuda_is_still_visible(
+    monkeypatch, tmp_path
+):
+    import torch
+
+    script = walkthrough_module.__file__
+    output = tmp_path / "walkthrough"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [script, "--output-dir", str(output)])
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    with pytest.raises(RuntimeError, match="requires CPU isolation"):
+        runpy.run_path(script, run_name="__main__")
+    assert not output.exists()
 
 
 def test_walkthrough_claim_marks_deterministic_manager_signal_boundary() -> None:
@@ -2222,7 +2297,7 @@ def test_frame_visibility_at_capture_and_artifact_readback(
 
     assert is_nearly_black(path) is (not nonblank)
     saved = walkthrough_module.inspect_screenshot_artifact(
-        path, measure_nonblank=walkthrough_module.png_frame_is_nonblank
+        path, measure_nonblank=png_frame_is_nonblank
     )
     assert saved["nonblank"] is nonblank
 
@@ -2259,7 +2334,7 @@ def test_published_pixel_review_uses_the_same_bytes_as_the_digest(
         "screenshots": {key: str(screenshot)},
         "ui_quality_review": {"screenshot_review": [row]},
     }
-    valid, reason = walkthrough_module._validate_published_screenshots(payload)
+    valid, reason = report._validate_published_screenshots(payload)
     assert not valid
     assert "pixel evidence" in reason
     assert not is_nearly_black(screenshot)
@@ -2276,7 +2351,7 @@ def test_region_content_gate_rejects_ninety_nine_percent_blank_two_line_frame(
     image.save(path)
 
     with pytest.raises(RuntimeError, match="foreground coverage"):
-        walkthrough_module._assert_region_foreground_content(
+        rendering._assert_region_foreground_content(
             path,
             (0, 0, 640, 480),
             surface_name="Assistant content",
@@ -2300,9 +2375,7 @@ def test_diagonal_glyphs_remain_distinct_at_foreground_threshold(
         else nullcontext()
     )
     with expectation:
-        walkthrough_module._assert_region_foreground_content(
-            path, bounds, surface_name="Glyphs"
-        )
+        rendering._assert_region_foreground_content(path, bounds, surface_name="Glyphs")
 
 
 @pytest.mark.parametrize("retired", [False, True])
@@ -2355,26 +2428,22 @@ def test_resource_snapshot_distinguishes_stale_dummy_wrapper_from_live_thread() 
 
 
 @pytest.mark.parametrize(
-    "platform_name",
-    ["offscreen", "minimal", "xcb", " OFFSCREEN "],
+    ("platform", "window", "screen", "native"),
+    [
+        ("offscreen", True, True, False),
+        ("minimal", True, True, False),
+        ("xcb", True, True, False),
+        (" OFFSCREEN ", True, True, False),
+        ("windows", True, True, True),
+        ("windows", False, True, False),
+        ("windows", True, False, False),
+    ],
 )
-def test_virtual_qt_platform_uses_widget_backing_store(platform_name):
-    assert not _use_native_window_capture(
-        is_window=True, platform_name=platform_name, screen_available=True
+def test_capture_requires_native_window_and_screen(platform, window, screen, native):
+    use_native = _use_native_window_capture(
+        is_window=window, platform_name=platform, screen_available=screen
     )
-
-
-def test_real_qt_window_platform_uses_native_capture():
-    assert _use_native_window_capture(
-        is_window=True, platform_name="windows", screen_available=True
-    )
-
-
-@pytest.mark.parametrize(("window", "screen"), [(False, True), (True, False)])
-def test_child_widget_or_missing_screen_uses_widget_capture(window, screen):
-    assert not _use_native_window_capture(
-        is_window=window, platform_name="windows", screen_available=screen
-    )
+    assert use_native is native
 
 
 def _resource_sample(
@@ -2512,6 +2581,19 @@ def _cuda_sample(label, records, **observations):
     )
 
 
+def test_cpu_walkthrough_rejects_new_native_cuda_worker() -> None:
+    main = _native_thread(10, "python", "0")
+    poller = _native_thread(22, "cuda00004c00014", "do_sys_poll")
+    start = _cuda_sample("start", [main], platform_name="linux")
+    end = _cuda_sample("after_close", [main, poller], platform_name="linux")
+    end["cuda_runtime_initialized"] = False
+
+    summary = build_resource_smoke_summary([start, end])
+
+    assert not summary["passed"]
+    assert summary["unexpected_extra_os_thread_ids"] == [22]
+
+
 def test_resource_smoke_accepts_idle_qt_and_explicit_cuda_runtime_threads() -> None:
     base = [
         _native_thread(10, "python", "0"),
@@ -2574,95 +2656,108 @@ def test_windows_after_close_waits_only_for_native_exit(initial, settled, wait):
     assert build_resource_smoke_summary([start, sample])["passed"] is settled
 
 
-def _pool_notes(
-    extra_count=6,
-    *,
-    platform="linux",
-    thread_name: str | None = "Thread (pooled)",
-    wait_channel="futex_do_wait",
-    active=0,
-    live=(),
-    limit=4,
-    baseline_count=7,
-    include_baseline=False,
-):
-    start_ids = range(10, 10 + baseline_count)
-    extra_ids = range(21, 21 + extra_count)
-    shared = {"platform_name": platform, "qt_max_threads": limit}
-
-    def sample(label, ids, records, **metrics):
-        if thread_name is None:
-            records = ()
-        return _resource_sample(
-            label,
-            os_ids=ids,
-            os_thread_records=[
-                _native_thread(i, thread_name, wait_channel) for i in records
-            ],
-            **shared,
-            **metrics,
-        )
-
-    end_ids = [*start_ids, *extra_ids]
-    return [
-        sample("start", start_ids, start_ids if include_baseline else []),
-        sample(
-            "after_close",
-            end_ids,
-            end_ids if include_baseline else extra_ids,
-            live_ids=[10, *live],
-            qt_active_threads=active,
-            max_rss_kb=120,
-            current_rss_kb=120,
-        ),
-    ]
-
-
 @pytest.mark.parametrize(
-    ("thread_name", "wait_channel", "active", "count", "accepted"),
+    ("options", "accepted"),
     [
-        ("Thread (pooled)", "futex_do_wait", 0, 6, True),
-        ("Thread (pooled)", "futex_wait_queue", 0, 6, True),
-        ("python3.11", "futex_wait_queue", 0, 6, True),
-        ("Thread (pooled)", "do_sys_poll", 0, 6, False),
-        ("python", "0", 0, 6, False),
-        ("Thread (pooled)", "futex_do_wait", 1, 6, False),
-        ("native-worker", "futex_do_wait", 0, 6, False),
-        ("python-worker", "futex_do_wait", 0, 6, False),
-        ("Thread (pooled)", "futex_do_wait", 0, 17, False),
+        ({}, True),
+        ({"wait": "futex_wait_queue"}, True),
+        ({"name": "python3.11", "wait": "futex_wait_queue"}, True),
+        ({"wait": "do_sys_poll"}, False),
+        ({"name": "python", "wait": "0"}, False),
+        ({"active": 1}, False),
+        ({"name": "native-worker"}, False),
+        ({"name": "python-worker"}, False),
+        ({"count": 17}, False),
+        ({"count": 9, "live": [29], "dummy": True}, True),
     ],
 )
 def test_linux_dormant_qt_pool_requires_recognized_idle_threads_within_cap(
-    thread_name, wait_channel, active, count, accepted
+    options, accepted
 ):
-    notes = _pool_notes(
-        count, thread_name=thread_name, wait_channel=wait_channel, active=active
-    )
-    summary = build_resource_smoke_summary(notes)
-    ids = list(range(21, 21 + count))
+    summary, ids = _measure_pool(**options)
     assert summary["passed"] is accepted
     assert summary["persistent_runtime_os_thread_ids"] == (ids if accepted else [])
     assert summary["unexpected_extra_os_thread_ids"] == ([] if accepted else ids)
     assert summary["linux_dormant_qt_thread_limit"] == 16
 
 
-def test_resource_smoke_accepts_product_sized_dormant_qt_pool_with_dummy_wrapper() -> (
-    None
+@pytest.mark.parametrize(
+    ("options", "accepted"),
+    [
+        ({"name": None, "count": 8}, True),
+        ({"count": 8}, True),
+        ({"platform": "linux"}, False),
+        ({"platform": "win32"}, False),
+        ({"active": 1}, False),
+        ({"live": [21]}, False),
+        ({"name": "QThread"}, False),
+        ({"count": 13, "limit": 16}, False),
+    ],
+)
+def test_only_bounded_anonymous_idle_pools_qualify_on_darwin(options, accepted):
+    inputs = {
+        "platform": "darwin",
+        "name": "",
+        "wait": "",
+        "baseline": 3 if accepted else 1,
+    }
+    summary, ids = _measure_pool(**(inputs | options), include_baseline=accepted)
+    assert summary["passed"] is accepted
+    assert summary["persistent_runtime_os_thread_ids"] == (ids if accepted else [])
+    assert summary["limited_introspection_os_thread_ids"] == (ids if accepted else [])
+    assert summary["unexpected_extra_os_thread_ids"] == ([] if accepted else ids)
+    assert summary["extra_live_python_thread_native_ids"] == options.get("live", [])
+    assert summary["limited_introspection_os_thread_limit"] == 12
+    assert "reported as limited-introspection evidence" in summary["boundary"]
+
+
+def _measure_pool(
+    *,
+    count=6,
+    platform="linux",
+    name="Thread (pooled)",
+    wait="futex_do_wait",
+    active=0,
+    live=(),
+    dummy=False,
+    limit=4,
+    baseline=7,
+    include_baseline=False,
 ):
-    notes = _pool_notes(9, live=[29])
-    notes[-1]["python_thread_records"] = [
-        {"native_id": 29, "kind": "_DummyThread", "backed_by_os_thread": True}
-    ]
+    """Grow a known baseline by distinct native IDs. Some Qt workers have Python wrappers."""
+    initial = list(range(10, 10 + baseline))
+    extra = list(range(21, 21 + count))
+    options = {"platform_name": platform, "qt_max_threads": limit}
 
-    summary = build_resource_smoke_summary(notes)
+    def records(ids):
+        return [] if name is None else [_native_thread(i, name, wait) for i in ids]
 
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == list(range(21, 30))
-    assert summary["unexpected_extra_os_thread_ids"] == []
+    prior = records(initial) if include_baseline else []
+    start = _resource_sample(
+        "start", os_ids=initial, os_thread_records=prior, **options
+    )
+    end = _resource_sample(
+        "after_close",
+        os_ids=initial + extra,
+        os_thread_records=prior + records(extra),
+        live_ids=[10, *live],
+        python_thread_records=[
+            {"native_id": i, "kind": "_DummyThread", "backed_by_os_thread": True}
+            for i in live
+            if dummy
+        ],
+        qt_active_threads=active,
+        max_rss_kb=120,
+        current_rss_kb=120,
+        **options,
+    )
+    return build_resource_smoke_summary([start, end]), extra
 
 
-@pytest.mark.parametrize("os_thread_name", ["python3.11", "Thread (pooled)"])
-def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
+@pytest.mark.parametrize(
+    "os_thread_name", ["python3.11", "Thread (pooled)", "pt_autograd_0"]
+)
+def test_resource_smoke_rejects_live_python_worker_with_runtime_name(
     qapp, os_thread_name
 ) -> None:
     import threading
@@ -2684,6 +2779,7 @@ def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
         # Exercise Linux's ambiguous OS-name seam on every CI platform; the
         # Python lifetime and kind evidence above come from the actual worker.
         after["platform_name"] = "linux"
+        after["cuda_runtime_initialized"] = os_thread_name == "pt_autograd_0"
         for record in after["os_thread_records"]:
             if record["native_id"] == worker.native_id:
                 record.update(name=os_thread_name, wait_channel="futex_do_wait")
@@ -2699,65 +2795,6 @@ def test_resource_smoke_rejects_real_python_worker_with_qt_like_os_record(
         release.set()
         worker.join(3)
         assert not worker.is_alive()
-
-
-@pytest.mark.parametrize("blank_records", [False, True], ids=["absent", "blank"])
-def test_resource_smoke_accepts_bounded_anonymous_qt_pool_on_darwin(blank_records):
-    retained = list(range(21, 29))
-    notes = _pool_notes(
-        len(retained),
-        platform="darwin",
-        baseline_count=3,
-        thread_name="" if blank_records else None,
-        wait_channel="",
-        include_baseline=True,
-    )
-    summary = build_resource_smoke_summary(notes)
-    assert summary["passed"] is True
-    assert summary["persistent_runtime_os_thread_ids"] == retained
-    assert summary["limited_introspection_os_thread_ids"] == retained
-    assert summary["limited_introspection_os_thread_limit"] == 12
-    assert "reported as limited-introspection evidence" in summary["boundary"]
-
-
-@pytest.mark.parametrize(
-    (
-        "platform_name",
-        "qt_active_threads",
-        "extra_live_ids",
-        "record_name",
-        "extra_count",
-        "limit",
-    ),
-    [
-        ("linux", 0, [], "", 6, 4),
-        ("win32", 0, [], "", 6, 4),
-        ("darwin", 1, [], "", 6, 4),
-        ("darwin", 0, [21], "", 6, 4),
-        ("darwin", 0, [], "QThread", 6, 4),
-        pytest.param("darwin", 0, [], "", 13, 16, id="darwin-above-cap"),
-    ],
-)
-def test_resource_smoke_rejects_unproven_anonymous_runtime_threads(
-    platform_name, qt_active_threads, extra_live_ids, record_name, extra_count, limit
-):
-    extra_ids = list(range(21, 21 + extra_count))
-    notes = _pool_notes(
-        extra_count,
-        platform=platform_name,
-        baseline_count=1,
-        thread_name=record_name,
-        wait_channel="",
-        active=qt_active_threads,
-        live=extra_live_ids,
-        limit=limit,
-    )
-    summary = build_resource_smoke_summary(notes)
-    assert summary["passed"] is False
-    assert summary["limited_introspection_os_thread_ids"] == []
-    if extra_live_ids:
-        assert summary["extra_live_python_thread_native_ids"] == extra_live_ids
-    assert summary["unexpected_extra_os_thread_ids"] == extra_ids
 
 
 @pytest.mark.parametrize(

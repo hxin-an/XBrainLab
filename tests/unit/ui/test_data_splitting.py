@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import threading
-from types import SimpleNamespace
+from dataclasses import replace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from PyQt6.QtCore import QPoint, QRect, Qt
@@ -16,9 +16,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from tests.split_data import split_epochs
 from tests.unit.ui.data_split_test_support import (
     dialog_context_kwargs,
-    split_config_payload,
     split_context,
     successful_preview,
 )
@@ -27,13 +27,12 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewPublisher,
     DatasetSplitPreviewRow,
 )
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
+from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.options import (
     SplitByType,
     TrainingType,
     ValSplitByType,
 )
-from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog import (
     DataSplittingPreviewDialog,
 )
@@ -64,24 +63,17 @@ def _join_preview(dialog: DataSplittingPreviewDialog):
     assert not worker.is_alive()
 
 
-def _publish_preview(dialog, name="Fold_0"):
-    row = DatasetSplitPreviewRow(
-        name=name, train_count=80, validation_count=10, test_count=10
-    )
-    dialog._set_preview_state(dialog._preview_generation_id, "succeeded", rows=(row,))
-
-
 class TestDataSplittingPreviewDialogSplitters:
     @pytest.fixture
     def dlg(self, qtbot):
-        config = DataSplittingConfig(
-            TrainingType.FULL,
-            False,
-            [DataSplitter(ValSplitByType.SESSION)],
-            [DataSplitter(SplitByType.SUBJECT)],
-        )
         dialog = DataSplittingPreviewDialog(
-            None, "Preview", config=config, **dialog_context_kwargs()
+            None,
+            "Preview",
+            train_type=TrainingType.FULL,
+            is_cross_validation=False,
+            validation_strategy=ValSplitByType.SESSION,
+            test_strategy=SplitByType.SUBJECT,
+            **dialog_context_kwargs(),
         )
         qtbot.addWidget(dialog)
         dialog.timer.stop()
@@ -149,43 +141,29 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.get_result() is None
         assert dlg._preview_status == "cancelled"
 
-    def test_on_entry_change_debounces_preview_worker_restart(self, dlg):
-        splitter = dlg.config.val_splitter_list[0]
-        with patch.object(dlg, "preview") as preview:
-            dlg.on_entry_change(splitter, "0.4")
-
-        preview.assert_not_called()
-        assert dlg.preview_debounce_timer is not None
-        assert dlg.preview_debounce_timer.isActive()
-        dlg.preview_debounce_timer.stop()
-
     def test_split_control_signals_update_values_and_debounce(self, dlg):
-        for widgets, splitters in (
-            (dlg.val_widgets, dlg.config.val_splitter_list),
-            (dlg.test_widgets, dlg.config.test_splitter_list),
+        for widgets, key in (
+            (dlg.val_widgets, "val_splitters"),
+            (dlg.test_widgets, "test_splitters"),
         ):
             combo, entry = widgets[0]
-            splitter = splitters[0]
-            assert splitter.split_unit.value == combo.currentText()
-            assert splitter.value_var == entry.text()
             combo.setCurrentText("Number")
             entry.setText("2")
-            assert splitter.split_unit.value == "Number"
-            assert splitter.value_var == "2"
             assert dlg.preview_debounce_timer.isActive()
             dlg.preview_debounce_timer.stop()
+            [rule] = dlg.get_current_specification().to_payload()[key]
+            assert rule["split_unit"] == "Number"
+            assert rule["value"] == "2"
+            assert dlg.get_result() is None
 
     def test_cross_validation_defaults_testing_to_kfold(self, qtbot):
-        config = DataSplittingConfig(
-            TrainingType.FULL,
-            True,
-            [DataSplitter(ValSplitByType.TRIAL)],
-            [DataSplitter(SplitByType.TRIAL)],
-        )
         dialog = DataSplittingPreviewDialog(
             None,
             "Preview",
-            config=config,
+            train_type=TrainingType.FULL,
+            is_cross_validation=True,
+            validation_strategy=ValSplitByType.TRIAL,
+            test_strategy=SplitByType.TRIAL,
             **dialog_context_kwargs(context=split_context(subject_count=1)),
         )
         qtbot.addWidget(dialog)
@@ -241,7 +219,16 @@ class TestDataSplittingPreviewDialogSplitters:
             )
             for index in range(5)
         )
-        dlg._set_preview_state(dlg._preview_generation_id, "succeeded", rows=rows)
+        dlg.preview_provider = lambda request: replace(
+            successful_preview(request),
+            rows=rows,
+            total_count=None,
+            train_count=None,
+            validation_count=None,
+            test_count=None,
+        )
+        dlg.preview()
+        _join_preview(dlg)
         dlg.update_table()
         dlg.show()
         qtbot.waitUntil(
@@ -291,32 +278,17 @@ class TestDataSplittingPreviewDialogSplitters:
         ]
         assert separators == []
 
-    def test_update_table_with_detached_rows(self, dlg):
-        _publish_preview(dlg, "ds1")
-        dlg.update_table()
-        assert dlg.tree.topLevelItem(0).text(0) == "ds1"
-
-    def test_update_table_preview_failed(self, dlg):
-        dlg._set_preview_state(
-            dlg._preview_generation_id,
-            "failed",
-            "Preview failed safely.",
-        )
-        dlg.update_table()
-        assert dlg.tree.topLevelItem(0).text(0) == "Preview failed"
-
     def test_debounce_clears_rows_that_no_longer_match_controls(self, dlg):
-        _publish_preview(dlg, "stale split")
         dlg.update_table()
-        assert dlg.tree.topLevelItem(0).text(0) == "stale split"
+        assert dlg.tree.topLevelItem(0).text(0) == "Fold 1"
 
-        dlg.on_entry_change(dlg.config.val_splitter_list[0], "0.4")
+        dlg.val_widgets[0][1].setText("0.4")
 
         visible_rows = [
             dlg.tree.topLevelItem(index).text(0)
             for index in range(dlg.tree.topLevelItemCount())
         ]
-        assert "stale split" not in visible_rows
+        assert "Fold 1" not in visible_rows
         assert visible_rows == ["Updating preview"]
         assert dlg.preview_debounce_timer.isActive()
         dlg.preview_debounce_timer.stop()
@@ -350,22 +322,23 @@ class TestDataSplittingPreviewDialogSplitters:
         dlg.btn_back.click()
         qtbot.waitUntil(lambda: not dlg.isVisible(), timeout=1000)
 
-    def test_successful_preview_is_accepted_only_after_worker_finishes(self, dlg):
-        _publish_preview(dlg)
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = True
+    def test_successful_preview_is_accepted_only_after_worker_finishes(
+        self, dlg, modal_alerts
+    ):
+        release = threading.Event()
+        dlg.preview_worker = threading.Thread(target=release.wait, args=(5,))
+        dlg.preview_worker.start()
         dlg.show()
         try:
-            with patch(
-                "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_warning"
-            ) as warning:
-                dlg.confirm()
-            warning.assert_called_once_with(
-                dlg, "Data splitting", "Generating dataset, please wait."
-            )
+            dlg.confirm()
+            [(parent, _, title, message)] = modal_alerts
+            assert parent is dlg
+            assert title == "Data splitting"
+            assert message == "Generating dataset, please wait."
             assert dlg.isVisible()
         finally:
-            dlg.preview_worker.is_alive.return_value = False
+            release.set()
+            _join_preview(dlg)
 
         dlg.confirm()
         assert dlg.result() == dlg.DialogCode.Accepted
@@ -373,35 +346,38 @@ class TestDataSplittingPreviewDialogSplitters:
         assert not dlg.timer.isActive()
         assert not dlg.preview_debounce_timer.isActive()
 
-    def test_confirm_without_successful_preview_is_blocked(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = False
+    def test_confirm_without_successful_preview_is_blocked(self, dlg, modal_alerts):
         dlg._set_preview_state(dlg._preview_generation_id, "idle")
         dlg.show()
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_error"
-        ) as message:
-            dlg.confirm()
+        dlg.confirm()
         assert dlg.isVisible()
         assert dlg.result() != dlg.DialogCode.Accepted
         assert dlg.get_result() is None
-        message.assert_called_once_with(
-            dlg,
-            "Data splitting failed",
-            "The split preview failed. Adjust the split settings and try again.",
+        [(parent, _, title, message)] = modal_alerts
+        assert parent is dlg
+        assert title == "Data splitting failed"
+        assert (
+            message
+            == "The split preview failed. Adjust the split settings and try again."
         )
 
     def test_unexpected_preview_exception_is_visible_and_confirm_does_not_retry(
         self,
         dlg,
+        modal_alerts,
     ):
-        provider = MagicMock(side_effect=RuntimeError("split backend failed"))
+        requests = []
+
+        def provider(request):
+            requests.append(request)
+            raise RuntimeError("split backend failed")
+
         dlg.preview_provider = provider
         dlg.preview_worker = None
 
         dlg.preview()
         _join_preview(dlg)
-        provider.assert_called_once()
+        assert len(requests) == 1
         dlg.update_table()
 
         assert dlg._preview_status == "failed"
@@ -409,12 +385,11 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.tree.topLevelItem(0).text(0) == "Preview failed"
         assert dlg.btn_confirm.isEnabled() is False
 
-        with patch(
-            "XBrainLab.ui.dialogs.dataset.data_splitting_preview_dialog.show_error"
-        ) as message:
-            dlg.confirm()
+        dlg.confirm()
 
-        assert "split backend failed" in message.call_args.args[2]
+        [alert] = modal_alerts
+        assert "split backend failed" in alert[3]
+        assert len(requests) == 1
 
     def test_preview_contains_hostile_exception_at_public_boundary(self, dlg):
         def hostile_provider(_request):
@@ -440,9 +415,11 @@ class TestDataSplittingPreviewDialogSplitters:
             if failure_phase == "construct":
                 raise RuntimeError("cannot create preview worker")
             worker = _REAL_THREAD_CLASS(*args, **kwargs)
-            worker.start = MagicMock(
-                side_effect=RuntimeError("cannot start preview worker")
-            )
+
+            def fail_start():
+                raise RuntimeError("cannot start preview worker")
+
+            worker.start = fail_start
             return worker
 
         with patch(
@@ -468,17 +445,10 @@ class TestDataSplittingPreviewDialogSplitters:
         assert dlg.get_preview_receipt() is not None
 
     def test_confirm_does_not_regenerate_domain_datasets(self, dlg):
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = False
-        provider = MagicMock()
-        dlg.preview_provider = provider
-        _publish_preview(dlg)
-
+        dlg.preview_provider = lambda _: pytest.fail("confirmation regenerated preview")
         dlg.confirm()
-
         assert dlg.result() == dlg.DialogCode.Accepted
         assert dlg.get_result()["seed"] == 42
-        provider.assert_not_called()
 
     def test_expected_preview_precondition_is_visible_without_error_traceback(
         self,
@@ -486,11 +456,12 @@ class TestDataSplittingPreviewDialogSplitters:
     ):
         from XBrainLab.backend.application.errors import PreconditionError
 
-        dlg.preview_provider = MagicMock(
-            side_effect=PreconditionError(
+        def infeasible(_request):
+            raise PreconditionError(
                 "Dataset split preview is infeasible: one subject cannot be split by subject."
             )
-        )
+
+        dlg.preview_provider = infeasible
         dlg.preview_worker = None
 
         with (
@@ -507,15 +478,15 @@ class TestDataSplittingPreviewDialogSplitters:
     def test_close_stops_timer_after_worker_exits(self, dlg):
         from PyQt6.QtGui import QCloseEvent
 
-        dlg.timer = MagicMock()
-        dlg.preview_canceller = MagicMock()
-        dlg.preview_worker = MagicMock()
-        dlg.preview_worker.is_alive.return_value = False
+        dlg.timer.start(1000)
+        dlg.preview_canceller = lambda: pytest.fail("cancelled a finished worker")
+        assert not dlg.preview_worker.is_alive()
+        dlg.preview_worker.join = lambda *a, **kw: pytest.fail(
+            "joined a finished worker"
+        )
         event = QCloseEvent()
         dlg.closeEvent(event)
-        dlg.timer.stop.assert_called_once()
-        dlg.preview_canceller.assert_not_called()
-        dlg.preview_worker.join.assert_not_called()
+        assert not dlg.timer.isActive()
         assert event.isAccepted() is True
 
     def test_edit_cancels_running_preview_before_starting_replacement(self, dlg):
@@ -638,33 +609,32 @@ class TestDataSplittingPreviewDialogSplitters:
     def test_close_retries_cancellation_before_publisher_registration(
         self, dlg, qtbot, action
     ):
-        config = DatasetSplitSpecification.from_payload(
-            split_config_payload()
-        ).to_config()
-        dlg.config = config
         factory_entered = threading.Event()
         release_factory = threading.Event()
         generation_started = threading.Event()
         interrupted = threading.Event()
 
-        class BlockingGenerator:
+        epochs = split_epochs(stride=64)
+
+        class BlockingGenerator(DatasetGenerator):
             def generate(self):
                 generation_started.set()
                 if not interrupted.wait(timeout=3):
                     raise TimeoutError("Preview cancellation did not reach generator")
-                raise KeyboardInterrupt
+                return super().generate()
 
             def set_interrupt(self):
+                super().set_interrupt()
                 interrupted.set()
 
-        def delayed_factory(_config):
+        def delayed_factory(config):
             factory_entered.set()
             if not release_factory.wait(timeout=3):
                 raise TimeoutError("Preview factory was not released")
-            return BlockingGenerator()
+            return BlockingGenerator(epochs, config)
 
         publisher = DatasetSplitPreviewPublisher(
-            dataset=SimpleNamespace(get_epoch_data=lambda: SimpleNamespace()),
+            get_epoch_data=lambda: epochs,
             generator_factory=delayed_factory,
             get_publication=lambda: detached_publication(
                 generation=dlg.publication_generation

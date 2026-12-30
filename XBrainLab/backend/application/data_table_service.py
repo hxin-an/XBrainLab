@@ -9,30 +9,84 @@ from XBrainLab.backend.dataset.state import DatasetTablePort
 
 from .commands import (
     ApplySmartParseCommand,
-    Command,
     MetadataUpdate,
     RemoveFilesCommand,
     TableEdit,
     UpdateMetadataCommand,
 )
 from .errors import ApplicationError, PreconditionError
-from .results import ErrorType, HandlerResult
+from .results import ErrorType
 
 
 class DataTableCommandService:
     """Handle metadata, smart-parse, and row-removal commands for loaded data."""
 
-    def __init__(
-        self,
-        *,
-        dataset: DatasetTablePort,
-    ) -> None:
+    def __init__(self, *, dataset: DatasetTablePort) -> None:
         self.dataset = dataset
 
-    def handle_update_metadata(self, command: Command) -> HandlerResult:
-        if not isinstance(command, UpdateMetadataCommand):
-            raise TypeError("Invalid command for update_metadata")
+    def apply(
+        self, command: TableEdit, invalidate: Callable[[TableEdit | None], bool]
+    ) -> tuple[str, dict[str, Any]]:
+        """Retain replay only for known changes to the recording table."""
+        try:
+            message, count, details = self._edit(command)
+            self._validate_count(count)
+            diagnostics: dict[str, Any] = {"success_count": count, **details}
+            if count:
+                empty = (
+                    isinstance(command, RemoveFilesCommand)
+                    and not self.dataset.get_loaded_data_list()
+                )
+                diagnostics["interpretation_lifecycle"] = {
+                    "invalidated": invalidate(None if empty else command),
+                    "reason": "legacy_raw_mutation",
+                }
+        except Exception as exc:
+            if self.edit_may_have_applied(exc):
+                invalidate(None)
+            raise
 
+        return message, diagnostics
+
+    @staticmethod
+    def _validate_count(count: int) -> None:
+        if type(count) is not int:
+            raise RuntimeError(
+                "Legacy raw mutation handlers must report an integer success_count."
+            )
+        if count < 0:
+            raise RuntimeError(
+                "Legacy raw mutation handlers cannot report a negative success_count."
+            )
+
+    def _edit(self, command: TableEdit) -> tuple[str, int, dict[str, Any]]:
+        if isinstance(command, UpdateMetadataCommand):
+            return self._update_metadata(command)
+        if isinstance(command, ApplySmartParseCommand):
+            if not command.results:
+                raise PreconditionError("smart parse results cannot be empty.")
+            normalized = self.normalize_smart_parse_results(command.results)
+            count = self.dataset.apply_smart_parse(normalized)
+            return f"Smart parse updated {count} file(s).", count, {}
+
+        if not isinstance(command, RemoveFilesCommand):
+            raise TypeError("Unsupported table edit.")
+        if not command.indices:
+            raise PreconditionError("indices list cannot be empty.")
+        before = len(self.dataset.get_loaded_data_list())
+        self.dataset.remove_files([int(index) for index in command.indices])
+        removed = before - len(self.dataset.get_loaded_data_list())
+        if removed <= 0:
+            raise PreconditionError("No valid files were selected for removal.")
+        return (
+            f"Removed {removed} file(s).",
+            removed,
+            {"requested_indices": command.indices},
+        )
+
+    def _update_metadata(
+        self, command: UpdateMetadataCommand
+    ) -> tuple[str, int, dict[str, Any]]:
         updates = self.metadata_updates(command)
         if not updates:
             raise PreconditionError("At least one metadata update is required.")
@@ -55,67 +109,9 @@ class DataTableCommandService:
         updated = int(self.dataset.update_metadata_batch(selected))
         return (
             f"Updated metadata for {updated} file(s).",
-            {"success_count": updated, "skipped_indices": skipped},
+            updated,
+            {"skipped_indices": skipped},
         )
-
-    def handle_apply_smart_parse(self, command: Command) -> HandlerResult:
-        if not isinstance(command, ApplySmartParseCommand):
-            raise TypeError("Invalid command for apply_smart_parse")
-        if not command.results:
-            raise PreconditionError("smart parse results cannot be empty.")
-        normalized = self.normalize_smart_parse_results(command.results)
-        count = self.dataset.apply_smart_parse(normalized)
-        return (
-            f"Smart parse updated {count} file(s).",
-            {"success_count": count},
-        )
-
-    def handle_remove_files(self, command: Command) -> HandlerResult:
-        if not isinstance(command, RemoveFilesCommand):
-            raise TypeError("Invalid command for remove_files")
-        if not command.indices:
-            raise PreconditionError("indices list cannot be empty.")
-        before = len(self.dataset.get_loaded_data_list())
-        self.dataset.remove_files([int(index) for index in command.indices])
-        after = len(self.dataset.get_loaded_data_list())
-        removed = before - after
-        if removed <= 0:
-            raise PreconditionError("No valid files were selected for removal.")
-        return (
-            f"Removed {removed} file(s).",
-            {"success_count": removed, "requested_indices": command.indices},
-        )
-
-    def record_edit(
-        self,
-        command: TableEdit,
-        diagnostics: dict[str, Any],
-        *,
-        invalidate: Callable[[TableEdit | None], bool],
-    ) -> dict[str, Any]:
-        """Keep reviewed EEG and replay choices in sync with committed table edits."""
-        count = diagnostics.get("success_count")
-        if type(count) is not int:
-            raise RuntimeError(
-                "Legacy raw mutation handlers must report an integer success_count."
-            )
-        if count < 0:
-            raise RuntimeError(
-                "Legacy raw mutation handlers cannot report a negative success_count."
-            )
-        if not count:
-            return diagnostics
-        empty = (
-            isinstance(command, RemoveFilesCommand)
-            and not self.dataset.get_loaded_data_list()
-        )
-        return {
-            **diagnostics,
-            "interpretation_lifecycle": {
-                "invalidated": invalidate(None if empty else command),
-                "reason": "legacy_raw_mutation",
-            },
-        }
 
     @staticmethod
     def edit_may_have_applied(error: Exception) -> bool:

@@ -90,3 +90,28 @@ def test_dataset_publication_restore_rejects_stale_epoch_before_any_mutation() -
     assert study.data_manager.dataset_generator is newer_generator
     assert study.data_manager.dataset_locked is True
     assert study.data_manager.epoch_data is newer_epoch
+
+
+def test_pipeline_admission_requires_same_ordered_holders_even_when_equal():
+    transaction = PipelineStateTransaction(Study())
+    first, second = [], []
+    pair = (first, second)
+    snapshot = replace(
+        transaction.capture(),
+        loaded_data=pair,
+        backup_loaded_data=pair,
+        preprocessed_data=pair,
+        datasets=pair,
+        epoch_data=first,
+        dataset_generator=second,
+    )
+    assert snapshot.matches(replace(snapshot))
+    for field in ("loaded_data", "backup_loaded_data", "preprocessed_data", "datasets"):
+        for changed in ((second, first), (first,), (first, [])):
+            assert not snapshot.matches(replace(snapshot, **{field: changed}))
+    assert not snapshot.matches(replace(snapshot, epoch_data=second))
+    assert not snapshot.matches(replace(snapshot, dataset_generator=first))
+    unlocked = replace(snapshot, dataset_locked=not snapshot.dataset_locked)
+    assert not snapshot.matches(unlocked)
+    empty = transaction.capture()
+    assert not empty.matches(replace(empty, backup_loaded_data=()))

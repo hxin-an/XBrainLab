@@ -23,7 +23,6 @@ from PyQt6.QtWidgets import (
     QLayout,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QTreeWidget,
     QTreeWidgetItem,
@@ -39,16 +38,24 @@ from XBrainLab.backend.application.dataset_split_preview import (
     DatasetSplitPreviewRow,
 )
 from XBrainLab.backend.application.errors import PreconditionError
-from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
-from XBrainLab.backend.splitting.options import SplitByType, SplitUnit
-from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
+from XBrainLab.backend.splitting.config import DEFAULT_SPLIT_SEED
+from XBrainLab.backend.splitting.options import (
+    SplitByType,
+    SplitUnit,
+    TrainingType,
+    ValSplitByType,
+)
+from XBrainLab.backend.splitting.specification import (
+    DatasetSplitRule,
+    DatasetSplitSpecification,
+)
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.public_diagnostics import (
     public_exception_message,
 )
 from XBrainLab.ui.components.modal_presentation import show_error, show_warning
 from XBrainLab.ui.core.base_dialog import BaseDialog
-from XBrainLab.ui.dialogs.common import checkbox_stylesheet
+from XBrainLab.ui.dialogs.common import checkbox_stylesheet, dialog_scroll_area
 from XBrainLab.ui.product_language import fold_display_label
 from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
@@ -306,7 +313,10 @@ class DataSplittingPreviewDialog(BaseDialog):
         *,
         split_context: DatasetSplitContext | None,
         publication_generation: int | None,
-        config: DataSplittingConfig,
+        train_type: TrainingType,
+        is_cross_validation: bool,
+        test_strategy: SplitByType,
+        validation_strategy: ValSplitByType,
         preview_provider: Any,
         preview_canceller: Any,
         initial_values: dict[str, str] | None = None,
@@ -324,7 +334,10 @@ class DataSplittingPreviewDialog(BaseDialog):
             raise TypeError("Dataset split preview callbacks must be callable.")
         self.split_context = split_context
         self.publication_generation = publication_generation
-        self.config = config
+        self.train_type = train_type
+        self.is_cross_validation = is_cross_validation
+        self.test_strategy = test_strategy
+        self.validation_strategy = validation_strategy
         self.preview_provider = preview_provider
         self.preview_canceller = preview_canceller
         self.initial_values = dict(initial_values or {})
@@ -339,7 +352,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_generation_id = 0
         self._preview_status = PREVIEW_STATUS_IDLE
         self._preview_error = ""
-        self._preview_rows: tuple[DatasetSplitPreviewRow, ...] = ()
         self._preview_receipt: DatasetSplitPreviewReceipt | None = None
         self._active_preview_request: tuple[int, str] | None = None
         self._preview_cancel_requested = False
@@ -351,11 +363,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         self._preview_close_warning_shown = False
         self._content_refit_pending = False
 
-        self.tree: QTreeWidget | None = None
-        self.btn_confirm: QPushButton | None = None
-        self.btn_back: QPushButton | None = None
-        self.preview_status_label: QLabel | None = None
-        self.content_scroll: QScrollArea | None = None
         self.content_layout: QBoxLayout | None = None
         self.controls_column: QWidget | None = None
         self.val_widgets: list[tuple[QComboBox, QLineEdit]] = []
@@ -385,16 +392,9 @@ class DataSplittingPreviewDialog(BaseDialog):
         layout.setContentsMargins(18, 18, 18, 18)
         layout.setSpacing(10)
 
-        content_scroll = QScrollArea(self)
+        content_scroll = dialog_scroll_area("SplitPreviewContentScroll", self)
         self.content_scroll = content_scroll
-        content_scroll.setObjectName("SplitPreviewContentScroll")
-        content_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        content_scroll.setWidgetResizable(True)
         content_scroll.setMinimumHeight(260)
-        content_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        content_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         content = QWidget(content_scroll)
         content.setObjectName("SplitPreviewContent")
         content_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, content)
@@ -485,7 +485,7 @@ class DataSplittingPreviewDialog(BaseDialog):
                 ", ".join(choice.label for choice in self.split_context.label_choices)
                 or "Unavailable",
             ),
-            ("Training", self.config.train_type.value),
+            ("Training", self.train_type.value),
         ]
         for row, (name, value) in enumerate(summary_rows):
             label = QLabel(name)
@@ -499,25 +499,38 @@ class DataSplittingPreviewDialog(BaseDialog):
         info_layout.setColumnStretch(1, 1)
         right_layout.addWidget(info_group)
 
-        val_group, val_layout = self._panel_grid("Validation split")
-        val_layout.setHorizontalSpacing(8)
-        val_layout.setVerticalSpacing(8)
-        val_layout.setColumnStretch(1, 1)
-
-        self.val_widgets = self._add_split_controls(
-            val_layout, self.config.val_splitter_list, is_test=False
-        )
-        right_layout.addWidget(val_group)
-        val_group.setVisible(bool(self.config.val_splitter_list))
-
-        test_group, test_layout = self._panel_grid("Testing split")
-        test_layout.setHorizontalSpacing(8)
-        test_layout.setVerticalSpacing(8)
-        test_layout.setColumnStretch(1, 1)
-        self.test_widgets = self._add_split_controls(
-            test_layout, self.config.test_splitter_list, is_test=True
-        )
-        right_layout.addWidget(test_group)
+        for title, strategy, widgets in (
+            ("Validation split", self.validation_strategy, self.val_widgets),
+            ("Testing split", self.test_strategy, self.test_widgets),
+        ):
+            group, grid = self._panel_grid(title)
+            grid.setHorizontalSpacing(8)
+            grid.setVerticalSpacing(8)
+            grid.setColumnStretch(1, 1)
+            right_layout.addWidget(group)
+            if strategy is ValSplitByType.DISABLE:
+                group.hide()
+                continue
+            is_test = isinstance(strategy, SplitByType)
+            kfold = is_test and self.is_cross_validation
+            if kfold:
+                grid.addWidget(QLabel("Cross Validation"), 0, 0, 1, 2)
+            row = int(kfold)
+            grid.addWidget(QLabel(strategy.value), row, 0, 1, 2)
+            unit, value = self._initial_split_fields(
+                strategy.value,
+                is_test=is_test,
+                default=SplitUnit.KFOLD if kfold else SplitUnit.RATIO,
+            )
+            combo = QComboBox()
+            combo.addItems(self._available_split_units(is_test=is_test))
+            combo.setCurrentText(unit.value)
+            entry = QLineEdit(value)
+            combo.currentTextChanged.connect(self.schedule_preview)
+            entry.textChanged.connect(self.schedule_preview)
+            grid.addWidget(combo, row + 1, 0)
+            grid.addWidget(entry, row + 1, 1)
+            widgets.append((combo, entry))
 
         content_layout.addWidget(controls_column, stretch=0)
         layout.addWidget(content_scroll, stretch=1)
@@ -554,53 +567,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         footer.addWidget(btn_confirm)
         layout.addLayout(footer)
 
-    def _add_split_controls(
-        self,
-        layout: QGridLayout,
-        splitters: list[DataSplitter],
-        *,
-        is_test: bool,
-    ) -> list[tuple[QComboBox, QLineEdit]]:
-        """Build the shared validation/test rows without owning split policy."""
-        row = 0
-        if is_test and self.config.is_cross_validation:
-            layout.addWidget(QLabel("Cross Validation"), row, 0, 1, 2)
-            row += 1
-        widgets: list[tuple[QComboBox, QLineEdit]] = []
-        for splitter in splitters:
-            layout.addWidget(QLabel(splitter.split_type.value), row, 0, 1, 2)
-            if not splitter.is_option:
-                row += 1
-                continue
-            combo = QComboBox()
-            combo.addItems(self._available_split_units(is_test=is_test))
-            unit, value = self._initial_split_fields(
-                splitter,
-                is_test=is_test,
-                default=(
-                    SplitUnit.KFOLD
-                    if is_test and self.config.is_cross_validation and not widgets
-                    else SplitUnit.RATIO
-                ),
-            )
-            combo.setCurrentText(unit.value)
-            entry = QLineEdit(value)
-            combo.currentTextChanged.connect(
-                lambda text, current=splitter: self.on_split_type_change(current, text)
-            )
-            entry.textChanged.connect(
-                lambda text, current=splitter: self.on_entry_change(current, text)
-            )
-            layout.addWidget(combo, row + 1, 0)
-            layout.addWidget(entry, row + 1, 1)
-            splitter.split_unit = next(
-                (unit for unit in SplitUnit if unit.value == combo.currentText()), None
-            )
-            splitter.value_var = entry.text()
-            widgets.append((combo, entry))
-            row += 2
-        return widgets
-
     def resizeEvent(self, event) -> None:  # noqa: N802
         """Reflow the two Step 2 columns before compact windows can clip them."""
         self._update_content_flow(event.size().width())
@@ -620,23 +586,17 @@ class DataSplittingPreviewDialog(BaseDialog):
         for _ in range(2):
             self._update_content_flow(self.width())
             content_height = 0
-            if self.content_scroll is not None:
-                content = self.content_scroll.widget()
-                if content is not None:
-                    content_layout = content.layout()
-                    if content_layout is not None:
-                        content_layout.activate()
-                    content.updateGeometry()
-                    content_height = max(
-                        content.sizeHint().height(),
-                        content.minimumSizeHint().height(),
-                    )
-                self.content_scroll.updateGeometry()
-            chrome_height = (
-                max(self.height() - self.content_scroll.height(), 0)
-                if self.content_scroll is not None
-                else 0
-            )
+            content = self.content_scroll.widget()
+            if content is not None:
+                content_layout = content.layout()
+                if content_layout is not None:
+                    content_layout.activate()
+                content.updateGeometry()
+                content_height = max(
+                    content.sizeHint().height(), content.minimumSizeHint().height()
+                )
+            self.content_scroll.updateGeometry()
+            chrome_height = max(self.height() - self.content_scroll.height(), 0)
             minimum_dialog_height = chrome_height + content_height
             screen = self.screen()
             if (
@@ -685,7 +645,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         return panel, grid
 
     def _initial_split_fields(
-        self, splitter: DataSplitter, *, is_test: bool, default: SplitUnit
+        self, split_type: str, *, is_test: bool, default: SplitUnit
     ) -> tuple[SplitUnit, str]:
         """Restore a saved unit and its matching value from one rule lookup."""
         spec = self._initial_fields
@@ -693,7 +653,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         if spec is not None:
             rules = spec.test_splitters if is_test else spec.val_splitters
             for rule in rules:
-                if rule.split_type != splitter.split_type.value:
+                if rule.split_type != split_type:
                     continue
                 if rule.split_unit in self._available_split_units(is_test=is_test):
                     unit = SplitUnit(rule.split_unit)
@@ -701,13 +661,13 @@ class DataSplittingPreviewDialog(BaseDialog):
                         return unit, rule.value
                 break
         if unit == SplitUnit.KFOLD:
-            return unit, str(max(2, min(5, self._split_target_count(splitter))))
+            return unit, str(max(2, min(5, self._split_target_count(split_type))))
         key = "test_ratio" if is_test else "validation_ratio"
         explicit_value = str(self.initial_values.get(key) or "").strip()
         return unit, explicit_value or DEFAULT_SPLIT_ENTRY_VALUE
 
     def _available_split_units(self, *, is_test: bool) -> tuple[str, ...]:
-        if not self.config.is_cross_validation:
+        if not self.is_cross_validation:
             return self.split_context.non_cv_split_units
         return (
             self.split_context.cv_test_split_units
@@ -715,8 +675,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             else self.split_context.cv_validation_split_units
         )
 
-    def _split_target_count(self, splitter: DataSplitter) -> int:
-        split_type = splitter.split_type.value
+    def _split_target_count(self, split_type: str) -> int:
         if split_type == SplitByType.SUBJECT.value:
             return self.split_context.subject_count
         if split_type == SplitByType.SESSION.value:
@@ -732,30 +691,6 @@ class DataSplittingPreviewDialog(BaseDialog):
             )
         return 0
 
-    def on_split_type_change(self, splitter, text):
-        """Handle changes to the split unit combo box.
-
-        Args:
-            splitter: The DataSplitter being modified.
-            text: The newly selected split unit text.
-
-        """
-        splitter.split_unit = next(
-            (unit for unit in SplitUnit if unit.value == text), None
-        )
-        self.schedule_preview()
-
-    def on_entry_change(self, splitter, text):
-        """Handle changes to the split value text entry.
-
-        Args:
-            splitter: The DataSplitter being modified.
-            text: The new split value text.
-
-        """
-        splitter.value_var = text
-        self.schedule_preview()
-
     def preview(self):
         """Request a detached preview from the application-owned generator."""
         if self.preview_debounce_timer:
@@ -767,7 +702,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         if not self.timer.isActive():
             self.timer.start()
         self._set_tree_message("Calculating")
-        self._set_preview_feedback("")
+        self.preview_status_label.setText("")
 
         self._preview_generation_id += 1
         generation_id = self._preview_generation_id
@@ -792,8 +727,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             generation_id,
             PREVIEW_STATUS_RUNNING,
         )
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+        self.btn_confirm.setEnabled(False)
         try:
             self.preview_worker = threading.Thread(
                 target=self._run_preview_generation,
@@ -841,7 +775,6 @@ class DataSplittingPreviewDialog(BaseDialog):
             self._set_preview_state(
                 generation_id,
                 PREVIEW_STATUS_SUCCEEDED,
-                rows=publication.rows,
                 receipt=publication.receipt,
             )
 
@@ -851,7 +784,6 @@ class DataSplittingPreviewDialog(BaseDialog):
         status: str,
         error: str = "",
         *,
-        rows: tuple[DatasetSplitPreviewRow, ...] = (),
         receipt: DatasetSplitPreviewReceipt | None = None,
     ) -> bool:
         """Resolve cancellation and publication in one critical section."""
@@ -864,34 +796,26 @@ class DataSplittingPreviewDialog(BaseDialog):
             ):
                 self._active_preview_request = None
                 if self._preview_cancel_requested:
-                    status, error, rows, receipt = (
-                        PREVIEW_STATUS_CANCELLED,
-                        "",
-                        (),
-                        None,
-                    )
+                    status, error, receipt = PREVIEW_STATUS_CANCELLED, "", None
             if generation_id != self._preview_generation_id:
                 return False
             self._preview_status = status
             self._preview_error = error
-            self._preview_rows = tuple(rows)
             self._preview_receipt = receipt
             return status != PREVIEW_STATUS_CANCELLED
 
     def _preview_state(
         self,
-    ) -> tuple[str, str, tuple[DatasetSplitPreviewRow, ...]]:
-        """Return current status, safe error text, and detached rows."""
+    ) -> tuple[str, str, DatasetSplitPreviewReceipt | None]:
+        """Return current status, safe error text, and accepted evidence."""
         with self._preview_state_lock:
-            return self._preview_status, self._preview_error, self._preview_rows
+            return self._preview_status, self._preview_error, self._preview_receipt
 
     def update_table(self):
         """Render detached preview rows without touching Dataset objects."""
         tree = self.tree
-        if tree is None:
-            return
 
-        status, error, rows = self._preview_state()
+        status, error, receipt = self._preview_state()
         if status == PREVIEW_STATUS_RUNNING:
             return
         # All edits invalidate the receipt synchronously through schedule_preview.
@@ -899,54 +823,54 @@ class DataSplittingPreviewDialog(BaseDialog):
         self.timer.stop()
         if status == PREVIEW_STATUS_IDLE:
             self._set_tree_message("Updating preview")
-            self._set_preview_feedback("")
+            self.preview_status_label.setText("")
         elif status == PREVIEW_STATUS_FAILED:
             self._set_tree_message("Preview failed")
-            self._set_preview_feedback(error or _PREVIEW_FAILURE_MESSAGE)
+            self.preview_status_label.setText(error or _PREVIEW_FAILURE_MESSAGE)
             if error:
                 item0 = tree.topLevelItem(0)
                 if item0 is not None:
                     item0.setToolTip(0, error)
         elif status == PREVIEW_STATUS_CANCELLED:
             self._set_tree_message("Preview cancelled")
-            self._set_preview_feedback(
+            self.preview_status_label.setText(
                 "The split preview was cancelled. Adjust the settings and try again.",
             )
         else:
-            if not rows:
-                return
-            self._set_preview_feedback("")
-            item0 = tree.topLevelItem(0)
-            if (
-                tree.topLevelItemCount() == 1
-                and item0
-                and item0.text(0) == "Calculating"
-            ):
-                tree.clear()
-
-            current_count = tree.topLevelItemCount()
-            for i in range(current_count, len(rows)):
-                self._append_preview_row(tree, rows[i])
-            self._clear_tree_current_item()
-            self._resize_tree_to_rows()
-            if current_count < len(rows):
-                self._schedule_content_refit()
-            confirm = self.btn_confirm
-            if confirm is not None and self._preview_pending_close_action is None:
-                confirm.setProperty(
-                    "splitConfiguration",
-                    self._control_specification().to_payload(),
-                )
-                receipt = self.get_preview_receipt()
-                confirm.setProperty(
-                    "splitSpecificationFingerprint",
-                    receipt.specification_fingerprint if receipt is not None else "",
-                )
-                confirm.setEnabled(True)
+            if receipt is not None:
+                self._render_completed_preview(tree, receipt.rows)
             return
+        self.btn_confirm.setEnabled(False)
 
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+    def _render_completed_preview(
+        self,
+        tree: QTreeWidget,
+        rows: tuple[DatasetSplitPreviewRow, ...],
+    ) -> None:
+        self.preview_status_label.setText("")
+        item0 = tree.topLevelItem(0)
+        if tree.topLevelItemCount() == 1 and item0 and item0.text(0) == "Calculating":
+            tree.clear()
+
+        current_count = tree.topLevelItemCount()
+        for i in range(current_count, len(rows)):
+            self._append_preview_row(tree, rows[i])
+        self._clear_tree_current_item()
+        self._resize_tree_to_rows()
+        if current_count < len(rows):
+            self._schedule_content_refit()
+        confirm = self.btn_confirm
+        if self._preview_pending_close_action is None:
+            confirm.setProperty(
+                "splitConfiguration",
+                self._control_specification().to_payload(),
+            )
+            receipt = self.get_preview_receipt()
+            confirm.setProperty(
+                "splitSpecificationFingerprint",
+                receipt.specification_fingerprint if receipt is not None else "",
+            )
+            confirm.setEnabled(True)
 
     @staticmethod
     def _append_preview_row(tree: QTreeWidget, row: DatasetSplitPreviewRow) -> None:
@@ -977,27 +901,17 @@ class DataSplittingPreviewDialog(BaseDialog):
                 item.setData(col, role, evidence)
 
     def _set_tree_message(self, message: str) -> None:
-        if self.tree is None:
-            return
         self.tree.clear()
         item = QTreeWidgetItem(self.tree)
         item.setSizeHint(0, QSize(0, 28))
         item.setText(0, message)
         self._resize_tree_to_rows()
 
-    def _set_preview_feedback(self, message: str) -> None:
-        if self.preview_status_label is not None:
-            self.preview_status_label.setText(message)
-
     def _clear_tree_current_item(self) -> None:
-        if self.tree is None:
-            return
         self.tree.clearSelection()
         self.tree.setCurrentIndex(QModelIndex())
 
     def _resize_tree_to_rows(self) -> None:
-        if self.tree is None:
-            return
         self._fit_tree_columns_to_viewport()
         header = self.tree.header()
         header_height = 0
@@ -1042,14 +956,11 @@ class DataSplittingPreviewDialog(BaseDialog):
                 Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
             )
         self.tree.setFixedHeight(target_height)
-        if self.content_scroll is not None:
-            content = self.content_scroll.widget()
-            if content is not None:
-                content.updateGeometry()
+        content = self.content_scroll.widget()
+        if content is not None:
+            content.updateGeometry()
 
     def _fit_tree_columns_to_viewport(self) -> None:
-        if self.tree is None:
-            return
         viewport = self.tree.viewport()
         if viewport is None or viewport.width() <= 0:
             return
@@ -1093,6 +1004,11 @@ class DataSplittingPreviewDialog(BaseDialog):
     def showEvent(self, event) -> None:  # noqa: N802
         """Recompute row geometry after the platform style has been polished."""
         super().showEvent(event)
+        # The native move positions the frame. Anchor the first content fit
+        # by its client area, then let BaseDialog track any user moves.
+        screen = self.screen()
+        if screen is not None:
+            self._content_anchor_center = screen.availableGeometry().center()
         self._resize_tree_to_rows()
         self._refit_to_current_content()
         QTimer.singleShot(0, self._resize_tree_to_rows)
@@ -1100,7 +1016,7 @@ class DataSplittingPreviewDialog(BaseDialog):
 
     def confirm(self):
         """Accept a successful preview; the command later owns final generation."""
-        status, error, rows = self._preview_state()
+        status, error, receipt = self._preview_state()
         if status == PREVIEW_STATUS_RUNNING or (
             self.preview_worker and self.preview_worker.is_alive()
         ):
@@ -1126,7 +1042,7 @@ class DataSplittingPreviewDialog(BaseDialog):
             )
             return
 
-        if status != PREVIEW_STATUS_SUCCEEDED or not rows:
+        if status != PREVIEW_STATUS_SUCCEEDED or receipt is None:
             show_error(
                 self,
                 "Data splitting failed",
@@ -1161,10 +1077,9 @@ class DataSplittingPreviewDialog(BaseDialog):
             self._preview_generation_id,
             PREVIEW_STATUS_IDLE,
         )
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+        self.btn_confirm.setEnabled(False)
         self._set_tree_message("Updating preview")
-        self._set_preview_feedback("")
+        self.preview_status_label.setText("")
         if self.preview_debounce_timer:
             self.preview_debounce_timer.start(PREVIEW_DEBOUNCE_MS)
         else:
@@ -1245,8 +1160,7 @@ class DataSplittingPreviewDialog(BaseDialog):
         if self._preview_close_started_at is None:
             self._preview_close_started_at = time.monotonic()
         self._preview_pending_close_action = action
-        if self.btn_confirm is not None:
-            self.btn_confirm.setEnabled(False)
+        self.btn_confirm.setEnabled(False)
         if self._request_preview_worker_stop():
             self._clear_preview_close_state()
             return True
@@ -1269,16 +1183,12 @@ class DataSplittingPreviewDialog(BaseDialog):
 
     def get_result(self):
         """Return the command payload only after a successful detached preview."""
-        status, _error, rows = self._preview_state()
-        if status != PREVIEW_STATUS_SUCCEEDED or not rows:
-            return None
-        return self._control_specification().to_payload()
+        receipt = self.get_preview_receipt()
+        return receipt.specification.to_payload() if receipt is not None else None
 
     def get_preview_receipt(self) -> DatasetSplitPreviewReceipt | None:
         """Return only preview evidence that still matches the visible controls."""
-        with self._preview_state_lock:
-            status = self._preview_status
-            receipt = self._preview_receipt
+        status, _, receipt = self._preview_state()
         if status != PREVIEW_STATUS_SUCCEEDED or receipt is None:
             return None
         current = self.get_current_specification()
@@ -1288,7 +1198,25 @@ class DataSplittingPreviewDialog(BaseDialog):
 
     def _control_specification(self) -> DatasetSplitSpecification:
         """Keep the saved fingerprint while the controls describe the same split."""
-        current = DatasetSplitSpecification.from_config(self.config)
+
+        def rules(
+            strategy: SplitByType | ValSplitByType,
+            widgets: list[tuple[QComboBox, QLineEdit]],
+        ) -> tuple[DatasetSplitRule, ...]:
+            return tuple(
+                DatasetSplitRule(strategy.value, combo.currentText(), entry.text())
+                for combo, entry in widgets
+            )
+
+        current = DatasetSplitSpecification(
+            train_type=self.train_type.value,
+            is_cross_validation=self.is_cross_validation,
+            val_splitters=rules(self.validation_strategy, self.val_widgets),
+            test_splitters=rules(self.test_strategy, self.test_widgets),
+            seed=self.initial_specification.seed
+            if self.initial_specification
+            else DEFAULT_SPLIT_SEED,
+        )
         if self.initial_specification is not None and current == self._initial_fields:
             return self.initial_specification
         return current

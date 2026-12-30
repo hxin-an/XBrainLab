@@ -8,8 +8,11 @@ history, and product presentation.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+
+from XBrainLab.backend.application.serialization import fingerprint_value
 
 from .confirmation import (
     AgentConfirmationRequest,
@@ -69,24 +72,25 @@ class PendingInteractionCoordinator:
     """Own and resolve one pending confirmation or UI handoff at a time."""
 
     def __init__(self) -> None:
-        self._confirmation: PendingConfirmation | None = None
-        self._workflow_handoff: WorkflowUiHandoffSession | None = None
+        self._pending: PendingConfirmation | WorkflowUiHandoffSession | None = None
         self._last_confirmation_request_id: str | None = None
         self._last_workflow_handoff_request_id: str | None = None
 
     @property
     def confirmation(self) -> PendingConfirmation | None:
-        return self._confirmation
+        return self._pending if isinstance(self._pending, PendingConfirmation) else None
 
     @property
     def workflow_handoff(self) -> WorkflowUiHandoffRequest | None:
-        pending = self._workflow_handoff
-        return pending.request if pending is not None else None
+        pending = self._pending
+        return (
+            pending.request if isinstance(pending, WorkflowUiHandoffSession) else None
+        )
 
     @property
     def has_pending(self) -> bool:
         """Return whether a blocking confirmation or UI handoff is pending."""
-        return self._confirmation is not None or self._workflow_handoff is not None
+        return self._pending is not None
 
     def begin_confirmation(
         self,
@@ -95,13 +99,13 @@ class PendingInteractionCoordinator:
     ) -> PendingConfirmation:
         """Store one decision/request pair without allowing silent replacement."""
         pending = self._validated_confirmation(decision, request)
-        if self._workflow_handoff is not None:
+        if isinstance(self._pending, WorkflowUiHandoffSession):
             raise RuntimeError(
                 "Cannot begin confirmation while a workflow handoff is already pending."
             )
-        if self._confirmation is not None:
+        if self.confirmation is not None:
             raise RuntimeError("An assistant confirmation is already pending.")
-        self._confirmation = pending
+        self._pending = pending
         return pending
 
     def begin_workflow_handoff(
@@ -111,13 +115,13 @@ class PendingInteractionCoordinator:
         """Store one typed UI handoff without allowing silent replacement."""
         if not isinstance(request, WorkflowUiHandoffRequest):
             raise TypeError("Pending workflow handoff requires a typed request.")
-        if self._confirmation is not None:
+        if self.confirmation is not None:
             raise RuntimeError(
                 "Cannot begin workflow handoff while a confirmation is already pending."
             )
-        if self._workflow_handoff is not None:
+        if isinstance(self._pending, WorkflowUiHandoffSession):
             raise RuntimeError("A workflow handoff is already pending.")
-        self._workflow_handoff = WorkflowUiHandoffSession(request)
+        self._pending = WorkflowUiHandoffSession(request)
         return request
 
     def resolve_confirmation(
@@ -129,7 +133,7 @@ class PendingInteractionCoordinator:
             return PendingConfirmationResolutionResult(
                 PendingConfirmationDecision.INVALID
             )
-        pending = self._confirmation
+        pending = self.confirmation
         if pending is None:
             decision = (
                 PendingConfirmationDecision.DUPLICATE
@@ -145,7 +149,7 @@ class PendingInteractionCoordinator:
                 PendingConfirmationDecision.STALE,
                 resolution=resolution,
             )
-        self._confirmation = None
+        self._pending = None
         self._last_confirmation_request_id = pending.request.request_id
         decision = (
             PendingConfirmationDecision.APPROVE
@@ -173,8 +177,8 @@ class PendingInteractionCoordinator:
         resolution: object,
     ) -> PendingWorkflowHandoffResolutionResult:
         """Resolve progress/terminal UI callbacks without guessing identity."""
-        pending = self._workflow_handoff
-        if pending is None:
+        pending = self._pending
+        if not isinstance(pending, WorkflowUiHandoffSession):
             if not isinstance(resolution, WorkflowUiHandoffResolution):
                 return PendingWorkflowHandoffResolutionResult(
                     WorkflowUiHandoffTransitionStatus.INVALID
@@ -196,7 +200,7 @@ class PendingInteractionCoordinator:
             )
         transition = pending.resolve(resolution)
         if transition is WorkflowUiHandoffTransitionStatus.TERMINATED:
-            self._workflow_handoff = None
+            self._pending = None
             self._last_workflow_handoff_request_id = pending.request.request_id
         elif transition is not WorkflowUiHandoffTransitionStatus.ADVANCED:
             return PendingWorkflowHandoffResolutionResult(
@@ -206,14 +210,14 @@ class PendingInteractionCoordinator:
 
     def clear_workflow_handoff(self) -> WorkflowUiHandoffRequest | None:
         """Remove an unresolved UI handoff without marking it consumed."""
-        pending = self._workflow_handoff
-        self._workflow_handoff = None
-        return pending.request if pending is not None else None
+        request = self.workflow_handoff
+        if request is not None:
+            self.clear()
+        return request
 
     def clear(self) -> None:
         """Remove all pending interactions while retaining duplicate memory."""
-        self._confirmation = None
-        self._workflow_handoff = None
+        self._pending = None
 
     def reset(self) -> None:
         """Clear pending state and correlation history for a new conversation."""
@@ -234,16 +238,9 @@ class PendingInteractionCoordinator:
             raise ValueError(
                 "Pending confirmation decision and request must use the same command."
             )
-        expected_fingerprint = AgentConfirmationRequest.for_action(
-            command_name=request.command_name,
-            params=decision.params,
-            action_label=request.action_label,
-            description=request.description,
-            destructive=request.destructive,
-            publication_generation=request.publication_generation,
-            confirmation_kind=request.confirmation_kind,
-        ).params_fingerprint
-        if expected_fingerprint != request.params_fingerprint:
+        if not isinstance(decision.params, Mapping):
+            raise TypeError("Confirmation params must be a mapping.")
+        if fingerprint_value(decision.params) != request.params_fingerprint:
             raise ValueError(
                 "Pending confirmation decision and request must use the same "
                 "parameters."

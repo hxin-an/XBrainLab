@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import gc
 import weakref
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import DEFAULT, MagicMock, create_autospec, patch
+from unittest.mock import DEFAULT, patch
 
 import mne
 import numpy as np
 import pytest
 
 from tests.unit.backend.application.application_test_support import (
+    THREAD_WATCHDOG_SECONDS,
     _positive_epoch_data,
-    _raw_mock,
+    _RecoveryBlockingPlan,
+    _SlowCancellationPlan,
     _valid_model_holder,
     _valid_training_option,
 )
@@ -24,22 +25,16 @@ from tests.unit.backend.application.preprocess_test_support import (
     _write_reviewed_epoch_fixture,
 )
 from XBrainLab.backend.application import (
+    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
     ClearDatasetsCommand,
     ClearTrainingHistoryCommand,
-    CommandName,
     ErrorType,
     NewSessionCommand,
     PreprocessCommand,
     PreprocessOperation,
     ResetPreprocessCommand,
     ResetSessionCommand,
-)
-from XBrainLab.backend.application.capabilities import build_capability_policy
-from XBrainLab.backend.application.state import (
-    ActiveDatasetSnapshot,
-    ActiveTrainingSnapshot,
-    ApplicationStateSnapshot,
 )
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendationContext,
@@ -49,47 +44,6 @@ from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.trainer import Trainer
-from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-
-
-def test_reset_preprocess_is_blocked_while_training_is_running() -> None:
-    state = replace(
-        ApplicationStateSnapshot.empty(),
-        pipeline_stage="training",
-        active_dataset=ActiveDatasetSnapshot(has_raw_data=True),
-        active_training=ActiveTrainingSnapshot(
-            has_trainer=True,
-            is_running=True,
-        ),
-    )
-
-    capability = build_capability_policy(state).get(CommandName.RESET_PREPROCESS)
-
-    assert capability.available is False
-    assert any("training" in reason.lower() for reason in capability.reasons)
-
-
-def test_reset_preprocess_command_does_not_mutate_live_training_state() -> None:
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    raw.get_preprocess_history.return_value = ["filter"]
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    trainer = Trainer([])
-    trainer.is_running = MagicMock(return_value=True)
-    service.study.training_manager.trainer = trainer
-    service.study.reset_preprocess = MagicMock()
-    service.training.clean_datasets = MagicMock()
-
-    result = service.execute(ResetPreprocessCommand(confirmed=True))
-
-    assert result.failed is True
-    assert result.error_type == ErrorType.PRECONDITION
-    service.study.reset_preprocess.assert_not_called()
-    service.training.clean_datasets.assert_not_called()
-    assert service.study.data_manager.loaded_data_list == [raw]
-    assert service.study.data_manager.preprocessed_data_list == [raw]
-    assert service.study.training_manager.trainer is trainer
 
 
 @pytest.fixture
@@ -136,12 +90,45 @@ def resettable_pipeline():
 
 
 @pytest.mark.parametrize(
-    "superseded", [False, True], ids=["write-failure", "new-trainer"]
+    "command",
+    [
+        ResetPreprocessCommand(confirmed=True),
+        ClearDatasetsCommand(confirmed=True),
+        ClearTrainingHistoryCommand(confirmed=True),
+    ],
 )
+def test_live_training_protects_recordings_split_and_history(
+    resettable_pipeline, command
+):
+    service = resettable_pipeline
+    trainer = service.study.trainer
+    plan = _SlowCancellationPlan()
+    trainer.add_training_plan_holders([plan])
+    before = service.pipeline_transaction.capture()
+    trainer.run(interact=True)
+    try:
+        assert plan.started.wait(THREAD_WATCHDOG_SECONDS)
+        assert service.get_state().active_training.is_running
+        capability = service.get_capabilities().get(command.name)
+        assert not capability.available
+        assert any("training" in reason.lower() for reason in capability.reasons)
+
+        result = service.execute(command)
+
+        assert result.error_type is ErrorType.PRECONDITION
+        assert result.state.active_training.is_running
+        assert service.pipeline_transaction.capture() == before
+        assert service.study.trainer is trainer and trainer.is_running()
+        assert trainer.get_training_plan_holders() == [plan]
+        assert not plan.interrupt_requested.is_set()
+    finally:
+        plan.release.set()
+        assert trainer.wait_for_completion(timeout=THREAD_WATCHDOG_SECONDS)
+
+
+@pytest.mark.parametrize("failure", ["write-failure", "new-trainer", "interrupt"])
 def test_reset_preprocess_restores_all_data_after_failed_commit(
-    resettable_pipeline,
-    monkeypatch,
-    superseded,
+    resettable_pipeline, monkeypatch, failure
 ):
     service = resettable_pipeline
     study = service.study
@@ -152,22 +139,27 @@ def test_reset_preprocess_restores_all_data_after_failed_commit(
 
     def reset_then_fail(*, force_update):
         reset(force_update=force_update)
-        if superseded:
+        if failure == "new-trainer":
             study.training_manager.trainer = replacement
+        elif failure == "interrupt":
+            raise KeyboardInterrupt("reset interrupted")
         else:
             raise RuntimeError("reset publication failed")
 
     monkeypatch.setattr(study, "reset_preprocess", reset_then_fail)
-    result = service.execute(ResetPreprocessCommand(confirmed=True))
-
-    assert result.failed
-    if superseded:
-        assert result.error_type is ErrorType.PRECONDITION
-        assert result.diagnostics["code"] == "training_pipeline_boundary_changed"
-        assert study.trainer is replacement
+    command = ResetPreprocessCommand(confirmed=True)
+    if failure == "interrupt":
+        with pytest.raises(KeyboardInterrupt, match="reset interrupted"):
+            service.execute(command)
     else:
-        assert "reset publication failed" in result.message
-        assert study.trainer is original
+        result = service.execute(command)
+        assert result.failed
+        if failure == "new-trainer":
+            assert result.error_type is ErrorType.PRECONDITION
+            assert result.diagnostics["code"] == "training_pipeline_boundary_changed"
+        else:
+            assert "reset publication failed" in result.message
+    assert study.trainer is (replacement if failure == "new-trainer" else original)
     assert service.pipeline_transaction.capture() == before
 
 
@@ -228,12 +220,42 @@ def test_session_clear_releases_real_channel_selection_backup(
     assert Path(replacement.get_filepath()) == replacement_path
 
 
-@pytest.mark.parametrize(
-    "recovery_command",
-    ["reset_session", "new_session"],
-)
+def _fail_initial_snapshot(service):
+    return patch.object(
+        service.state_snapshot,
+        "build",
+        wraps=service.state_snapshot.build,
+        side_effect=[RuntimeError("snapshot unavailable"), DEFAULT],
+    )
+
+
+@pytest.mark.parametrize("command_type", [ResetSessionCommand, NewSessionCommand])
+def test_snapshot_failure_does_not_let_recovery_interrupt_training(
+    resettable_pipeline, command_type
+):
+    service = resettable_pipeline
+    trainer = service.study.trainer
+    plan = _RecoveryBlockingPlan()
+    trainer.add_training_plan_holders([plan])
+    before = service.pipeline_transaction.capture()
+    trainer.run(interact=True)
+    try:
+        assert plan.started.wait(THREAD_WATCHDOG_SECONDS)
+        with _fail_initial_snapshot(service):
+            result = service.execute(command_type(confirmed=True))
+
+        assert result.error_type is ErrorType.PRECONDITION
+        assert not plan.interrupt_requested.is_set()
+        assert service.study.trainer is trainer and trainer.is_running()
+        assert service.pipeline_transaction.capture() == before
+    finally:
+        plan.set_interrupt()
+        assert trainer.wait_for_completion(timeout=THREAD_WATCHDOG_SECONDS)
+
+
+@pytest.mark.parametrize("command_type", [ResetSessionCommand, NewSessionCommand])
 def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
-    recovery_command: str,
+    command_type: type[ResetSessionCommand] | type[NewSessionCommand],
 ) -> None:
     study = Study()
     service = ApplicationService(study)
@@ -248,17 +270,8 @@ def test_recovery_command_executes_real_handler_after_initial_snapshot_failure(
     study.training_manager._training_option = cast(Any, object())
     study.training_manager.saliency_params = {"SmoothGrad": {"nt_samples": 5}}
     study.training_manager.trainer = Trainer([])
-    command = (
-        ResetSessionCommand(confirmed=True)
-        if recovery_command == "reset_session"
-        else NewSessionCommand(confirmed=True)
-    )
-    with patch.object(
-        service.state_snapshot,
-        "build",
-        wraps=service.state_snapshot.build,
-        side_effect=[RuntimeError("snapshot unavailable"), DEFAULT],
-    ) as build:
+    command = command_type(confirmed=True)
+    with _fail_initial_snapshot(service) as build:
         result = service.execute(command)
 
     assert result.ok is True
@@ -342,9 +355,16 @@ def test_reset_preprocess_command_clears_downstream_training_plan(resettable_pip
     assert service.pipeline_transaction.capture() == before
     assert study.trainer is trainer
 
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
+    generation = service.training_runtime.saliency_status().generation
     result = service.execute(ResetPreprocessCommand(confirmed=True))
 
     assert result.ok
+    assert delivered == [service.get_view_publication()]
+    assert (
+        result.state.visualization.post_training_saliency.generation == generation + 1
+    )
     assert result.message == "Preprocessing reset to loaded raw data."
     assert result.diagnostics["had_epoch_data"] is True
     assert result.diagnostics["dataset_count_before"] == len(before.datasets)
@@ -357,36 +377,57 @@ def test_reset_preprocess_command_clears_downstream_training_plan(resettable_pip
     assert not result.state.training.has_trainer
 
 
-def test_clear_datasets_and_training_history_commands_route_cleanup(
-    resettable_pipeline,
-):
+def test_clear_history_then_datasets_preserves_upstream_data(resettable_pipeline):
     service = resettable_pipeline
     study = service.study
     trainer = study.trainer
-    plan = create_autospec(TrainingPlanHolder, instance=True)
-    plan.get_plans.return_value = []
+    plan = _SlowCancellationPlan()
+    plan.release.set()
     trainer.add_training_plan_holders([plan])
+    trainer.run()
+    assert plan.started.is_set()
+    before = service.pipeline_transaction.capture()
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
 
-    with patch.object(
-        service.training, "clear_history", wraps=service.training.clear_history
-    ) as clear_history:
-        result = service.execute(ClearTrainingHistoryCommand(confirmed=True))
+    trainer_generation = trainer.get_state_generation()
+    refused = service.execute(ClearTrainingHistoryCommand())
+    assert refused.error_type is ErrorType.CONFIRMATION_REQUIRED
+    assert trainer.get_training_plan_holders() == [plan]
+    assert service.pipeline_transaction.capture() == before
 
-    assert result.ok is True
-    clear_history.assert_called_once_with()
-    assert result.diagnostics["plan_count_before"] == 1
+    delivered.clear()
+    history = service.execute(ClearTrainingHistoryCommand(confirmed=True))
+    assert history.ok
+    assert history.diagnostics["plan_count_before"] == 1
+    assert not history.state.evaluation.total_plans
     assert trainer.get_training_plan_holders() == []
+    # One mutation interval opens and closes the shared trainer generation.
+    assert trainer.get_state_generation() == trainer_generation + 2
     assert study.trainer is trainer
-    assert study.datasets
+    assert service.pipeline_transaction.capture() == before
+    assert delivered == [service.get_view_publication()]
 
-    with patch.object(
-        service.training, "clean_datasets", wraps=service.training.clean_datasets
-    ) as clean_datasets:
-        result = service.execute(ClearDatasetsCommand(confirmed=True))
+    generation = service.training_runtime.saliency_status().generation
+    refused = service.execute(ClearDatasetsCommand())
+    assert refused.error_type is ErrorType.CONFIRMATION_REQUIRED
+    assert study.trainer is trainer
+    assert service.pipeline_transaction.capture() == before
 
-    assert result.ok is True
-    clean_datasets.assert_called_once_with(force_update=True)
+    delivered.clear()
+    cleared = service.execute(ClearDatasetsCommand(confirmed=True))
+    assert cleared.ok
+    assert cleared.diagnostics["dataset_count_before"] == len(before.datasets)
+    assert cleared.diagnostics["trainer_cleared"]
+    assert (
+        cleared.state.visualization.post_training_saliency.generation == generation + 1
+    )
     assert not study.datasets and study.trainer is None
+    assert study.data_manager.dataset_generator is None
+    assert study.epoch_data is before.epoch_data
+    assert tuple(study.preprocessed_data_list) == before.preprocessed_data
+    assert tuple(study.loaded_data_list) == before.loaded_data
+    assert delivered == [service.get_view_publication()]
 
 
 def test_clear_datasets_reads_trainer_presence_from_runtime_not_study_alias():
@@ -396,7 +437,6 @@ def test_clear_datasets_reads_trainer_presence_from_runtime_not_study_alias():
             raise AssertionError("Study.trainer alias must not be read")
 
     study = _TrainerAliasRaisesStudy()
-    study.data_manager.datasets = [MagicMock()]
     study.training_manager.trainer = Trainer([])
     service = ApplicationService(study)
 

@@ -3,25 +3,20 @@
 from __future__ import annotations
 
 from XBrainLab.backend.load_data.event_values import (
+    EventValueRules,
     build_event_catalog,
     class_map_from_value_decisions,
     class_targets_from_event_catalog,
     derive_class_views,
     kept_label_decision,
     normalized_label_decisions,
-    review_event_values,
 )
 
 
 def _review_trial_values(*, value_counts, suggested_names, choices):
-    return review_event_values(
-        value_counts=value_counts,
-        selected_field="trial_type",
-        carrier_format="BIDS events",
-        carrier_role="external labels",
-        suggested_names=suggested_names,
-        choices=choices,
-    )
+    return EventValueRules(
+        "trial_type", "BIDS events", "external labels", choices
+    ).review(value_counts, suggested_names)
 
 
 def test_bids_levels_are_suggestions_not_automatic_classes() -> None:
@@ -46,13 +41,8 @@ def test_bids_levels_are_suggestions_not_automatic_classes() -> None:
 
 
 def test_generic_simple_class_label_series_is_resolved_by_domain_rule() -> None:
-    review = review_event_values(
-        value_counts={"left": 3, "right": 2},
-        selected_field="classlabel",
-        carrier_format="CSV",
-        carrier_role="class labels",
-        suggested_names={},
-        choices={},
+    review = EventValueRules("classlabel", "CSV", "class labels", {}).review(
+        {"left": 3, "right": 2}, {}
     )
 
     assert review.unresolved_values == []
@@ -74,21 +64,11 @@ def test_generic_simple_class_label_series_is_resolved_by_domain_rule() -> None:
 
 
 def test_ambiguous_generic_label_field_requires_explicit_class_carrier_role() -> None:
-    ambiguous = review_event_values(
-        value_counts={"left": 1, "button_press": 1},
-        selected_field="label",
-        carrier_format="CSV",
-        carrier_role="external labels",
-        suggested_names={},
-        choices={},
+    ambiguous = EventValueRules("label", "CSV", "external labels", {}).review(
+        {"left": 1, "button_press": 1}, {}
     )
-    explicit_class_series = review_event_values(
-        value_counts={"left": 1, "right": 1},
-        selected_field="label",
-        carrier_format="CSV",
-        carrier_role="class labels",
-        suggested_names={},
-        choices={},
+    explicit_class_series = EventValueRules("label", "CSV", "class labels", {}).review(
+        {"left": 1, "right": 1}, {}
     )
 
     assert ambiguous.unresolved_values == ["button_press", "left"]

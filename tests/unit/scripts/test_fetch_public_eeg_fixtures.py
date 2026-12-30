@@ -33,7 +33,6 @@ from scripts.validation.fetch_public_eeg_fixtures import (
     fixture_groups_for_profile,
     fixture_profile_size_bytes,
     resolve_public_fixture_dir,
-    sha256_file,
 )
 
 
@@ -168,7 +167,7 @@ def test_mne_bids_tiny_downloads_are_pinned_external_bids_files():
 def test_fixture_file_is_valid_rejects_empty_or_hash_mismatch(tmp_path: Path):
     fixture = tmp_path / "fixture.edf"
     fixture.write_bytes(b"fixture")
-    expected = sha256_file(fixture)
+    expected = hashlib.sha256(b"fixture").hexdigest()
 
     assert fixture_file_is_valid(fixture, expected) is True
     assert fixture_file_is_valid(fixture, "0" * 64) is False

@@ -14,6 +14,7 @@ from XBrainLab.backend.application.view_publication import (
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 from XBrainLab.ui.application_publication_renderer import (
     ApplicationPublicationRenderLedger,
     is_valid_application_view_publication,
@@ -33,9 +34,21 @@ if TYPE_CHECKING:
 class BasePanel(QWidget):
     """Panels initialize their UI and bridges after their own setup."""
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        publication_port: ApplicationPublicationSubscriptionPort | None = None,
+    ):
         super().__init__(parent)
-        self.main_window = parent if getattr(parent, "study", None) else None
+        study = getattr(parent, "study", None)
+        self.main_window = parent if study is not None else None
+        self.application_runtime = (
+            publication_port
+            if isinstance(publication_port, ApplicationUiRuntime)
+            else ApplicationUiRuntime.for_study(study)
+        )
+        self._last_rendered_signature: object = None
         self._bridges: list[QtObserverBridge] = []
         self._reset_publication_renderer()
 
@@ -50,13 +63,38 @@ class BasePanel(QWidget):
         )
 
     def _subscribe_to_publications(
-        self, port: ApplicationPublicationSubscriptionPort | None
+        self,
+        port: ApplicationPublicationSubscriptionPort | None,
+        *,
+        desktop_dispatch: bool,
     ) -> None:
+        if desktop_dispatch:
+            return
         self._create_bridge(
             cast("Observable | None", port),
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
             self._on_application_view_publication_changed,
         )
+
+    def reset_publication_sequence(self) -> None:
+        """Replacement services restart revisions. Preserve transient bridges."""
+        self._application_render_ledger.cleanup()
+        self._application_render_ledger.deleteLater()
+        self._reset_publication_renderer()
+
+    def queue_desktop_publication(
+        self, publication: ApplicationViewPublication
+    ) -> None:
+        """Let the panel timer own retries once the desktop has queued a render."""
+        pending = self._application_render_ledger.pending_publication
+        if pending is not None and pending.revision >= publication.revision:
+            return
+        try:
+            self._application_render_ledger.queue(
+                publication, apply_inline=self._apply_publication_inline
+            )
+        except Exception:
+            logger.exception("Could not queue %s publication.", type(self).__name__)
 
     @property
     def _last_application_revision(self) -> int:
@@ -89,7 +127,16 @@ class BasePanel(QWidget):
     def _commit_application_publication(
         self, publication: ApplicationViewPublication
     ) -> None:
-        """Panels with selective refresh record their rendered projection here."""
+        """Only the ledger commits a projection after a successful render."""
+        self._last_rendered_signature = self._publication_signature(publication)
+
+    @staticmethod
+    def _publication_signature(publication: ApplicationViewPublication) -> object:
+        """Panels with selective refresh project only their displayed fields."""
+        return None
+
+    def _projection_changed(self, publication: ApplicationViewPublication) -> bool:
+        return self._publication_signature(publication) != self._last_rendered_signature
 
     def _panel_columns(
         self, *, margin: int = 20, vertical_margin: int = 20, spacing: int = 10
@@ -114,8 +161,6 @@ class BasePanel(QWidget):
     def _read_panel_publication(
         self,
         port: ApplicationViewPublicationPort | None,
-        *,
-        fallback: Callable[[], ApplicationViewPublication | None] | None = None,
     ) -> ApplicationViewPublication | None:
         """Prefer pending work and preserve the latest committed revision."""
         pending = self._application_render_ledger.pending_publication
@@ -123,7 +168,7 @@ class BasePanel(QWidget):
             self._application_view_publication = pending
             return pending
         if port is None:
-            return fallback() if fallback is not None else None
+            return None
         try:
             publication = port.get_view_publication()
         except Exception:

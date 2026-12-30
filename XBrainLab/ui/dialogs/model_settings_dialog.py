@@ -4,7 +4,6 @@ Provides UI for managing approved local model downloads and generation
 parameters. Remote assistant runtimes are not part of the product path.
 """
 
-import math
 import weakref
 from itertools import count
 
@@ -202,19 +201,6 @@ _ASSISTANT_SETTINGS_STYLE = f"""
         background-color: {Theme.BTN_DANGER_BG};
         border-color: {Theme.BTN_DANGER_BORDER};
     }}
-    QPushButton#AssistantDestructiveConfirmButton {{
-        min-height: 32px;
-        color: {Theme.LOG_ERROR};
-        background-color: {Theme.BTN_DANGER_BG};
-        border: 1px solid {Theme.BTN_DANGER_BORDER};
-        border-radius: 5px;
-        padding: 3px 12px;
-    }}
-    QPushButton#AssistantDestructiveConfirmButton:hover {{
-        color: {Theme.TEXT_PRIMARY};
-        background-color: {Theme.BTN_DANGER_HOVER};
-        border-color: {Theme.ACCENT_ERROR};
-    }}
     QPushButton#AssistantDisableButton {{
         min-height: 32px;
         color: {Theme.LOG_ERROR};
@@ -288,19 +274,7 @@ _ASSISTANT_SETTINGS_STYLE = f"""
 
 
 class ModelSettingsDialog(BaseDialog):
-    """Dialog for configuring the local AI assistant runtime.
-
-    Provides UI for selecting, installing, deleting, and activating approved
-    local models.
-
-    Attributes:
-        agent_manager: Reference to AgentManager for safe backend switching.
-        config: The current LLM configuration.
-        local_downloaded: Whether the selected local model is downloaded.
-        download_lifecycle: Application owner for model download resources.
-        is_downloading: Whether a download is currently in progress.
-
-    """
+    """Configure an approved local model and observe app-owned operations."""
 
     def __init__(
         self,
@@ -309,14 +283,11 @@ class ModelSettingsDialog(BaseDialog):
         agent_manager=None,
         download_lifecycle: ModelDownloadLifecycleContract | None = None,
     ):
-        # Reference to AgentManager for safe deletion (switching backend)
         self.agent_manager = agent_manager
 
-        # Load config or create default
         self._persisted_config_pending = config is None
         self.config = config or LLMConfig(device="cpu")
         self.config.normalize_local_runtime()
-        self.local_downloaded = False
 
         # Product composition injects the AgentManager-owned lifecycle. The
         # fallback is parented to the Qt application for standalone dialogs.
@@ -423,6 +394,22 @@ class ModelSettingsDialog(BaseDialog):
         self.heading_label.setObjectName("AssistantSettingsHeading")
         layout.addWidget(self.heading_label)
 
+        self._add_model_controls(layout)
+        self._add_response_controls(layout)
+        self._add_advanced_controls(layout)
+        layout.addStretch()
+        self.settings_body_scroll.setWidget(self.settings_body)
+        root_layout.addWidget(self.settings_body_scroll, 1)
+        self._add_footer(root_layout)
+
+    @staticmethod
+    def _action_row() -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setContentsMargins(2, 0, 0, 0)
+        row.setSpacing(8)
+        return row
+
+    def _add_model_controls(self, layout: QVBoxLayout) -> None:
         self.model_section_label = self._section_label("Model")
         layout.addWidget(self.model_section_label)
 
@@ -466,9 +453,7 @@ class ModelSettingsDialog(BaseDialog):
         layout.addWidget(self.model_migration_label)
 
         # Status & Actions
-        status_layout = QHBoxLayout()
-        status_layout.setContentsMargins(2, 0, 0, 0)
-        status_layout.setSpacing(8)
+        status_layout = self._action_row()
         self.model_status_dot = QFrame(self)
         self.model_status_dot.setObjectName("AssistantModelStatusDot")
         self.model_status_dot.setProperty("statusTone", "neutral")
@@ -481,7 +466,8 @@ class ModelSettingsDialog(BaseDialog):
         )
         status_layout.addWidget(self.local_status_label, 1)
 
-        self.local_action_btn = QPushButton("Install Model")
+        self.local_action_btn = QPushButton("Checking...")
+        self.local_action_btn.setEnabled(False)
         self.local_action_btn.setObjectName("AssistantModelAction")
         self.local_action_btn.setMinimumWidth(110)
         self.local_action_btn.clicked.connect(self.on_local_action_clicked)
@@ -496,6 +482,7 @@ class ModelSettingsDialog(BaseDialog):
         self.download_progress.setVisible(False)
         layout.addWidget(self.download_progress)
 
+    def _add_response_controls(self, layout: QVBoxLayout) -> None:
         self.response_style_label = self._section_label("Response style")
         layout.addWidget(self.response_style_label)
         self.response_style_control = AssistantSegmentedControl(
@@ -552,6 +539,7 @@ class ModelSettingsDialog(BaseDialog):
         self.action_confirmation_control.setEnabled(not self._persisted_config_pending)
         layout.addWidget(self.action_confirmation_control)
 
+    def _add_advanced_controls(self, layout: QVBoxLayout) -> None:
         self.advanced_toggle = QToolButton(self)
         self.advanced_toggle.setObjectName("AssistantAdvancedToggle")
         self.advanced_toggle.setText("Advanced")
@@ -577,9 +565,7 @@ class ModelSettingsDialog(BaseDialog):
         self.runtime_group_label = self._section_label("Runtime")
         advanced_layout.addWidget(self.runtime_group_label)
 
-        runtime_layout = QHBoxLayout()
-        runtime_layout.setContentsMargins(2, 0, 0, 0)
-        runtime_layout.setSpacing(8)
+        runtime_layout = self._action_row()
         self.local_runtime_label = QLabel(
             "Environment check: Checking...",
             self.advanced_content,
@@ -598,6 +584,30 @@ class ModelSettingsDialog(BaseDialog):
         self.local_resource_label.setWordWrap(True)
         advanced_layout.addWidget(self.local_resource_label)
 
+        self._add_exact_values(advanced_layout)
+
+        self.assistant_group_label = self._section_label("Assistant")
+        advanced_layout.addWidget(self.assistant_group_label)
+        assistant_state_layout = self._action_row()
+        self.assistant_state_label = QLabel("", self.advanced_content)
+        self.assistant_state_label.setObjectName("AssistantSettingsMuted")
+        assistant_state_layout.addWidget(self.assistant_state_label, 1)
+        self.disable_assistant_btn = QPushButton(
+            "Disable",
+            self.advanced_content,
+        )
+        self.disable_assistant_btn.setObjectName("AssistantDisableButton")
+        self.disable_assistant_btn.clicked.connect(
+            self.on_disable_assistant_clicked,
+        )
+        assistant_state_layout.addWidget(self.disable_assistant_btn)
+        advanced_layout.addLayout(assistant_state_layout)
+        self.advanced_content.setVisible(False)
+        layout.addWidget(self.advanced_content)
+
+        self._sync_response_presets_from_exact_values()
+
+    def _add_exact_values(self, advanced_layout: QVBoxLayout) -> None:
         self.exact_values_group_label = self._section_label("Exact response values")
         advanced_layout.addWidget(self.exact_values_group_label)
 
@@ -642,45 +652,18 @@ class ModelSettingsDialog(BaseDialog):
             spin.setObjectName("AssistantExactValue")
             spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
             spin.setFixedWidth(160)
+            spin.valueChanged.connect(self._sync_response_presets_from_exact_values)
         advanced_layout.addLayout(exact_form)
 
-        self.assistant_group_label = self._section_label("Assistant")
-        advanced_layout.addWidget(self.assistant_group_label)
-        assistant_state_layout = QHBoxLayout()
-        assistant_state_layout.setContentsMargins(2, 0, 0, 0)
-        assistant_state_layout.setSpacing(8)
-        self.assistant_state_label = QLabel("", self.advanced_content)
-        self.assistant_state_label.setObjectName("AssistantSettingsMuted")
-        assistant_state_layout.addWidget(self.assistant_state_label, 1)
-        self.disable_assistant_btn = QPushButton(
-            "Disable",
-            self.advanced_content,
-        )
-        self.disable_assistant_btn.setObjectName("AssistantDisableButton")
-        self.disable_assistant_btn.clicked.connect(
-            self.on_disable_assistant_clicked,
-        )
-        assistant_state_layout.addWidget(self.disable_assistant_btn)
-        advanced_layout.addLayout(assistant_state_layout)
-        self.advanced_content.setVisible(False)
-        layout.addWidget(self.advanced_content)
+    def _footer_message(self, layout: QVBoxLayout, name: str) -> QLabel:
+        label = QLabel(self.footer_widget)
+        label.setObjectName(name)
+        label.setWordWrap(True)
+        label.hide()
+        layout.addWidget(label)
+        return label
 
-        self.temperature_spin.valueChanged.connect(
-            self._sync_response_presets_from_exact_values
-        )
-        self.top_p_spin.valueChanged.connect(
-            self._sync_response_presets_from_exact_values
-        )
-        self.max_tokens_spin.valueChanged.connect(
-            self._sync_response_presets_from_exact_values
-        )
-        self._sync_response_presets_from_exact_values()
-
-        layout.addStretch()
-        self.settings_body_scroll.setWidget(self.settings_body)
-        root_layout.addWidget(self.settings_body_scroll, 1)
-
-        # --- Footer ---
+    def _add_footer(self, root_layout: QVBoxLayout) -> None:
         self.footer_widget = QWidget(self)
         footer_layout = QVBoxLayout(self.footer_widget)
         footer_layout.setContentsMargins(24, 0, 24, 16)
@@ -691,17 +674,12 @@ class ModelSettingsDialog(BaseDialog):
         divider.setFrameShape(QFrame.Shape.HLine)
         footer_layout.addWidget(divider)
 
-        self.save_error_label = QLabel(self.footer_widget)
-        self.save_error_label.setObjectName("AssistantSettingsSaveError")
-        self.save_error_label.setWordWrap(True)
-        self.save_error_label.setVisible(False)
-        footer_layout.addWidget(self.save_error_label)
-
-        self.restart_status_label = QLabel(self.footer_widget)
-        self.restart_status_label.setObjectName("AssistantSettingsMuted")
-        self.restart_status_label.setWordWrap(True)
-        self.restart_status_label.setVisible(False)
-        footer_layout.addWidget(self.restart_status_label)
+        self.save_error_label = self._footer_message(
+            footer_layout, "AssistantSettingsSaveError"
+        )
+        self.restart_status_label = self._footer_message(
+            footer_layout, "AssistantSettingsMuted"
+        )
 
         btn_layout = QHBoxLayout()
         btn_layout.setContentsMargins(0, 0, 0, 0)
@@ -760,24 +738,22 @@ class ModelSettingsDialog(BaseDialog):
         self._sync_response_presets_from_exact_values()
 
     def _sync_response_presets_from_exact_values(self, *_args) -> None:
+        # Both spin boxes expose hundredths, as do all the style presets.
+        values = (self.temperature_spin.value(), self.top_p_spin.value())
         style_key = next(
             (
                 key
-                for key, (temperature, top_p) in _RESPONSE_STYLE_PRESETS.items()
-                if math.isclose(
-                    self.temperature_spin.value(),
-                    temperature,
-                    abs_tol=0.001,
-                )
-                and math.isclose(self.top_p_spin.value(), top_p, abs_tol=0.001)
+                for key, preset in _RESPONSE_STYLE_PRESETS.items()
+                if preset == values
             ),
             None,
         )
+        length = self.max_tokens_spin.value()
         length_key = next(
             (
                 key
-                for key, value in _RESPONSE_LENGTH_PRESETS.items()
-                if self.max_tokens_spin.value() == value
+                for key, preset in _RESPONSE_LENGTH_PRESETS.items()
+                if preset == length
             ),
             None,
         )
@@ -829,27 +805,24 @@ class ModelSettingsDialog(BaseDialog):
             )
         )
 
-    def _set_model_status_tone(self, tone: str) -> None:
-        self.model_status_dot.setProperty("statusTone", tone)
-        style = self.model_status_dot.style()
+    @staticmethod
+    def _style_property(widget: QWidget, key: str, value: str | bool) -> None:
+        widget.setProperty(key, value)
+        style = widget.style()
         if style is not None:
-            style.unpolish(self.model_status_dot)
-            style.polish(self.model_status_dot)
+            style.unpolish(widget)
+            style.polish(widget)
 
-    def _set_model_action_destructive(self, destructive: bool) -> None:
-        self.local_action_btn.setProperty("destructive", destructive)
-        style = self.local_action_btn.style()
-        if style is not None:
-            style.unpolish(self.local_action_btn)
-            style.polish(self.local_action_btn)
-
-    def load_state(self):
-        """Load lightweight config state and defer cache/runtime inspection."""
+    def _select_configured_model(self) -> None:
         with QSignalBlocker(self.local_model_combo):
             index = self.local_model_combo.findData(self.config.model_name)
             if index >= 0:
                 self.local_model_combo.setCurrentIndex(index)
         self._update_model_migration_notice()
+
+    def load_state(self):
+        """Load lightweight config state and defer cache/runtime inspection."""
+        self._select_configured_model()
 
         self._show_model_status_checking()
         self.update_validation_state()
@@ -874,15 +847,18 @@ class ModelSettingsDialog(BaseDialog):
     def _show_model_status_checking(self) -> None:
         """Render a non-blocking placeholder while inspection runs."""
         self._current_local_model_state = None
-        self.local_downloaded = False
         self.local_status_label.setText("Checking...")
         self._set_status_text_color(self.local_status_label, Theme.TEXT_SECONDARY)
-        self._set_model_status_tone("neutral")
+        self._style_property(self.model_status_dot, "statusTone", "neutral")
         self.local_runtime_label.setText("Environment check: Checking...")
         self._set_status_text_color(self.local_runtime_label, Theme.TEXT_SECONDARY)
         self.local_resource_label.setText("")
+        # The selected model may differ from the active install. Only the
+        # operation that owns Cancel or Cancelling may replace it.
+        if self.download_lifecycle.active_target is not None:
+            return
         self.local_action_btn.setText("Checking...")
-        self._set_model_action_destructive(False)
+        self._style_property(self.local_action_btn, "destructive", False)
         self.local_action_btn.setEnabled(False)
 
     def _render_local_model_state(
@@ -891,7 +867,6 @@ class ModelSettingsDialog(BaseDialog):
     ) -> None:
         """Render a coherent model state without re-querying the filesystem."""
         self._current_local_model_state = state
-        self.local_downloaded = state.installed
         self._render_local_model_action(state)
 
         if state.installed:
@@ -921,7 +896,7 @@ class ModelSettingsDialog(BaseDialog):
 
         self.local_status_label.setText(status)
         self._set_status_text_color(self.local_status_label, color)
-        self._set_model_status_tone(tone)
+        self._style_property(self.model_status_dot, "statusTone", tone)
         self.local_runtime_label.setText(f"Environment check: {runtime}")
         self._set_status_text_color(self.local_runtime_label, runtime_color)
 
@@ -930,13 +905,15 @@ class ModelSettingsDialog(BaseDialog):
         state: ModelStatusInspectionResult,
     ) -> None:
         """Project download and runtime ownership onto the cache action."""
+        if self.download_lifecycle.active_target is not None:
+            return
         if state.installed and self._selected_model_is_loading():
             self.local_action_btn.setText("Loading…")
-            self._set_model_action_destructive(False)
+            self._style_property(self.local_action_btn, "destructive", False)
             self.local_action_btn.setEnabled(False)
             return
         self.local_action_btn.setText("Delete" if state.installed else "Install Model")
-        self._set_model_action_destructive(state.installed)
+        self._style_property(self.local_action_btn, "destructive", state.installed)
         self.local_action_btn.setEnabled(
             not self.is_downloading
             and not self._assistant_is_restarting()
@@ -1015,11 +992,7 @@ class ModelSettingsDialog(BaseDialog):
 
     def _apply_config_to_controls(self) -> None:
         """Render a background-loaded config without emitting new inspections."""
-        with QSignalBlocker(self.local_model_combo):
-            index = self.local_model_combo.findData(self.config.model_name)
-            if index >= 0:
-                self.local_model_combo.setCurrentIndex(index)
-        self._update_model_migration_notice()
+        self._select_configured_model()
         with (
             QSignalBlocker(self.temperature_spin),
             QSignalBlocker(self.top_p_spin),
@@ -1039,6 +1012,11 @@ class ModelSettingsDialog(BaseDialog):
         message = self.config.configured_model_unavailable_message()
         self.model_migration_label.setText(message or "")
         self.model_migration_label.setVisible(bool(message))
+
+    @property
+    def local_downloaded(self) -> bool:
+        state = self._current_local_model_state
+        return state is not None and state.installed
 
     def on_local_action_clicked(self):
         """Handle local model install/delete/cancel button click."""
@@ -1107,16 +1085,19 @@ class ModelSettingsDialog(BaseDialog):
                 else "Install could not start"
             )
             self._set_status_text_color(self.local_status_label, Theme.LOG_ERROR)
-            self._set_model_status_tone("error")
+            self._style_property(self.model_status_dot, "statusTone", "error")
             if not self.is_downloading:
                 self.local_action_btn.setText("Retry")
             self.update_validation_state()
             return
-        self.is_downloading = True
         self.local_action_btn.setText("Cancel")
-        self.local_status_label.setText("Installing...")
+        self._show_cache_operation("Installing...")
+
+    def _show_cache_operation(self, text: str) -> None:
+        self.is_downloading = True
+        self.local_status_label.setText(text)
         self._set_status_text_color(self.local_status_label, Theme.TEXT_SECONDARY)
-        self._set_model_status_tone("neutral")
+        self._style_property(self.model_status_dot, "statusTone", "neutral")
         self.download_progress.setRange(0, 0)
         self.download_progress.setVisible(True)
         self._schedule_fit()
@@ -1151,15 +1132,8 @@ class ModelSettingsDialog(BaseDialog):
                 message="Another model download or cleanup is still active.",
             )
             return
-        self.is_downloading = True
-        self.local_status_label.setText("Removing...")
-        self._set_status_text_color(self.local_status_label, Theme.TEXT_SECONDARY)
-        self._set_model_status_tone("neutral")
-        self.download_progress.setRange(0, 0)
-        self.download_progress.setVisible(True)
-        self._schedule_fit()
         self.local_action_btn.setEnabled(False)
-        self.update_validation_state()
+        self._show_cache_operation("Removing...")
 
     def _confirm_destructive_action(
         self,
@@ -1223,16 +1197,11 @@ class ModelSettingsDialog(BaseDialog):
                 self.local_status_label.setText("Preparing download…")
                 self.download_progress.setRange(0, 0)
             self._set_status_text_color(self.local_status_label, Theme.TEXT_SECONDARY)
-            self._set_model_status_tone("neutral")
+            self._style_property(self.model_status_dot, "statusTone", "neutral")
             self.download_progress.setVisible(True)
 
     def on_download_finished(self, outcome: object):
-        """Handle successful download completion.
-
-        Args:
-            outcome: Immutable target-aware download outcome.
-
-        """
+        """Handle successful download completion."""
         if not isinstance(outcome, ModelDownloadOutcome):
             return
         self.is_downloading = not self.download_lifecycle.is_idle()
@@ -1246,12 +1215,7 @@ class ModelSettingsDialog(BaseDialog):
         )
 
     def on_download_failed(self, outcome: object):
-        """Handle download failure.
-
-        Args:
-            outcome: Immutable target-aware download outcome.
-
-        """
+        """Handle download failure."""
         if not isinstance(outcome, ModelDownloadOutcome):
             return
         self.is_downloading = not self.download_lifecycle.is_idle()
@@ -1267,13 +1231,21 @@ class ModelSettingsDialog(BaseDialog):
             outcome.diagnostic_message or outcome.message,
         )
         if selected_target:
+            # A check during installation may have seen a partial snapshot.
+            # Retry must inspect the cache again before offering an action.
+            self._pending_inspection_request_id = None
+            self._current_local_model_state = None
+            self.is_downloading = self.download_lifecycle.active_target is not None
+            self.local_action_btn.setEnabled(
+                not self.is_downloading and not self._assistant_is_restarting()
+            )
             self.local_status_label.setText(
                 "Install timed out"
                 if outcome.failure_code is ModelDownloadFailureCode.TIMEOUT
                 else "Install failed"
             )
             self._set_status_text_color(self.local_status_label, Theme.LOG_ERROR)
-            self._set_model_status_tone("error")
+            self._style_property(self.model_status_dot, "statusTone", "error")
             self.local_action_btn.setText("Retry")
             self.download_progress.setVisible(False)
             self._schedule_fit()
@@ -1495,15 +1467,10 @@ class ModelSettingsDialog(BaseDialog):
             return
         self._disabling = False
         self.update_validation_state()
-        if not isinstance(result, RuntimeCommandAdmissionResult):
-            show_alert(
-                self,
-                severity=AlertSeverity.WARNING,
-                title="Assistant Could Not Be Disabled",
-                message="Assistant returned an invalid disable result.",
-            )
-            return
-        if result.status is RuntimeCommandAdmissionStatus.BUSY:
+        if (
+            isinstance(result, RuntimeCommandAdmissionResult)
+            and result.status is RuntimeCommandAdmissionStatus.BUSY
+        ):
             show_alert(
                 self,
                 severity=AlertSeverity.INFORMATION,
@@ -1511,14 +1478,17 @@ class ModelSettingsDialog(BaseDialog):
                 message=result.message,
             )
             return
-        if not result.accepted:
-            show_alert(
-                self,
-                severity=AlertSeverity.WARNING,
-                title="Assistant Could Not Be Disabled",
-                message=result.message or "Assistant could not be disabled safely.",
-            )
-            return
+        message = (
+            result.message or "Assistant could not be disabled safely."
+            if isinstance(result, RuntimeCommandAdmissionResult)
+            else "Assistant returned an invalid disable result."
+        )
+        show_alert(
+            self,
+            severity=AlertSeverity.WARNING,
+            title="Assistant Could Not Be Disabled",
+            message=message,
+        )
 
     def on_assistant_deactivation_finished(self, ok: bool, message: str) -> None:
         """Render only the terminal result published by the runtime owner."""

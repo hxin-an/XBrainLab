@@ -31,7 +31,7 @@ from XBrainLab.backend.application import (
     TrainCommand,
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
-from XBrainLab.backend.application.errors import ApplicationError, PreconditionError
+from XBrainLab.backend.application.errors import ApplicationError
 from XBrainLab.backend.application.owned_work import (
     OwnedWorkPhase,
 )
@@ -44,7 +44,6 @@ from XBrainLab.backend.application.training_submission import (
     attach_training_submission_provenance,
 )
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.option import TrainingEvaluation
 
 
 @pytest.fixture
@@ -186,7 +185,7 @@ def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned(
     assert snapshot["alive_workers"] == 1
     assert snapshot["active_jobs"] == 1
 
-    service.begin_training_resource_preview_shutdown()
+    service.request_shutdown_fence()
     release_estimate.set()
     with pytest.raises(ApplicationError, match="closing"):
         ticket.result(timeout=THREAD_WATCHDOG_SECONDS)
@@ -196,7 +195,7 @@ def test_training_resource_preview_begin_is_nonblocking_and_exactly_owned(
     assert service.training_resource_preview.wait_for_idle(
         timeout=THREAD_WATCHDOG_SECONDS
     )
-    assert service.cancel_training_resource_preview_shutdown() is True
+    assert service.release_shutdown_fence() is True
 
     retried = service.begin_training_resource_preview(
         replace(request, request_generation=2)
@@ -252,19 +251,6 @@ def test_configure_training_rejects_early_stopping_without_proven_validation(
     assert result.failed is True
     assert "Early stopping requires a validation split" in result.message
     assert service.study.training_manager.training_option is None
-
-
-def test_start_admission_rejects_stale_early_stopping_without_validation(
-    service: ApplicationService,
-) -> None:
-    option = _valid_training_option()
-    option.evaluation_option = TrainingEvaluation.VAL_LOSS
-    option.early_stopping_enabled = True
-    service.study.training_manager.apply_configuration(training_option=option)
-    service.study.data_manager.datasets = []
-
-    with pytest.raises(PreconditionError, match="validation split"):
-        service.training_commands._validate_early_stopping_admission()
 
 
 def test_training_resource_preview_rejects_epoch_mutation_after_estimation(
@@ -392,7 +378,7 @@ def test_get_training_recommendation_does_not_touch_payload_or_resource_queries(
         guard.assert_not_called()
 
 
-def _train_capability(*, n_times, sfreq, **dataset):
+def _train_capability(*, n_times, sfreq, model_name="EEGNet", **dataset):
     with closing(ApplicationService(Study())) as instance:
         state = instance.get_state()
     ready_for_train = replace(
@@ -409,7 +395,7 @@ def _train_capability(*, n_times, sfreq, **dataset):
         training=replace(
             state.training,
             has_model=True,
-            model_name="EEGNet",
+            model_name=model_name,
             model_params={},
             has_training_option=True,
         ),
@@ -436,6 +422,36 @@ def test_train_capability_blocks_short_epoch_for_selected_model():
     )
     assert train.available is False
     assert any("EEGNet needs at least" in reason for reason in train.reasons)
+
+
+@pytest.mark.parametrize("provider", ["Braindecode", "Local recovery"])
+def test_train_rechecks_model_selected_before_short_epochs(provider):
+    train = _train_capability(
+        n_times=167,
+        sfreq=128,
+        model_name=f"DeepSleepNet ({provider})",
+        active_split_summary={"audit": {"issues": []}},
+    )
+    assert not train.available
+    assert any("200 samples" in reason for reason in train.reasons)
+
+
+def test_custom_window_rejection_preserves_previous_model(service):
+    epoch = _positive_epoch_data()
+    epoch.get_model_args = lambda: {"samples": 167, "sfreq": 128.0, "channels": 4}
+    service.study.data_manager.epoch_data = epoch
+    service.get_state()
+    command = ConfigureTrainingCommand(
+        model_name="legacy.braindecode.fblightconvnet",
+        model_params={"win_len": 125},
+    )
+    accepted = service.execute(command)
+    assert accepted.ok, accepted.message
+    before = service.get_state().training
+    rejected = service.execute(replace(command, model_params={"win_len": 500}))
+    assert not rejected.ok
+    assert "500 samples" in rejected.message
+    assert service.get_state().training == before
 
 
 def test_train_capability_blocks_split_audit_errors():

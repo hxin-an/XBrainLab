@@ -7,10 +7,10 @@ import stat
 import sys
 from pathlib import Path
 
+from XBrainLab.backend.utils.diagnostic_text import truncate_text
 from XBrainLab.backend.utils.public_diagnostics import (
     DiagnosticDisclosure,
     DiagnosticTextLayout,
-    _truncate_text_to_bytes,
     public_diagnostic_text,
 )
 from XBrainLab.backend.utils.windows_private_acl import (
@@ -228,7 +228,7 @@ def _sanitize_existing_log_file(
             disclosure=DiagnosticDisclosure.PUBLIC,
             layout=DiagnosticTextLayout.PRESERVE_LINES,
         )
-        encoded = _truncate_text_to_bytes(
+        encoded = truncate_text(
             sanitized,
             sanitizer_input_bytes,
         ).encode("utf-8")

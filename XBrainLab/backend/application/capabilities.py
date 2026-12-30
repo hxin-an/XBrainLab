@@ -31,6 +31,25 @@ UNRELIABLE_STATE_ALLOWED_COMMAND_NAMES = frozenset(
 SALIENCY_TRAINING_ACTIVE_REASON = (
     "Wait for training to finish before configuring saliency."
 )
+READ_COMMANDS = frozenset(
+    {CommandName.QUERY_STATE, CommandName.EVALUATE, CommandName.VISUALIZE}
+)
+_TRAINING_BLOCKERS = {
+    CommandName.TRAIN: "Training is already running.",
+    CommandName.CONFIGURE_TRAINING: (
+        "Stop training before changing training configuration."
+    ),
+    CommandName.CONFIGURE_DATASET_SPLIT: (
+        "Stop training before changing data splitting."
+    ),
+    CommandName.CLEAR_DATASETS: "Stop training before clearing generated datasets.",
+    CommandName.DISCARD_TRAINING_PREPARATION: (
+        "Stop training before discarding training preparation."
+    ),
+    CommandName.CLEAR_TRAINING_HISTORY: "Stop training before clearing history.",
+    CommandName.RESET_PREPROCESS: "Stop training before resetting preprocessing.",
+    CommandName.SALIENCY: SALIENCY_TRAINING_ACTIVE_REASON,
+}
 _MISSING_IMPORT_DEFAULT_BLOCKER_CODES = frozenset(
     {
         EpochHandoffBlockerCode.MISSING_CLASS_LABELS,
@@ -95,224 +114,202 @@ class CapabilityPolicy:
         }
 
 
-def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy:
-    """Build command capabilities from an application state snapshot."""
-    active_dataset = state.active_dataset
-    active_training = state.active_training
-    has_state = (
-        active_dataset.has_raw_data
-        or active_dataset.has_preprocessed_data
-        or active_dataset.has_epoch_data
-        or active_dataset.has_datasets
-        or active_training.has_model
-        or active_training.has_training_option
-        or active_training.has_trainer
-    )
+def active_work_blocker(
+    name: CommandName, state: ApplicationStateSnapshot, *, saliency_busy: bool = False
+) -> str | None:
+    """A background job keeps its inputs until completion, including after Stop."""
+    if name in READ_COMMANDS or name is CommandName.STOP_TRAINING:
+        return None
+    if state.active_training.is_running:
+        return _TRAINING_BLOCKERS.get(name, "Stop training before changing the study.")
+    if saliency_busy or state.visualization.post_training_saliency.phase.active:
+        return "Saliency computation is already running. Wait for it to finish."
+    return None
 
-    capabilities: dict[str, CommandCapability] = {}
 
-    def add(
-        command_name: CommandName,
-        reasons: list[str],
-        *,
-        long_running: bool = False,
-        destructive: bool = False,
-        requires_confirmation: bool = False,
-        decision_boundary: str | None = None,
-        continue_allowed_after_success: bool = True,
-        retry_limit: int = 2,
-        stop_after_success: bool = False,
-        blocks_downstream_until_confirmed: bool = False,
-    ) -> None:
-        capabilities[command_name.value] = CommandCapability(
-            command_name=command_name.value,
-            enabled=not reasons,
-            reasons=reasons,
-            long_running=long_running,
-            destructive=destructive,
-            can_auto_execute=not requires_confirmation
-            and command_name is not CommandName.STOP_TRAINING,
-            requires_confirmation=requires_confirmation,
-            decision_boundary=decision_boundary,
-            continue_allowed_after_success=continue_allowed_after_success,
-            retry_limit=retry_limit,
-            stop_after_success=stop_after_success,
-            blocks_downstream_until_confirmed=blocks_downstream_until_confirmed,
-        )
-
-    def destructive(
-        command: CommandName, reasons: list[str], confirm: bool, boundary: str
-    ) -> None:
-        add(
-            command,
-            reasons,
-            destructive=True,
-            requires_confirmation=confirm,
-            decision_boundary=boundary if confirm else None,
-        )
-
-    interpretation = state.interpretation
-    add(CommandName.SCAN_SOURCE, [], decision_boundary="read_only_discovery")
-    add(CommandName.REVIEW_INTERPRETATION, [], decision_boundary="semantic_review")
-    add(
-        CommandName.PREVIEW_INTERPRETATION,
-        []
-        if interpretation.has_scan_result
-        else ["Scan a data source before previewing interpretation."],
-        decision_boundary="semantic_preview",
-    )
-    add(
-        CommandName.VALIDATE_INTERPRETATION,
-        []
-        if interpretation.has_candidate
-        else ["Preview an interpretation candidate before validation."],
-        decision_boundary="semantic_validation",
-    )
-    raw_edit_reasons = _raw_edit_blockers(state)
-    apply_needs_confirmation = (
-        interpretation.pending_confirmation or active_dataset.has_raw_data
-    )
-    add(
-        CommandName.APPLY_INTERPRETATION,
-        _interpretation_apply_blockers(state, raw_edit_reasons),
-        requires_confirmation=apply_needs_confirmation,
-        decision_boundary="semantic_apply"
-        if apply_needs_confirmation
-        else "data_apply",
-        continue_allowed_after_success=False,
-        retry_limit=0,
-        stop_after_success=True,
-        blocks_downstream_until_confirmed=apply_needs_confirmation,
-    )
-    add(
-        CommandName.SAVE_INTERPRETATION_RECIPE,
-        []
-        if interpretation.has_applied_interpretation
-        else ["Apply an interpretation before saving a recipe."],
-        decision_boundary="write_recipe",
-    )
-    add(
-        CommandName.RELOAD_INTERPRETATION_RECIPE,
-        [],
-        decision_boundary="recipe_reload_preview",
-    )
-
-    for edit, message in (
-        (CommandName.UPDATE_METADATA, "Load raw data before updating metadata."),
-        (CommandName.APPLY_SMART_PARSE, "Load raw data before applying smart parse."),
-        (CommandName.REMOVE_FILES, "Load raw data before removing files."),
+def saliency_configuration_reasons(
+    state: ApplicationStateSnapshot, *, saliency_busy: bool = False
+) -> list[str]:
+    """Explain configuration independently of access to the read-only summary."""
+    reasons = []
+    if blocker := active_work_blocker(
+        CommandName.SALIENCY, state, saliency_busy=saliency_busy
     ):
-        add(edit, _requires_raw(state, message) + raw_edit_reasons)
+        reasons.append(blocker)
+    training = state.active_training
+    if not (
+        training.has_trainer or (training.has_model and training.has_training_option)
+    ):
+        reasons.append(
+            "Select a model and training settings before configuring saliency."
+        )
+    return reasons
 
-    preprocess_reasons = _requires_raw(state, "Load raw data before preprocessing.")
-    epoch_reasons = _requires_raw(state, "Load raw data before creating EEG epochs.")
-    if active_dataset.has_epoch_data or active_dataset.has_datasets:
-        preprocess_reasons.append(
+
+_FIXED_BOUNDARIES = {
+    CommandName.SCAN_SOURCE: "read_only_discovery",
+    CommandName.REVIEW_INTERPRETATION: "semantic_review",
+    CommandName.PREVIEW_INTERPRETATION: "semantic_preview",
+    CommandName.VALIDATE_INTERPRETATION: "semantic_validation",
+    CommandName.SAVE_INTERPRETATION_RECIPE: "write_recipe",
+    CommandName.RELOAD_INTERPRETATION_RECIPE: "recipe_reload_preview",
+    CommandName.TRAIN: "long_running",
+}
+_DESTRUCTIVE = {
+    CommandName.CLEAR_DATASETS: "destructive_dataset_cleanup",
+    CommandName.CLEAR_TRAINING_HISTORY: "destructive_training_history_cleanup",
+    CommandName.RESET_PREPROCESS: "destructive_preprocess_reset",
+    CommandName.RESET_SESSION: "destructive_session_reset",
+    CommandName.NEW_SESSION: "destructive_new_session",
+}
+_TURN_ENDING = frozenset(
+    {
+        CommandName.APPLY_INTERPRETATION,
+        CommandName.TRAIN,
+        CommandName.STOP_TRAINING,
+    }
+)
+
+
+def build_capability_policy(state: ApplicationStateSnapshot) -> CapabilityPolicy:
+    """Build all command capabilities from the same snapshot in contract order."""
+    blockers = _command_blockers(state)
+    policy = CapabilityPolicy(
+        {name.value: _capability(state, name, blockers[name]) for name in CommandName}
+    )
+    if state.state_reliable:
+        return policy
+    return fail_closed_capability_policy(
+        policy, _unreliable_state_reason(state.read_errors)
+    )
+
+
+def _requires_reset_confirmation(
+    state: ApplicationStateSnapshot, name: CommandName
+) -> bool:
+    dataset = state.active_dataset
+    training = state.active_training
+    downstream = dataset.has_epoch_data or dataset.has_datasets or training.has_trainer
+    if name is CommandName.RESET_PREPROCESS:
+        return downstream or bool(state.preprocessed.operations)
+    return (
+        downstream
+        or dataset.has_raw_data
+        or dataset.has_preprocessed_data
+        or training.has_model
+        or training.has_training_option
+    )
+
+
+def _capability(
+    state: ApplicationStateSnapshot, name: CommandName, reasons: list[str]
+) -> CommandCapability:
+    """Confirmation describes the change itself, before temporary work blockers."""
+    boundary = _FIXED_BOUNDARIES.get(name)
+    confirm = name is CommandName.TRAIN
+    destructive = name in _DESTRUCTIVE
+    if name is CommandName.APPLY_INTERPRETATION:
+        confirm = (
+            state.interpretation.pending_confirmation
+            or state.active_dataset.has_raw_data
+        )
+        boundary = "semantic_apply" if confirm else "data_apply"
+    elif destructive:
+        confirm = not reasons and (
+            name in (CommandName.CLEAR_DATASETS, CommandName.CLEAR_TRAINING_HISTORY)
+            or _requires_reset_confirmation(state, name)
+        )
+        boundary = _DESTRUCTIVE[name] if confirm else None
+
+    if blocker := active_work_blocker(name, state):
+        reasons = [blocker, *reasons]
+    terminal = name in _TURN_ENDING
+    return CommandCapability(
+        command_name=name.value,
+        enabled=not reasons,
+        reasons=reasons,
+        long_running=name is CommandName.TRAIN,
+        destructive=destructive,
+        can_auto_execute=not confirm and name is not CommandName.STOP_TRAINING,
+        requires_confirmation=confirm,
+        decision_boundary=boundary,
+        continue_allowed_after_success=not terminal,
+        retry_limit=0 if terminal else 2,
+        stop_after_success=terminal or name is CommandName.EVALUATE,
+        blocks_downstream_until_confirmed=name is CommandName.APPLY_INTERPRETATION
+        and confirm,
+    )
+
+
+def _command_blockers(state: ApplicationStateSnapshot) -> dict[CommandName, list[str]]:
+    dataset = state.active_dataset
+    training = state.active_training
+    interpretation = state.interpretation
+    edit = _raw_edit_blockers(state)
+    labels = _supervised_label_blockers(state)
+    downstream = dataset.has_epoch_data or dataset.has_datasets
+
+    def raw(message: str) -> list[str]:
+        return [] if dataset.has_raw_data else [message]
+
+    preprocess = raw("Load raw data before preprocessing.")
+    epoch = raw("Load raw data before creating EEG epochs.")
+    if downstream:
+        preprocess.append(
             "Reset the session before changing preprocessing after EEG epochs "
             "are created or dataset generation."
         )
-        epoch_reasons.append(
+        epoch.append(
             "Reset the session before recreating EEG epochs for the active dataset."
         )
-    add(CommandName.PREPROCESS, preprocess_reasons)
-    add(CommandName.CREATE_EPOCH, epoch_reasons + _epoch_context_blockers(state))
 
-    label_blockers = _supervised_label_blockers(state)
-    add(CommandName.CONFIGURE_DATASET_SPLIT, _split_blockers(state, label_blockers))
-    clear_dataset_reasons = _clear_dataset_blockers(state)
-    destructive(
-        CommandName.CLEAR_DATASETS,
-        clear_dataset_reasons,
-        not clear_dataset_reasons,
-        "destructive_dataset_cleanup",
-    )
-    add(
-        CommandName.CONFIGURE_TRAINING,
-        ["Stop training before changing training configuration."]
-        if active_training.is_running
-        else [],
-    )
-    add(
-        CommandName.TRAIN,
-        _training_blockers(state, label_blockers),
-        long_running=True,
-        requires_confirmation=True,
-        decision_boundary="long_running",
-        continue_allowed_after_success=False,
-        retry_limit=0,
-        stop_after_success=True,
-    )
-
-    discard_preparation_reasons = []
-    if active_training.is_running:
-        discard_preparation_reasons.append(
-            "Stop training before discarding training preparation."
-        )
-    if not active_dataset.has_saved_split:
-        discard_preparation_reasons.append(
-            "No saved data splitting specification is being prepared."
-        )
-    add(CommandName.DISCARD_TRAINING_PREPARATION, discard_preparation_reasons)
-
-    add(
-        CommandName.STOP_TRAINING,
-        [] if active_training.is_running else ["No training run is active."],
-        continue_allowed_after_success=False,
-        retry_limit=0,
-        stop_after_success=True,
-    )
-
-    clear_history_reasons = []
-    if active_training.is_running:
-        clear_history_reasons.append("Stop training before clearing history.")
-    if not active_training.has_trainer or state.evaluation.total_plans == 0:
-        clear_history_reasons.append("No training history is available to clear.")
-    destructive(
-        CommandName.CLEAR_TRAINING_HISTORY,
-        clear_history_reasons,
-        not clear_history_reasons,
-        "destructive_training_history_cleanup",
-    )
-
-    add(CommandName.EVALUATE, _evaluation_blockers(state), stop_after_success=True)
-    add(CommandName.VISUALIZE, _visualization_blockers(state))
-    add(CommandName.SALIENCY, _saliency_blockers(state))
-    add(
-        CommandName.APPLY_MONTAGE,
-        _requires_raw(state, "Load EEG data before configuring electrode layout."),
-    )
-    add(CommandName.QUERY_STATE, [])
-
-    reset_preprocess_reasons = _requires_raw(
-        state, "Load raw data before resetting preprocessing."
-    )
-    if active_training.is_running:
-        reset_preprocess_reasons.append(
-            "Stop training before resetting preprocessing.",
-        )
-    reset_preprocess_confirmation = not reset_preprocess_reasons and (
-        bool(state.preprocessed.operations)
-        or active_dataset.has_epoch_data
-        or active_dataset.has_datasets
-        or active_training.has_trainer
-    )
-    destructive(
-        CommandName.RESET_PREPROCESS,
-        reset_preprocess_reasons,
-        reset_preprocess_confirmation,
-        "destructive_preprocess_reset",
-    )
-
-    destructive(CommandName.RESET_SESSION, [], has_state, "destructive_session_reset")
-    destructive(CommandName.NEW_SESSION, [], has_state, "destructive_new_session")
-
-    policy = CapabilityPolicy(capabilities)
-    if not state.state_reliable:
-        return fail_closed_capability_policy(
-            policy,
-            _unreliable_state_reason(state.read_errors),
-        )
-    return policy
+    return {
+        CommandName.SCAN_SOURCE: [],
+        CommandName.REVIEW_INTERPRETATION: [],
+        CommandName.PREVIEW_INTERPRETATION: []
+        if interpretation.has_scan_result
+        else ["Scan a data source before previewing interpretation."],
+        CommandName.VALIDATE_INTERPRETATION: []
+        if interpretation.has_candidate
+        else ["Preview an interpretation candidate before validation."],
+        CommandName.APPLY_INTERPRETATION: _interpretation_apply_blockers(state, edit),
+        CommandName.SAVE_INTERPRETATION_RECIPE: []
+        if interpretation.has_applied_interpretation
+        else ["Apply an interpretation before saving a recipe."],
+        CommandName.RELOAD_INTERPRETATION_RECIPE: [],
+        CommandName.UPDATE_METADATA: raw("Load raw data before updating metadata.")
+        + edit,
+        CommandName.APPLY_SMART_PARSE: raw("Load raw data before applying smart parse.")
+        + edit,
+        CommandName.REMOVE_FILES: raw("Load raw data before removing files.") + edit,
+        CommandName.PREPROCESS: preprocess,
+        CommandName.CREATE_EPOCH: epoch + _epoch_context_blockers(state),
+        CommandName.CONFIGURE_DATASET_SPLIT: _split_blockers(state, labels),
+        CommandName.CLEAR_DATASETS: _clear_dataset_blockers(state),
+        CommandName.CONFIGURE_TRAINING: [],
+        CommandName.TRAIN: _training_blockers(state, labels),
+        CommandName.DISCARD_TRAINING_PREPARATION: []
+        if dataset.has_saved_split
+        else ["No saved data splitting specification is being prepared."],
+        CommandName.STOP_TRAINING: []
+        if training.is_running
+        else ["No training run is active."],
+        CommandName.CLEAR_TRAINING_HISTORY: []
+        if training.has_trainer and state.evaluation.total_plans != 0
+        else ["No training history is available to clear."],
+        CommandName.EVALUATE: _evaluation_blockers(state),
+        CommandName.VISUALIZE: _visualization_blockers(state),
+        CommandName.SALIENCY: _saliency_blockers(state),
+        CommandName.APPLY_MONTAGE: raw(
+            "Load EEG data before configuring electrode layout."
+        ),
+        CommandName.QUERY_STATE: [],
+        CommandName.RESET_PREPROCESS: raw(
+            "Load raw data before resetting preprocessing."
+        ),
+        CommandName.RESET_SESSION: [],
+        CommandName.NEW_SESSION: [],
+    }
 
 
 def fail_closed_capability_policy(
@@ -388,8 +385,6 @@ def _split_blockers(
     if not _has_usable_epoch_payload(state):
         reasons.append("Create EEG epochs before building the training dataset.")
     reasons.extend(label_blockers)
-    if state.active_training.is_running:
-        reasons.append("Stop training before changing data splitting.")
     return reasons
 
 
@@ -397,10 +392,6 @@ def _clear_dataset_blockers(state: ApplicationStateSnapshot) -> list[str]:
     active_dataset = state.active_dataset
     active_training = state.active_training
     reasons = []
-    if active_training.is_running:
-        reasons.append(
-            "Stop training before clearing generated datasets.",
-        )
     if (
         not active_dataset.has_datasets
         and not active_dataset.has_saved_split
@@ -419,8 +410,6 @@ def _training_blockers(
     active_dataset = state.active_dataset
     active_training = state.active_training
     reasons = []
-    if active_training.is_running:
-        reasons.append("Training is already running.")
     if not active_dataset.has_raw_data:
         reasons.append("Load raw data before training.")
     if not active_dataset.has_saved_split:
@@ -473,16 +462,7 @@ def _saliency_blockers(state: ApplicationStateSnapshot) -> list[str]:
             "Create EEG epochs, build the training dataset, or select a model "
             "and training settings before querying saliency readiness."
         )
-    if state.active_training.is_running:
-        reasons.append(SALIENCY_TRAINING_ACTIVE_REASON)
     return reasons
-
-
-def _requires_raw(
-    state: ApplicationStateSnapshot,
-    message: str,
-) -> list[str]:
-    return [] if state.active_dataset.has_raw_data else [message]
 
 
 def _raw_edit_blockers(state: ApplicationStateSnapshot) -> list[str]:

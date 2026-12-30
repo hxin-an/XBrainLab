@@ -29,10 +29,7 @@ def test_rank_policy_distinguishes_topographic_and_three_dimensional_geometry() 
         coordinate_dimension=3,
     ) == (True, True)
 
-    projection = project_montage_geometry(
-        spatial,
-        coordinate_dimension=3,
-    )
+    projection = project_montage_geometry(("C3", "Cz", "C4", "Pz"), spatial, None)
     assert projection.positions == spatial
     assert projection.supports_view("topographic_map") is True
     assert projection.supports_view("three_dimensional") is True

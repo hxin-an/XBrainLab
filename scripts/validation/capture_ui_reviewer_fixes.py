@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import sys
 import time
 from collections.abc import Callable, Iterator
@@ -21,7 +20,6 @@ import numpy as np
 from PIL import Image, ImageStat
 from PIL.ImageFile import ImageFile
 from PyQt6.QtCore import (
-    QPoint,
     QRect,
     QSize,
 )
@@ -43,19 +41,24 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.dev.evidence_io import source_file_digests
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
+    capture_widget_scope,
     collect_source_identity,
-    dispose_capture_widget,
     publish_capture_files,
-    qt_control_bounds,
     qt_control_text,
+    qt_pixel_bounds,
     qt_reference_image,
+    qt_widget_rect,
     screenshot_manifest,
     write_capture_manifest,
 )
-from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_config import (
+    capture_application,
+    isolated_capture_config,
+)
 from scripts.validation.capture_ui_polish_surfaces import match_control_references
 from scripts.validation.human_like_walkthrough.readiness import (
     capture_stable_pair,
@@ -212,8 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     fixture_evidence_at_start = _fixture_evidence(fixture)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
     with isolated_capture_config():
-        instance = QApplication.instance()
-        app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+        app = capture_application()
         app.setStyle("Fusion")
         app.setStyleSheet(Stylesheets.MAIN_WINDOW)
         with capture_staging_directory(output_dir) as staging_dir:
@@ -228,12 +230,14 @@ def main(argv: list[str] | None = None) -> int:
             _capture_extended_review_surfaces(app, staging_dir)
 
             for filename, loaded, save in IMPORT_STATES:
-                review = _ready_import_dialog(recipe_loaded=loaded)
-                review.resize(QSize(1100, 800))
-                review._go_to_step(review._step_titles.index("Review and Import"))
-                if save:
-                    review.save_recipe_check.setChecked(True)
-                _capture(app, review, filename, output_dir=staging_dir)
+                with capture_widget_scope(
+                    app, _ready_import_dialog(recipe_loaded=loaded)
+                ) as review:
+                    review.resize(QSize(1100, 800))
+                    review._go_to_step(review._step_titles.index("Review and Import"))
+                    if save:
+                        review.review.save_recipe_check.setChecked(True)
+                    _capture_frames(app, review, staging_dir / filename)
 
             fixture_evidence_at_end = _fixture_evidence(fixture)
             if fixture_evidence_at_start != fixture_evidence_at_end or any(
@@ -266,62 +270,51 @@ def _capture_preprocess_states(
     output_dir: Path,
     fixture: Path,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    preview = PreviewWidget()
-    preview.resize(QSize(920, 620))
-    preview.reset_view()
-    _capture(app, preview, "preprocess-no-data.png", output_dir=output_dir)
+    with capture_widget_scope(app, PreviewWidget()) as preview:
+        preview.resize(QSize(920, 620))
+        preview.reset_view()
+        _capture_frames(app, preview, output_dir / "preprocess-no-data.png")
 
     preview, fixture_evidence = _real_fixture_preview(fixture)
     plot_checks = []
-    try:
+    with capture_widget_scope(app, preview):
         curves = _observe_loaded_preview_plots(preview)
         for tab, (filename, plot) in enumerate(LOADED_PLOTS.items()):
             preview.plot_tabs.setCurrentIndex(tab)
-            pixels = _capture(
-                app,
-                preview,
-                filename,
-                output_dir=output_dir,
-                dispose=False,
-                loaded_plot=plot,
+            pixels = _capture_frames(
+                app, preview, output_dir / filename, loaded_plot=plot
             )
             pixels["curve_checks"] = [
                 row for row in curves if row["curve"].startswith(f"{plot}_")
             ]
             plot_checks.append(pixels)
-    finally:
-        dispose_capture_widget(app, preview)
 
     for state in ("locked", "unavailable"):
-        preview = PreviewWidget()
-        preview.resize(QSize(920, 620))
-        if state == "locked":
-            preview.show_locked_message("Preprocessing locked")
-        else:
-            preview.show_unavailable_message(PREVIEW_RENDER_FAILED_MESSAGE)
-        _capture(app, preview, f"preprocess-{state}.png", output_dir=output_dir)
+        with capture_widget_scope(app, PreviewWidget()) as preview:
+            preview.resize(QSize(920, 620))
+            if state == "locked":
+                preview.show_locked_message("Preprocessing locked")
+            else:
+                preview.show_unavailable_message(PREVIEW_RENDER_FAILED_MESSAGE)
+            _capture_frames(app, preview, output_dir / f"preprocess-{state}.png")
 
-    history = HistoryWidget()
-    history.resize(QSize(920, history.height()))
-    history.show_no_data()
-    _capture(app, history, "preprocessing-history-no-data.png", output_dir=output_dir)
-
-    history = HistoryWidget()
-    history.resize(QSize(920, history.height()))
-    history.update_history(
-        [
-            "Band-pass filter: 1-40 Hz",
-            "Re-reference: average",
-            "Normalize: Z-Score",
-        ],
-        is_epoched=True,
-    )
-    _capture(
-        app,
-        history,
-        "preprocessing-history-locked.png",
-        output_dir=output_dir,
-    )
+    for state in ("no-data", "locked"):
+        with capture_widget_scope(app, HistoryWidget()) as history:
+            history.resize(QSize(920, history.height()))
+            if state == "no-data":
+                history.show_no_data()
+            else:
+                history.update_history(
+                    [
+                        "Band-pass filter: 1-40 Hz",
+                        "Re-reference: average",
+                        "Normalize: Z-Score",
+                    ],
+                    is_epoched=True,
+                )
+            _capture_frames(
+                app, history, output_dir / f"preprocessing-history-{state}.png"
+            )
     return plot_checks, fixture_evidence
 
 
@@ -443,48 +436,44 @@ def _observe_loaded_preview_plots(
 
 def _capture_preprocess_dialogs(app: QApplication, output_dir: Path) -> None:
     for state in ("dialog", "toggled", "invalid"):
-        filtering = FilteringDialog(None, sampling_rate_hz=250.0)
-        if state == "toggled":
-            filtering.bandpass_check.click()
-            filtering.notch_check.click()
-        elif state == "invalid":
-            filtering.h_freq_spin.setValue(130.0)
-        _capture(
-            app, filtering, f"preprocess-filtering-{state}.png", output_dir=output_dir
-        )
+        output = output_dir / f"preprocess-filtering-{state}.png"
+        with capture_widget_scope(
+            app, FilteringDialog(None, sampling_rate_hz=250.0)
+        ) as filtering:
+            if state == "toggled":
+                filtering.bandpass_check.click()
+                filtering.notch_check.click()
+            elif state == "invalid":
+                filtering.h_freq_spin.setValue(130.0)
+            _capture_frames(app, filtering, output)
 
     channels = ["Fz", "C3", "Cz", "C4", "Pz"]
     for state in ("average", "selected", "selection-required"):
-        dialog = RereferenceDialog(None, channels)
-        if state != "average":
-            dialog.selected_channels_radio.setChecked(True)
-        if state == "selected":
-            for index in (1, 3):
-                channel = dialog.chan_list.item(index)
-                if channel is None:
-                    raise RuntimeError("Re-reference capture channels are unavailable.")
-                channel.setSelected(True)
-        _capture(
-            app, dialog, f"preprocess-rereference-{state}.png", output_dir=output_dir
-        )
+        output = output_dir / f"preprocess-rereference-{state}.png"
+        with capture_widget_scope(app, RereferenceDialog(None, channels)) as dialog:
+            if state != "average":
+                dialog.selected_channels_radio.setChecked(True)
+            if state == "selected":
+                for index in (1, 3):
+                    channel = dialog.chan_list.item(index)
+                    if channel is None:
+                        raise RuntimeError(
+                            "Re-reference capture channels are unavailable."
+                        )
+                    channel.setSelected(True)
+            _capture_frames(app, dialog, output)
 
     for name, factory in (("normalize", NormalizeDialog), ("resample", ResampleDialog)):
-        _capture(
-            app, factory(None), f"preprocess-{name}-dialog.png", output_dir=output_dir
-        )
+        with capture_widget_scope(app, factory(None)) as widget:
+            _capture_frames(app, widget, output_dir / f"preprocess-{name}-dialog.png")
 
-    history_container = QWidget()
-    history_layout = QVBoxLayout(history_container)
-    history_layout.setContentsMargins(12, 12, 12, 12)
-    history = TrainingHistoryTable(history_container)
-    history_layout.addWidget(history)
-    history_container.resize(QSize(1144, history.preferred_content_height() + 24))
-    _capture(
-        app,
-        history_container,
-        "training-history-empty.png",
-        output_dir=output_dir,
-    )
+    with capture_widget_scope(app, QWidget()) as container:
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(12, 12, 12, 12)
+        history = TrainingHistoryTable(container)
+        layout.addWidget(history)
+        container.resize(QSize(1144, history.preferred_content_height() + 24))
+        _capture_frames(app, container, output_dir / "training-history-empty.png")
 
 
 def _training_scroll_controls(
@@ -505,8 +494,7 @@ def _capture_training_setting_surfaces(
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     for scale in TRAINING_FONT_SCALES:
-        dialog = _training_setting_dialog()
-        try:
+        with capture_widget_scope(app, _training_setting_dialog()) as dialog:
             _apply_training_setting_font_scale(dialog, scale)
             _settle_widget(app, dialog)
             _, scroll_bar = _training_scroll_controls(dialog)
@@ -514,19 +502,12 @@ def _capture_training_setting_surfaces(
             # Scroll-viewport containment is checked by geometry. Clipped children
             # do not provide stable image references.
             capture = partial(
-                _capture,
-                app,
-                dialog,
-                output_dir=output_dir,
-                compare_child_references=False,
-                dispose=False,
+                _capture_frames, app, dialog, compare_child_references=False
             )
             percent = round(scale * 100)
-            capture(TRAINING_SETTING_SURFACES[percent])
+            capture(output_dir / TRAINING_SETTING_SURFACES[percent])
             checks.append(_observe_training_setting_geometry(dialog, font_scale=scale))
-            capture(TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[percent])
-        finally:
-            dispose_capture_widget(app, dialog)
+            capture(output_dir / TRAINING_SETTING_RESOURCE_PREVIEW_SURFACES[percent])
     return checks
 
 
@@ -648,11 +629,11 @@ def _training_rows(
     }
 
     def contains(control: QWidget) -> bool:
-        return content.rect().contains(_widget_rect_in(content, control))
+        return content.rect().contains(qt_widget_rect(content, control))
 
     for section, index, label, field, button in _training_fields(dialog):
-        caption = " ".join(label.text().split())
-        left, right = _widget_rect_in(dialog, label), _widget_rect_in(dialog, field)
+        caption = qt_control_text(label)
+        left, right = qt_widget_rect(dialog, label), qt_widget_rect(dialog, field)
         gap = right.left() - left.right() - 1
         overlap = left.intersects(right)
         label_clipped = _control_text_is_clipped(label)
@@ -660,11 +641,11 @@ def _training_rows(
         contained = contains(label) and contains(field)
         action: dict[str, Any] = {}
         if button is not None:
-            rect = _widget_rect_in(dialog, button)
+            rect = qt_widget_rect(dialog, button)
             buttons.append(rect)
             action = {
                 "text": button.text(),
-                "geometry": _rect_payload(rect),
+                "geometry": list(rect.getRect()),
                 "horizontal_gap_px": rect.left() - right.right() - 1,
                 "overlap": right.intersects(rect),
                 "text_clipped": _control_text_is_clipped(button),
@@ -694,9 +675,9 @@ def _training_rows(
                 "section": section,
                 "row": index,
                 "label": caption,
-                "label_geometry": _rect_payload(left),
+                "label_geometry": list(left.getRect()),
                 "input_type": type(field).__name__,
-                "input_geometry": _rect_payload(right),
+                "input_geometry": list(right.getRect()),
                 "horizontal_gap_px": gap,
                 "overlap": overlap,
                 "label_text_clipped": label_clipped,
@@ -709,22 +690,15 @@ def _training_rows(
     return rows, buttons, issues
 
 
-def _observe_training_setting_geometry(
-    dialog: TrainingSettingDialog,
-    *,
-    font_scale: float,
+def _early_stopping_geometry(
+    dialog: TrainingSettingDialog, content_ancestor: QWidget
 ) -> dict[str, Any]:
-    content_scroll, scroll_bar = _training_scroll_controls(dialog)
-    scroll_bar.setValue(scroll_bar.maximum())
-    QApplication.processEvents()
-    content_ancestor = dialog.content_widget or dialog
-    rows, set_button_rects, issues = _training_rows(dialog, content_ancestor)
     early_stopping = dialog.early_stopping_check
     if early_stopping is None:
         raise RuntimeError("Training Setting Early stopping control is missing.")
-    early_stop_rect = _widget_rect_in(content_ancestor, early_stopping)
+    early_stop_rect = qt_widget_rect(content_ancestor, early_stopping)
     early_stop = {
-        "geometry_in_content": _rect_payload(early_stop_rect),
+        "geometry_in_content": list(early_stop_rect.getRect()),
         "visible": early_stopping.isVisibleTo(dialog),
         "contained_in_content": content_ancestor.rect().contains(early_stop_rect),
         "text_clipped": _control_text_is_clipped(early_stopping),
@@ -739,15 +713,21 @@ def _observe_training_setting_geometry(
         raise RuntimeError(
             "Training Setting Early stopping control is hidden or clipped."
         )
+    return early_stop
+
+
+def _training_footer_geometry(
+    dialog: TrainingSettingDialog, content_scroll: QScrollArea
+) -> dict[str, Any]:
     button_box = dialog.findChild(QDialogButtonBox)
     if button_box is None:
         raise RuntimeError("Training Setting footer button box is missing.")
-    footer_rect = _widget_rect_in(dialog, button_box)
+    footer_rect = qt_widget_rect(dialog, button_box)
     footer_buttons = button_box.buttons()
-    footer_button_rects = [_widget_rect_in(dialog, button) for button in footer_buttons]
+    footer_button_rects = [qt_widget_rect(dialog, button) for button in footer_buttons]
     footer = {
-        "geometry": _rect_payload(footer_rect),
-        "button_geometries": [_rect_payload(rect) for rect in footer_button_rects],
+        "geometry": list(footer_rect.getRect()),
+        "button_geometries": [list(rect.getRect()) for rect in footer_button_rects],
         "button_texts": [button.text() for button in footer_buttons],
         "contained_in_dialog": all(
             dialog.rect().contains(rect) for rect in (footer_rect, *footer_button_rects)
@@ -762,7 +742,7 @@ def _observe_training_setting_geometry(
             a.intersects(b) for a, b in combinations(footer_button_rects, 2)
         ),
         "below_content": footer_rect.top()
-        >= _widget_rect_in(dialog, content_scroll).bottom(),
+        >= qt_widget_rect(dialog, content_scroll).bottom(),
     }
     footer["passed"] = (
         len(footer_buttons) == 2
@@ -772,18 +752,33 @@ def _observe_training_setting_geometry(
         and not footer["buttons_overlap"]
         and footer["below_content"]
     )
-    resource_preview_note = dialog.resource_preview_note
-    if resource_preview_note is None:
+    return footer
+
+
+def _observe_training_setting_geometry(
+    dialog: TrainingSettingDialog,
+    *,
+    font_scale: float,
+) -> dict[str, Any]:
+    content_scroll, scroll_bar = _training_scroll_controls(dialog)
+    scroll_bar.setValue(scroll_bar.maximum())
+    QApplication.processEvents()
+    content_ancestor = dialog.content_widget or dialog
+    rows, set_button_rects, issues = _training_rows(dialog, content_ancestor)
+    early_stop = _early_stopping_geometry(dialog, content_ancestor)
+    footer = _training_footer_geometry(dialog, content_scroll)
+    note = dialog.resource_preview_note
+    if note is None:
         raise RuntimeError("Training Setting resource preview UI is unavailable.")
-    scroll_bar_rect = _widget_rect_in(dialog, scroll_bar)
+    scroll_bar_rect = qt_widget_rect(dialog, scroll_bar)
     scrollbar_right_gap = dialog.rect().right() - scroll_bar_rect.right()
     set_to_scrollbar_gaps = [
         scroll_bar_rect.left() - set_rect.right() - 1 for set_rect in set_button_rects
     ]
     scrollbar = {
-        "geometry": _rect_payload(scroll_bar_rect),
-        "right_gap_px": int(scrollbar_right_gap),
-        "set_horizontal_gaps_px": [int(gap) for gap in set_to_scrollbar_gaps],
+        "geometry": list(scroll_bar_rect.getRect()),
+        "right_gap_px": scrollbar_right_gap,
+        "set_horizontal_gaps_px": set_to_scrollbar_gaps,
         "passed": bool(
             scrollbar_right_gap <= 1
             and all(gap >= 20 for gap in set_to_scrollbar_gaps)
@@ -793,38 +788,32 @@ def _observe_training_setting_geometry(
             )
         ),
     }
-    resource_viewport = content_scroll.viewport()
-    if resource_viewport is None:
+    viewport = content_scroll.viewport()
+    if viewport is None:
         raise RuntimeError("Training Setting scroll viewport is unavailable.")
-    resource_note_rect = _widget_rect_in(resource_viewport, resource_preview_note)
-    resource_note_visible = resource_preview_note.isVisibleTo(resource_viewport)
-    resource_note_contained = resource_viewport.rect().contains(resource_note_rect)
-    resource_note_text_complete = not _control_text_is_clipped(resource_preview_note)
-    batch_entry = dialog.bs_entry
-    if batch_entry is None:
+    batch = dialog.bs_entry
+    if batch is None:
         raise RuntimeError("Training Setting batch field is unavailable.")
-    batch_rect = _widget_rect_in(resource_viewport, batch_entry)
-    batch_visible_with_note = bool(
-        batch_entry.isVisibleTo(resource_viewport)
-        and resource_viewport.rect().contains(batch_rect)
-    )
+    note_rect = qt_widget_rect(viewport, note)
+    batch_rect = qt_widget_rect(viewport, batch)
     resource_preview = {
-        "text": " ".join(resource_preview_note.text().split()),
-        "geometry_in_viewport": _rect_payload(resource_note_rect),
-        "viewport_geometry": _rect_payload(resource_viewport.rect()),
-        "visible": resource_note_visible,
-        "contained_in_viewport": resource_note_contained,
-        "text_complete": resource_note_text_complete,
-        "batch_geometry_in_viewport": _rect_payload(batch_rect),
-        "batch_visible_with_note": batch_visible_with_note,
-        "passed": bool(
-            resource_note_visible
-            and resource_note_contained
-            and resource_note_text_complete
-            and batch_visible_with_note
-            and "adjusted to 8" in resource_preview_note.text()
-        ),
+        "text": qt_control_text(note),
+        "geometry_in_viewport": list(note_rect.getRect()),
+        "viewport_geometry": list(viewport.rect().getRect()),
+        "visible": note.isVisibleTo(viewport),
+        "contained_in_viewport": viewport.rect().contains(note_rect),
+        "text_complete": not _control_text_is_clipped(note),
+        "batch_geometry_in_viewport": list(batch_rect.getRect()),
+        "batch_visible_with_note": batch.isVisibleTo(viewport)
+        and viewport.rect().contains(batch_rect),
     }
+    resource_preview["passed"] = (
+        resource_preview["visible"]
+        and resource_preview["contained_in_viewport"]
+        and resource_preview["text_complete"]
+        and resource_preview["batch_visible_with_note"]
+        and "adjusted to 8" in note.text()
+    )
     percent = round(font_scale * 100)
     for issue, labels in issues.items():
         if labels:
@@ -861,14 +850,6 @@ def _observe_training_setting_geometry(
         "rows": rows,
         "passed": bool(rows) and not any(issues.values()),
     }
-
-
-def _widget_rect_in(ancestor: QWidget, widget: QWidget) -> QRect:
-    return QRect(widget.mapTo(ancestor, QPoint()), widget.size())
-
-
-def _rect_payload(rect: QRect) -> list[int]:
-    return [rect.x(), rect.y(), rect.width(), rect.height()]
 
 
 def _control_text_is_clipped(widget: QWidget) -> bool:
@@ -917,43 +898,31 @@ def _control_text_is_clipped(widget: QWidget) -> bool:
 
 def _capture_smart_parser_modes(app: QApplication, output_dir: Path) -> None:
     for suffix, radio_name, filenames in PARSER_MODES:
-        dialog = SmartParserDialog(list(filenames))
-        getattr(dialog, radio_name).setChecked(True)
-        if suffix == "simple":
-            dialog.split_sep_combo.setCurrentIndex(0)
-            dialog.split_sub_idx.setValue(1)
-            dialog.split_sess_idx.setValue(2)
-        dialog.update_preview()
-        _capture(
-            app,
-            dialog,
-            f"smart-parser-{suffix}.png",
-            output_dir=output_dir,
-        )
+        output = output_dir / f"smart-parser-{suffix}.png"
+        with capture_widget_scope(app, SmartParserDialog(list(filenames))) as dialog:
+            getattr(dialog, radio_name).setChecked(True)
+            if suffix == "simple":
+                dialog.split_sep_combo.setCurrentIndex(0)
+                dialog.split_sub_idx.setValue(1)
+                dialog.split_sess_idx.setValue(2)
+            dialog.update_preview()
+            _capture_frames(app, dialog, output)
 
 
-def _capture_extended_review_surfaces(
-    app: QApplication,
-    output_dir: Path,
-) -> None:
+def _capture_extended_review_surfaces(app: QApplication, output_dir: Path) -> None:
     for filename, selected_methods in SALIENCY_STATES:
-        _capture(
-            app,
-            saliency_setting_dialog(selected_methods),
-            filename,
-            output_dir=output_dir,
-        )
+        with capture_widget_scope(
+            app, saliency_setting_dialog(selected_methods)
+        ) as settings:
+            _capture_frames(app, settings, output_dir / filename)
 
     for filename, cross_validation in SPLIT_STATES:
-        dialog = data_split_capture_dialog(cross_validation=cross_validation)
-        _expand_data_splitting_capture(app, dialog)
-        _capture(
-            app,
-            dialog,
-            filename,
-            output_dir=output_dir,
-            compare_child_references=False,
-        )
+        split = data_split_capture_dialog(cross_validation=cross_validation)
+        with capture_widget_scope(app, split):
+            _expand_data_splitting_capture(app, split)
+            _capture_frames(
+                app, split, output_dir / filename, compare_child_references=False
+            )
 
 
 def _expand_data_splitting_capture(
@@ -1106,34 +1075,28 @@ def _fixture_evidence(fixture: Path) -> dict[str, Any]:
     fixture = fixture.expanduser().resolve()
     if not fixture.is_file():
         raise RuntimeError(f"Real EEG fixture is missing: {fixture}")
-    byte_size = fixture.stat().st_size
+    byte_size, digest, _ = source_file_digests(fixture, "sha256")
     if byte_size <= 0:
         raise RuntimeError(f"Real EEG fixture is empty: {fixture}")
-    with fixture.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256")
     try:
         path = fixture.relative_to(ROOT).as_posix()
     except ValueError:
         path = str(fixture)
     return {
         "path": path,
-        "sha256": digest.hexdigest(),
+        "sha256": digest,
         "byte_size": byte_size,
     }
 
 
-def _capture(
+def _capture_frames(
     app: QApplication,
     widget: QWidget,
-    filename: str,
+    output: Path,
     *,
-    output_dir: Path,
-    dispose: bool = True,
     loaded_plot: str | None = None,
     compare_child_references: bool = True,
 ) -> dict[str, Any]:
-    output = output_dir / filename
-
     def capture(frame: Path, _attempt: int) -> dict[str, Any]:
         if frame == output:
             app.processEvents()
@@ -1151,19 +1114,15 @@ def _capture(
                 cast(PreviewWidget, widget),
                 captured,
                 plot_name=loaded_plot,
-                surface=filename,
+                surface=output.name,
             )
 
-    try:
-        _settle_widget(app, widget)
-        # Focused checks must reject a bad first pair, even if a retry would pass.
-        ratio, plot = capture_stable_pair(output, capture, attempts=1)
-        if plot:
-            plot["consecutive_frame_changed_pixel_ratio"] = ratio
-        return plot
-    finally:
-        if dispose:
-            dispose_capture_widget(app, widget)
+    _settle_widget(app, widget)
+    # A single pair is deliberate. A later successful repaint must not mask a failure.
+    ratio, plot = capture_stable_pair(output, capture, attempts=1)
+    if plot:
+        plot["consecutive_frame_changed_pixel_ratio"] = ratio
+    return plot
 
 
 def _settle_widget(app: QApplication, widget: QWidget) -> None:
@@ -1194,13 +1153,7 @@ def _observe_visible_plot_pixels(
     viewport = plot.viewport()
     if viewport is None:
         raise RuntimeError(f"Loaded preview has no plot viewport: {plot_name}.")
-    top_left = viewport.mapTo(preview, QPoint(0, 0))
-    bounds = qt_control_bounds(
-        top_left,
-        viewport,
-        captured.width / max(preview.width(), 1),
-        captured.height / max(preview.height(), 1),
-    )
+    bounds = qt_pixel_bounds(captured, preview, qt_widget_rect(preview, viewport))
     region = captured.crop(bounds).convert("RGB")
     if region.width <= 0 or region.height <= 0:
         raise RuntimeError(f"Loaded preview has a blank plot region: {plot_name}.")

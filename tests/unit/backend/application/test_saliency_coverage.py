@@ -65,16 +65,29 @@ def test_projector_preserves_method_class_and_run_coverage_contract() -> None:
     assert "Recompute" in str(methods["Gradient"].classes[1].reason)
 
 
+def test_coverage_checks_the_same_context_that_supplied_class_names():
+    record = partial_saliency_record()
+    contexts = iter((record.saliency_context,))
+
+    class Source:
+        saliency_context_status = "verified"
+        gradient = record.gradient
+
+        @property
+        def saliency_context(self):
+            return next(contexts)
+
+    gradient = SaliencyCoverageProjector().project_eval_record(Source())[0]
+    assert gradient.available
+    assert [item.display_name for item in gradient.classes] == [
+        "Left hand",
+        "Right hand",
+    ]
+
+
 def _gradient_coverage(gradient):
-    record = SimpleNamespace(
-        saliency_context=SimpleNamespace(
-            class_map=_HAND_CLASSES,
-            channel_names=("C3", "C4"),
-            epoch_sample_count=2,
-        ),
-        saliency_context_status="verified",
-        gradient=gradient,
-    )
+    record = partial_saliency_record()
+    record.gradient = gradient
     return next(
         item
         for item in SaliencyCoverageProjector().project_eval_record(record)

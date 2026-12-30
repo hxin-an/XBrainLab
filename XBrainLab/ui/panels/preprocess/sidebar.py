@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     CommandName,
     CreateEpochCommand,
+    ErrorType,
     PreconditionError,
     PreprocessCommand,
     PreprocessOperation,
@@ -378,6 +379,9 @@ class PreprocessSidebar(PanelSidebar):
                 )
                 return InteractionOutcome.blocked(result.message)
             if result.failed:
+                if result.error_type is ErrorType.CANCELLED:
+                    self._show_status(result.message)
+                    return InteractionOutcome.cancelled(result.message)
                 show_error(self, "Error", result.message)
                 if bool(getattr(result, "recoverable", False)):
                     return InteractionOutcome.blocked(result.message)
@@ -445,7 +449,10 @@ class PreprocessSidebar(PanelSidebar):
             dialog = ResampleDialog(self)
             if not dialog.exec() or not (rate := dialog.get_result()):
                 return None
-            return PreprocessCommand(PreprocessOperation.RESAMPLE, rate=int(rate))
+            return PreprocessCommand(
+                PreprocessOperation.RESAMPLE,
+                rate=int(rate) if rate.is_integer() else rate,
+            )
 
         self._review_preprocess(
             "Resampling", propose, success_message="Resampling applied."

@@ -5,15 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QThread, QTimer, pyqtSignal
 
 from tests.assistant_runtime import local_launch_spec
+from tests.unit.llm.examples import turn_request
+from tests.unit.ui.components.assistant_lifecycle import RuntimeController
 from tests.unit.ui.components.assistant_resolutions import (
     cancelled_confirmation,
     cancelled_handoff,
-)
-from XBrainLab.llm.agent.confirmation import (
-    AgentConfirmationResolution,
 )
 from XBrainLab.llm.agent.response_presentation import (
     AssistantPanelNavigationRequest,
@@ -25,9 +24,6 @@ from XBrainLab.llm.agent.turn import (
     AssistantTurnDeliveryAcknowledgement,
     AssistantTurnDeliveryPhase,
     AssistantTurnRequest,
-)
-from XBrainLab.llm.agent.ui_handoff import (
-    WorkflowUiHandoffResolution,
 )
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.runtime_selection import (
@@ -53,56 +49,7 @@ def _debug_request() -> AssistantDebugToolRequest:
     )
 
 
-class _QueuedController(QObject):
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[str] = []
-        self.initialization_thread: QThread | None = None
-        self.navigation_resolutions = []
-
-    def initialize(self, _launch_spec: AssistantRuntimeLaunchSpec) -> None:
-        self.initialization_thread = QThread.currentThread()
-        self.calls.append("initialize")
-
-    def handle_user_turn(self, _request: AssistantTurnRequest) -> None:
-        self.calls.append("submit")
-
-    def stop_generation(self) -> None:
-        self.calls.append("stop")
-
-    def set_model(self, _launch_spec: AssistantRuntimeLaunchSpec) -> None:
-        self.calls.append("set_model")
-
-    def reset_conversation(self) -> None:
-        self.calls.append("reset")
-
-    def on_user_confirmation_resolved(
-        self,
-        _resolution: AgentConfirmationResolution,
-    ) -> None:
-        self.calls.append("confirm")
-
-    def on_workflow_ui_handoff_resolved(
-        self,
-        _resolution: WorkflowUiHandoffResolution,
-    ) -> None:
-        self.calls.append("resolve_ui_handoff")
-
-    def on_panel_navigation_resolved(self, request, success) -> None:
-        self.calls.append("resolve_panel_navigation")
-        self.navigation_resolutions.append((request, success, QThread.currentThread()))
-
-    def execute_debug_tool(
-        self,
-        _request: AssistantDebugToolRequest,
-    ) -> None:
-        self.calls.append("debug")
-
-    def close(self) -> bool:
-        return True
-
-
-class _FailingQueuedController(_QueuedController):
+class _FailingQueuedController(RuntimeController):
     def __init__(self) -> None:
         super().__init__()
         self.delivery_attempts = 0
@@ -133,12 +80,12 @@ class _HostileDeliveryError(Exception, metaclass=_HostileExceptionMeta):
         raise AssertionError("hostile exception string protocol executed")
 
 
-class _HostileFailingQueuedController(_QueuedController):
+class _HostileFailingQueuedController(RuntimeController):
     def handle_user_turn(self, _request: AssistantTurnRequest) -> None:
         raise _HostileDeliveryError("/srv/Clinical Records/Mary Example")
 
 
-class _AsyncClosingQueuedController(_QueuedController):
+class _AsyncClosingQueuedController(RuntimeController):
     shutdown_finished = pyqtSignal(bool, str)
 
     def close(self) -> bool:
@@ -147,7 +94,7 @@ class _AsyncClosingQueuedController(_QueuedController):
         return False
 
 
-class _InlineAsyncClosingQueuedController(_QueuedController):
+class _InlineAsyncClosingQueuedController(RuntimeController):
     """Expose affinity migration that happens inside the shutdown callback."""
 
     shutdown_finished = pyqtSignal(bool, str)
@@ -166,7 +113,7 @@ class _InlineAsyncClosingQueuedController(_QueuedController):
         return False
 
 
-class _RetryingAsyncClosingQueuedController(_QueuedController):
+class _RetryingAsyncClosingQueuedController(RuntimeController):
     shutdown_finished = pyqtSignal(bool, str)
 
     def __init__(self) -> None:
@@ -193,12 +140,7 @@ def _dispatch_all(dispatcher: AssistantCommandDispatcher) -> dict[str, bool]:
     launch_spec = _launch_spec()
     return {
         "initialize": dispatcher.initialize(launch_spec),
-        "submit": dispatcher.submit(
-            AssistantTurnRequest(
-                correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-                text="inspect state",
-            )
-        ),
+        "submit": dispatcher.submit(turn_request("inspect state")),
         "stop": dispatcher.stop(),
         "set_model": dispatcher.set_model(launch_spec),
         "reset": dispatcher.reset(),
@@ -222,7 +164,7 @@ def _finish_queued_close(qtbot: Any, dispatcher: AssistantCommandDispatcher) -> 
 
 @pytest.fixture
 def bound_dispatcher(qtbot):
-    controller = _QueuedController()
+    controller = RuntimeController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)
     try:
@@ -375,14 +317,8 @@ def test_queued_submit_exception_is_acknowledged_without_sys_excepthook(
         lambda _type, value, _traceback: uncaught.append(value),
     )
     dispatcher.bind(controller)
-    first = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-        text="first",
-    )
-    second = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=2, turn_id=2),
-        text="second",
-    )
+    first = turn_request("first")
+    second = turn_request("second", generation=2, turn_id=2)
 
     try:
         assert dispatcher.submit(first) is True
@@ -408,10 +344,7 @@ def test_queued_submit_contains_hostile_exception_at_public_boundary(
     acknowledgements: list[AssistantTurnDeliveryAcknowledgement] = []
     dispatcher.turn_delivery_acknowledged.connect(acknowledgements.append)
     dispatcher.bind(controller)
-    request = AssistantTurnRequest(
-        correlation=AssistantTurnCorrelation(generation=1, turn_id=1),
-        text="inspect state",
-    )
+    request = turn_request("inspect state")
 
     try:
         assert dispatcher.submit(request) is True
@@ -428,7 +361,7 @@ def test_queued_submit_contains_hostile_exception_at_public_boundary(
 
 
 def test_queued_dispatch_rejects_a_stopped_command_thread(qtbot: Any) -> None:
-    controller = _QueuedController()
+    controller = RuntimeController()
     dispatcher = AssistantCommandDispatcher()
     dispatcher.bind(controller)
     command_thread = dispatcher.command_thread
@@ -445,8 +378,60 @@ def test_queued_dispatch_rejects_a_stopped_command_thread(qtbot: Any) -> None:
         _finish_queued_close(qtbot, dispatcher)
 
 
+@pytest.mark.parametrize("step", ["start", "move"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_failed_start_keeps_controller_on_gui_thread_for_retry(
+    qtbot, monkeypatch, step, raises
+):
+    dispatcher = AssistantCommandDispatcher()
+    controller = RuntimeController()
+
+    def refuse_start(_thread):
+        if raises:
+            raise RuntimeError("thread start failed")
+
+    with monkeypatch.context() as patch:
+        if step == "start":
+            patch.setattr(QThread, "start", refuse_start)
+        else:
+            patch.setattr(controller, "moveToThread", refuse_start)
+        try:
+            with pytest.raises(
+                RuntimeError, match=r"thread (start failed|transfer failed)"
+            ):
+                dispatcher.bind(controller)
+        finally:
+            if dispatcher.command_thread is not None:
+                _finish_queued_close(qtbot, dispatcher)
+    assert controller.thread() is QThread.currentThread()
+    assert dispatcher.command_thread is None
+    assert not dispatcher.stop()
+
+    dispatcher.bind(controller)
+    try:
+        assert dispatcher.stop()
+        qtbot.waitUntil(lambda: bool(controller.calls), timeout=1000)
+        assert controller.calls == ["stop"]
+    finally:
+        _finish_queued_close(qtbot, dispatcher)
+    assert controller.thread() is QThread.currentThread()
+
+
+def test_parented_controller_cannot_move_to_command_thread(qtbot):
+    dispatcher = AssistantCommandDispatcher()
+    controller = RuntimeController()
+    controller.setParent(dispatcher)
+    try:
+        with pytest.raises(TypeError, match="unparented"):
+            dispatcher.bind(controller)
+        assert dispatcher.command_thread is None
+    finally:
+        if dispatcher.command_thread is not None:
+            _finish_queued_close(qtbot, dispatcher)
+
+
 def test_bind_rejects_missing_ui_handoff_handler() -> None:
-    controller = _QueuedController()
+    controller = RuntimeController()
     controller.on_workflow_ui_handoff_resolved = None  # type: ignore[method-assign]
     dispatcher = AssistantCommandDispatcher()
 

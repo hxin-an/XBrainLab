@@ -19,7 +19,11 @@ from ..training.utils import (
     require_finite_tensor,
 )
 from .artifact_integrity import normalize_saliency_method_parameters
-from .methods import ADVANCED_SALIENCY_METHODS, ALL_SALIENCY_METHODS
+from .methods import (
+    ADVANCED_SALIENCY_METHODS,
+    ALL_SALIENCY_METHODS,
+    SALIENCY_METHOD_STORE_NAMES,
+)
 
 
 def _noise_seed(model: torch.nn.Module) -> int:
@@ -127,16 +131,10 @@ def evaluate_with_saliency(
     model.eval()
 
     selected_methods = selected_saliency_methods(saliency_params)
-    noise_types = {
-        "SmoothGrad": "smoothgrad",
-        "SmoothGrad_Squared": "smoothgrad_sq",
-        "VarGrad": "vargrad",
-    }
-    active_noise = {
-        method: kind
-        for method, kind in noise_types.items()
-        if method in selected_methods
-    }
+    # Captum uses the same noise type names as the corresponding record fields.
+    active_noise = tuple(
+        method for method in ADVANCED_SALIENCY_METHODS if method in selected_methods
+    )
     effective_parameters: dict[str, dict[str, Any]] = {
         method: normalize_saliency_method_parameters(
             method,
@@ -172,12 +170,12 @@ def evaluate_with_saliency(
         if noise_tunnel_inst is not None:
             batch_inputs.requires_grad_(True)
             target_labels = label_list[-1].tolist()
-            for method, noise_type in active_noise.items():
+            for method in active_noise:
                 check_cancelled()
                 result = noise_tunnel_inst.attribute(
                     batch_inputs,
                     target=target_labels,
-                    nt_type=noise_type,
+                    nt_type=SALIENCY_METHOD_STORE_NAMES[method],
                     abs=False,
                     **effective_parameters[method],
                 )
@@ -222,11 +220,5 @@ def evaluate_with_saliency(
         stores.get("VarGrad", {}),
         evaluation_split=evaluation_split,
         saliency_method_parameters=effective_parameters,
-        saliency_noise_seeds=(
-            {
-                method: noise_seed
-                for method in selected_methods
-                if method in ADVANCED_SALIENCY_METHODS and noise_seed is not None
-            }
-        ),
+        saliency_noise_seeds=dict.fromkeys(active_noise, noise_seed),
     )

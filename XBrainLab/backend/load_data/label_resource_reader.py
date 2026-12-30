@@ -16,10 +16,7 @@ from XBrainLab.backend.load_data import label_loader
 from XBrainLab.backend.utils.filesystem_identity import filesystem_change_time_ns
 
 from .file_observation import FileObservation
-from .path_identity import (
-    resolved_path_identity,
-    resolved_path_value,
-)
+from .path_identity import resolved_path_value
 from .resource_reader import (
     AdmittedResourceReader,
 )
@@ -113,6 +110,7 @@ class LabelResourceSpec:
     anchor: str | None = None
     duration_field: str | None = None
     sequence_only: bool = False
+    event_code: bool = False
 
     def normalized(self) -> LabelResourceSpec:
         return LabelResourceSpec(
@@ -121,6 +119,7 @@ class LabelResourceSpec:
             anchor=_optional_text(self.anchor),
             duration_field=_optional_text(self.duration_field),
             sequence_only=bool(self.sequence_only),
+            event_code=bool(self.event_code),
         )
 
 
@@ -138,7 +137,7 @@ class AdmittedLabelResourceReader:
 
     def load(self, path: str) -> Any:
         """Use only the parser settings bound to this exact path at admission."""
-        key = resolved_path_identity(path)
+        key = self._resource_reader.canonical_key(path)
         spec = self._admitted_specs.get(key)
         if spec is None:
             raise PreconditionError(
@@ -152,6 +151,7 @@ class AdmittedLabelResourceReader:
                 anchor=spec.anchor,
                 duration_field=spec.duration_field,
                 sequence_only=spec.sequence_only,
+                event_code=spec.event_code,
                 resource_reader=self,
             )
         except (PreconditionError, FileCorruptedError):

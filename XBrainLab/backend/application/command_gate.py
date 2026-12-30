@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 from .capabilities import (
-    SALIENCY_TRAINING_ACTIVE_REASON,
+    READ_COMMANDS,
+    active_work_blocker,
     build_capability_policy,
 )
 from .commands import (
@@ -19,16 +20,16 @@ from .errors import ApplicationError, ConfirmationRequiredError, PreconditionErr
 from .results import ErrorType
 from .state import ApplicationStateSnapshot
 
+if TYPE_CHECKING:
+    from .view_publication import ApplicationViewPublication
+
+_COMMAND_NAMES = {cls: cls._name for cls in get_args(Command)}
 CommandAccess = Literal["query", "mutation"]
 
 
 def command_access(command: Command, name: CommandName) -> CommandAccess:
     """Use one classification for admission, detached work and completion."""
-    if name in {
-        CommandName.QUERY_STATE,
-        CommandName.EVALUATE,
-        CommandName.VISUALIZE,
-    }:
+    if name in READ_COMMANDS:
         return "query"
     if isinstance(command, ScanSourceCommand) and command.catalog_only:
         return "query"
@@ -41,26 +42,47 @@ def command_access(command: Command, name: CommandName) -> CommandAccess:
     return "mutation"
 
 
+def validated_command_name(
+    command: Command, *, admitted_name: CommandName | None = None
+) -> CommandName:
+    """Require one matching command type even on lock-free reads and stops."""
+    name = command_name(command)
+    # A command cannot claim another operation's confirmation policy.
+    names = [
+        _COMMAND_NAMES[cls] for cls in type(command).__mro__ if cls in _COMMAND_NAMES
+    ]
+    if names != [name] or (admitted_name is not None and admitted_name is not name):
+        raise ApplicationError(
+            "Command type does not match its name.",
+            error_type=ErrorType.VALIDATION,
+            recoverable=True,
+        )
+    return name
+
+
 def ensure_command_allowed(
     command: Command,
     state: ApplicationStateSnapshot,
+    publication: ApplicationViewPublication,
+    *,
+    admitted_name: CommandName,
 ) -> None:
     """Validate backend capability and confirmation policy before execution."""
-    name = command_name(command)
+    name = validated_command_name(command, admitted_name=admitted_name)
     _validate_confirmation_fields(command, name.value)
-    capability = build_capability_policy(state).get(name)
+    # During reentrant reads the Study can already be newer than its publication.
+    policy = (
+        publication.capabilities
+        if publication.usable and publication.state == state
+        else build_capability_policy(state)
+    )
+    capability = policy.get(name)
     if not capability.enabled:
         reasons = capability.reasons
-        if (
-            isinstance(command, SaliencyCommand)
-            and command.method is None
-            and command.params is None
-        ):
-            reasons = [
-                reason
-                for reason in reasons
-                if reason != SALIENCY_TRAINING_ACTIVE_REASON
-            ]
+        # Catalog-only scans and saliency summaries share a name with a write.
+        if command_access(command, name) == "query":
+            blocker = active_work_blocker(name, state)
+            reasons = [reason for reason in reasons if reason != blocker]
         if reasons:
             raise PreconditionError("; ".join(reasons))
     if (

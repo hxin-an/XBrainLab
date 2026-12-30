@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
 from PyQt6.QtWidgets import QComboBox, QFrame, QLabel, QLineEdit, QScrollArea
 
 from XBrainLab.ui.dialogs.dataset.event_value_decision_editor import (
     EventValueDecisionEditor,
 )
-from XBrainLab.ui.dialogs.dataset.label_placement_draft import CarrierPlacementDraft
+from XBrainLab.ui.dialogs.dataset.label_placement_draft import reviewed_placements
+from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
 
 
 def _unresolved(value: str, *, count: int = 1) -> dict[str, object]:
@@ -33,45 +35,50 @@ def _carrier(path: str, decisions: dict[str, dict[str, object]]) -> dict[str, ob
     }
 
 
-def test_editor_requires_explicit_role_and_use_before_complete(qtbot) -> None:
-    editor = EventValueDecisionEditor(
-        [_carrier("/data/run-01_events.tsv", {"left_hand": _unresolved("left_hand")})]
-    )
+def _editor(qtbot, *values, count=1):
+    path = "/data/run-01_events.tsv"
+    decisions = {value: _unresolved(value, count=count) for value in values}
+    editor = EventValueDecisionEditor([_carrier(path, decisions)])
     qtbot.addWidget(editor)
+    return editor
 
+
+@pytest.mark.parametrize(
+    ("value", "role", "suggestion", "label"),
+    [
+        ("left_hand", "stimulus", "Left Hand", "Left hand"),
+        ("button_press", "response", "Button Press", None),
+    ],
+)
+def test_reviewed_values_preserve_events_and_only_serialize_training_classes(
+    qtbot, value, role, suggestion, label
+):
+    editor = _editor(qtbot, value)
     assert editor.has_rows()
-    assert editor.is_complete() is False
-    assert editor.unresolved_values() == ["left_hand"]
-
-    editor.set_value_decision(
-        "left_hand",
-        role="stimulus",
-        use="class",
-        class_name="Left hand",
-    )
-
+    assert not editor.is_complete()
+    assert editor.unresolved_values() == [value]
+    expected = {
+        "role": role,
+        "keep_event": True,
+        "use_as_class": bool(label),
+        "suggested_name": suggestion,
+        "decision_source": "user_choice",
+        "provenance": "ui_event_value_editor",
+    }
+    if label:
+        editor.set_value_decision(value, role=role, use="class", class_name=label)
+        expected["class_name"] = label
+    else:
+        editor.set_value_decision(value, role=role, use="ignore")
     assert editor.is_complete()
-    assert editor.unresolved_values() == []
+    assert not editor.unresolved_values()
     assert editor.changed_decisions_by_carrier() == {
-        "/data/run-01_events.tsv": {
-            "left_hand": {
-                "role": "stimulus",
-                "keep_event": True,
-                "use_as_class": True,
-                "class_name": "Left hand",
-                "suggested_name": "Left Hand",
-                "decision_source": "user_choice",
-                "provenance": "ui_event_value_editor",
-            }
-        }
+        "/data/run-01_events.tsv": {value: expected}
     }
 
 
 def test_use_as_only_offers_training_class_and_do_not_use(qtbot) -> None:
-    editor = EventValueDecisionEditor(
-        [_carrier("/data/run-01_events.tsv", {"left": _unresolved("left")})]
-    )
-    qtbot.addWidget(editor)
+    editor = _editor(qtbot, "left")
 
     use_selector = editor.findChildren(QComboBox, "EventValueUseSelector")[0]
 
@@ -85,43 +92,10 @@ def test_use_as_only_offers_training_class_and_do_not_use(qtbot) -> None:
     ]
 
 
-def test_do_not_use_keeps_event_without_serializing_a_class_name(qtbot) -> None:
-    editor = EventValueDecisionEditor(
-        [
-            _carrier(
-                "/data/run-01_events.tsv", {"button_press": _unresolved("button_press")}
-            )
-        ]
-    )
-    qtbot.addWidget(editor)
-
-    editor.set_value_decision(
-        "button_press",
-        role="response",
-        use="ignore",
-    )
-
-    assert editor.changed_decisions_by_carrier() == {
-        "/data/run-01_events.tsv": {
-            "button_press": {
-                "role": "response",
-                "keep_event": True,
-                "use_as_class": False,
-                "suggested_name": "Button Press",
-                "decision_source": "user_choice",
-                "provenance": "ui_event_value_editor",
-            }
-        }
-    }
-
-
 def test_class_name_editor_hides_without_retaining_space_and_restores_text(
     qtbot,
 ) -> None:
-    editor = EventValueDecisionEditor(
-        [_carrier("/data/run-01_events.tsv", {"left": _unresolved("left")})]
-    )
-    qtbot.addWidget(editor)
+    editor = _editor(qtbot, "left")
     editor.show()
     class_editor = editor.findChildren(QLineEdit, "EventValueClassNameEditor")[0]
 
@@ -176,19 +150,7 @@ def test_legacy_discarded_event_is_displayed_without_being_rewritten(qtbot) -> N
 
 
 def test_editor_round_trips_boundary_and_system_as_distinct_roles(qtbot) -> None:
-    editor = EventValueDecisionEditor(
-        [
-            _carrier(
-                "/data/run-01_events.tsv",
-                {
-                    "boundary": _unresolved("boundary"),
-                    "start_experiment": _unresolved("start_experiment"),
-                },
-            )
-        ]
-    )
-    qtbot.addWidget(editor)
-
+    editor = _editor(qtbot, "boundary", "start_experiment")
     role_selector = editor.findChildren(QComboBox, "EventValueRoleSelector")[0]
     role_choices = {
         role_selector.itemText(index): role_selector.itemData(index)
@@ -208,10 +170,7 @@ def test_editor_round_trips_boundary_and_system_as_distinct_roles(qtbot) -> None
 
 
 def test_class_editor_returns_to_the_start_after_editing_finishes(qtbot) -> None:
-    editor = EventValueDecisionEditor(
-        [_carrier("/data/run-01_events.tsv", {"ignore": _unresolved("ignore")})]
-    )
-    qtbot.addWidget(editor)
+    editor = _editor(qtbot, "ignore")
     editor.show()
     class_editor = editor.findChildren(QLineEdit, "EventValueClassNameEditor")[0]
     assert class_editor.cursorPosition() == 0
@@ -281,14 +240,18 @@ def test_restored_decision_does_not_rewrite_other_files_in_a_shared_row(qtbot):
         "keep_event": True,
         "use_as_class": False,
     }
-    draft = CarrierPlacementDraft.from_review(
+    carriers = [
         _carrier(first, {"noise": _unresolved("noise")}),
-        {"value_decisions": {"noise": {**decision, "decision_source": "user_choice"}}},
-        "",
-        {},
-    )
-    legacy = _carrier(other, {"noise": {**decision, "keep_event": False}})
-    editor = EventValueDecisionEditor([draft.reviewed, legacy])
+        _carrier(other, {"noise": {**decision, "keep_event": False}}),
+    ]
+    sources = LabelSourceState.from_review({}, {"label_carrier_preview": carriers}, {})
+    saved = {
+        first: {
+            "value_decisions": {"noise": {**decision, "decision_source": "user_choice"}}
+        }
+    }
+    drafts = reviewed_placements(sources, {}, saved, {}, {})
+    editor = EventValueDecisionEditor([draft.reviewed for draft in drafts.values()])
     qtbot.addWidget(editor)
 
     assert editor.row_count() == 1
@@ -348,10 +311,7 @@ def test_editor_keeps_conflicting_existing_decisions_separate(qtbot) -> None:
 
 
 def test_editor_uses_editable_controls_without_nested_scroll(qtbot) -> None:
-    editor = EventValueDecisionEditor(
-        [_carrier("/data/run-01_events.tsv", {"left": _unresolved("left")})]
-    )
-    qtbot.addWidget(editor)
+    editor = _editor(qtbot, "left")
 
     assert editor.findChildren(QComboBox, "EventValueRoleSelector")
     assert editor.findChildren(QComboBox, "EventValueUseSelector")
@@ -362,10 +322,7 @@ def test_editor_uses_editable_controls_without_nested_scroll(qtbot) -> None:
 
 
 def test_editor_hides_internal_role_and_evidence_until_advanced(qtbot) -> None:
-    editor = EventValueDecisionEditor(
-        [_carrier("/data/run-01_events.tsv", {"left": _unresolved("left")})]
-    )
-    qtbot.addWidget(editor)
+    editor = _editor(qtbot, "left")
     editor.show()
     qtbot.wait(0)
 
@@ -407,15 +364,7 @@ def test_editor_fits_a_narrow_wizard_viewport_without_horizontal_clipping(
         "response",
         "standard_with_reponse",
     )
-    editor = EventValueDecisionEditor(
-        [
-            _carrier(
-                "/data/run-01_events.tsv",
-                {value: _unresolved(value, count=100) for value in values},
-            )
-        ]
-    )
-    qtbot.addWidget(editor)
+    editor = _editor(qtbot, *values, count=100)
     editor.show()
     editor.adjustSize()
     editor.resize(650, editor.height())

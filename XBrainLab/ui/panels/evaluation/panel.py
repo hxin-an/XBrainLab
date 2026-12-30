@@ -4,7 +4,6 @@ import json
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
 
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt6.QtWidgets import (
@@ -48,16 +47,15 @@ from XBrainLab.ui.application_capabilities import (
     ApplicationCommandPort,
     ApplicationPublicationSubscriptionPort,
     EvaluationQueryPort,
-    application_ui_runtime,
     begin_render_operation,
     cancel_application_operation,
     execute_application_command,
     execute_application_command_async,
     fail_application_operation,
     get_application_view_publication,
-)
-from XBrainLab.ui.application_publication_renderer import (
-    is_valid_application_view_publication,
+    is_read_contention,
+    is_stale_publication_result,
+    resolve_application_port,
 )
 from XBrainLab.ui.components.info_panel import AggregateInfoPanel
 from XBrainLab.ui.components.presentation import (
@@ -166,6 +164,7 @@ class EvaluationPanel(BasePanel):
         *,
         query_port: EvaluationQueryPort | None = None,
         publication_port: ApplicationPublicationSubscriptionPort | None = None,
+        desktop_dispatch: bool = False,
         action_port: ApplicationCommandPort | None = None,
     ):
         """Initialize the evaluation panel.
@@ -174,42 +173,40 @@ class EvaluationPanel(BasePanel):
             parent: Parent widget (typically the main window).
             query_port: Typed application publication/render query port.
             publication_port: Typed application publication subscription port.
+            desktop_dispatch: Receive publications from the owning desktop.
             action_port: Typed Evaluation command port.
 
         """
         self._evaluation_summary: EvaluationChoices | None = None
         self._evaluation_error: str | None = None
         self._application_generation: int | None = None
-        self._last_evaluation_publication_signature: (
-            _EvaluationPublicationSignature | None
-        ) = None
         self._evaluation_render: EvaluationRenderPublication | None = None
         self._model_summary_identity: EvaluationSummaryIdentity | None = None
         self._model_summary_text = ""
         self._model_summary_status: str | None = None
-        self._active_model_summary_request: object | None = None
+        self._active_model_summary_request: (
+            tuple[int | None, EvaluationSummaryIdentity] | None
+        ) = None
         self._application_summary_dirty = True
         self._render_job: _EvaluationRenderJob | None = None
         self._evaluation_render_shutdown_requested = False
         self._evaluation_render_cleaned_up = False
         self._info_in_chart_tabs = False
 
-        super().__init__(parent=parent)
-        runtime = application_ui_runtime(self)
-        self._query_port = query_port if query_port is not None else runtime
-        self._publication_port = (
-            publication_port if publication_port is not None else runtime
+        super().__init__(parent=parent, publication_port=publication_port)
+        self._publication_port = resolve_application_port(self, publication_port)
+        self._query_port = resolve_application_port(self, query_port)
+        self._action_port = resolve_application_port(self, action_port)
+        self._subscribe_to_publications(
+            self._publication_port, desktop_dispatch=desktop_dispatch
         )
-        self._action_port = action_port if action_port is not None else runtime
-        self._subscribe_to_publications(self._publication_port)
         self.init_ui()
 
     def _apply_publication_inline(
         self, publication: ApplicationViewPublication
     ) -> bool:
         self._application_view_publication = publication
-        signature = self._evaluation_publication_signature(publication)
-        if signature == self._last_evaluation_publication_signature:
+        if not self._projection_changed(publication):
             self._application_generation = publication.generation
             return True
         self.mark_refresh_dirty()
@@ -220,18 +217,12 @@ class EvaluationPanel(BasePanel):
         publication: ApplicationViewPublication,
     ) -> bool:
         self._application_view_publication = publication
-        # A newer publication can be queued re-entrantly while the previous
-        # render is still resolving its Evaluation query.  Re-check the
-        # render projection here, after the previous revision has committed,
-        # so equivalent PENDING -> RUNNING saliency publications do not
-        # rebuild the complete Evaluation surface twice.
-        if (
-            self._evaluation_publication_signature(publication)
-            == self._last_evaluation_publication_signature
-        ):
+        # Recheck after a reentrant publication. The previous query may have
+        # committed an equivalent projection while this one was queued.
+        if self._projection_changed(publication):
+            self.update_panel()
+        else:
             self._application_generation = publication.generation
-            return True
-        self.update_panel()
         return True
 
     def update_panel(self):
@@ -244,19 +235,14 @@ class EvaluationPanel(BasePanel):
     def _update_panel_content(self):
         """Update panel content when switched to."""
         previous_generation = self._application_generation
-        previous_signature = self._last_evaluation_publication_signature
+        previous_signature = self._last_rendered_signature
         previous_fold = self.model_combo.currentData()
         previous_run = self.run_combo.currentData()
         previous_split = self.split_combo.currentData()
         if self._application_summary_dirty or (
             self._evaluation_summary is None and self._evaluation_error is None
         ):
-            refreshed = self._refresh_application_query()
-            self._application_summary_dirty = (
-                not refreshed
-                and self._evaluation_error
-                == "Evaluation results are temporarily unavailable."
-            )
+            self._refresh_application_query()
 
         summary = self._evaluation_summary
         if (
@@ -275,7 +261,7 @@ class EvaluationPanel(BasePanel):
             changed
             and isinstance(previous_fold, FoldGroup)
             and isinstance(previous_run, EvaluationCrossFoldIdentity)
-            and previous_signature is not None
+            and isinstance(previous_signature, _EvaluationPublicationSignature)
             and previous_signature.trainer_identity is not None
             and publication is not None
             and previous_signature.trainer_identity
@@ -286,7 +272,7 @@ class EvaluationPanel(BasePanel):
             previous_fold = previous_run = None
 
         with QSignalBlocker(self.model_combo):
-            folds = tuple(summary.fold_options())
+            folds = summary.folds
             set_combo_options(self.model_combo, folds)
             selected_index = 0
             for index, (fold, _) in enumerate(folds):
@@ -317,7 +303,7 @@ class EvaluationPanel(BasePanel):
         self._model_summary_status = None
         self._invalidate_model_summary_request()
 
-    def _refresh_application_query(self) -> bool:
+    def _refresh_application_query(self) -> None:
         """Refresh the serializable Evaluation catalog."""
         if (
             self._query_port is None
@@ -325,21 +311,38 @@ class EvaluationPanel(BasePanel):
             or self._action_port is None
         ):
             self._fail_closed_application_query()
-            return False
+            return
         before_publication = self._read_application_publication()
         if before_publication is None or not before_publication.usable:
             self._fail_closed_application_query()
-            return False
-        result = execute_application_command(
-            self,
-            EvaluateCommand(),
-            expected_publication_generation=before_publication.generation,
-            runtime=self._action_port,
-        )
+            return
+        # Training can finish between viewing the publication and reading its
+        # catalog. Retry only a rejected read, never rebind a returned catalog.
+        for attempt in range(2):
+            result = execute_application_command(
+                self,
+                EvaluateCommand(),
+                expected_publication_generation=before_publication.generation,
+                runtime=self._action_port,
+            )
+            if not is_stale_publication_result(result):
+                break
+            latest = self._read_application_publication()
+            if (
+                attempt
+                or latest is None
+                or not latest.usable
+                or latest.revision < before_publication.revision
+                or latest.generation <= before_publication.generation
+            ):
+                self._fail_closed_application_query()
+                return
+            before_publication = latest
+        self._application_summary_dirty = False
         if not isinstance(result, CommandResult):
             self._evaluation_summary = None
             self._evaluation_error = "No evaluation results available yet."
-            return False
+            return
         accepted = self._accept_application_summary(result)
         after_publication = self._read_application_publication()
         catalog_generation = result.diagnostics.get("evaluation_publication_generation")
@@ -358,42 +361,19 @@ class EvaluationPanel(BasePanel):
             )
         ):
             self._fail_closed_application_query()
-            return False
+            return
         self._application_view_publication = after_publication
         self._application_generation = after_publication.generation
-        return accepted
 
     def _read_application_publication(
         self,
     ) -> ApplicationViewPublication | None:
-        query_port = self._query_port
-        if query_port is None:
+        if self._query_port is None:
             return None
-        try:
-            publication = get_application_view_publication(
-                self,
-                runtime=query_port,
-            )
-        except Exception:
-            logger.error(
-                "Evaluation application publication query failed.",
-                exc_info=True,
-            )
-            return None
-        if not is_valid_application_view_publication(publication):
-            return None
-        return cast(ApplicationViewPublication, publication)
-
-    def _commit_application_publication(
-        self,
-        publication: ApplicationViewPublication,
-    ) -> None:
-        self._last_evaluation_publication_signature = (
-            self._evaluation_publication_signature(publication)
-        )
+        return get_application_view_publication(self, runtime=self._query_port)
 
     @staticmethod
-    def _evaluation_publication_signature(
+    def _publication_signature(
         publication: ApplicationViewPublication,
     ) -> _EvaluationPublicationSignature:
         """Project one publication onto state that Evaluation actually renders."""
@@ -434,6 +414,7 @@ class EvaluationPanel(BasePanel):
         )
 
     def _fail_closed_application_query(self) -> None:
+        self._application_summary_dirty = True
         self._evaluation_summary = None
         self._evaluation_error = "Evaluation results are temporarily unavailable."
         self._application_generation = None
@@ -445,7 +426,12 @@ class EvaluationPanel(BasePanel):
         on_ready=None,
     ) -> bool:
         """Load one model summary off the UI thread."""
-        request = object()
+        # A chart finishing can redraw the same open summary before its reply.
+        # Compare values to coalesce, but use object identity below so a retired
+        # A cannot complete a newer request after A → B → A.
+        request = (self._application_generation, summary_identity)
+        if self._active_model_summary_request == request:
+            return True
         self._active_model_summary_request = request
 
         def _handle_result(result) -> None:
@@ -503,6 +489,7 @@ class EvaluationPanel(BasePanel):
 
     def _accept_application_summary(self, result: CommandResult) -> bool:
         if result.failed:
+            self._application_summary_dirty = is_read_contention(result)
             error = (
                 str(result.message).strip() or "No evaluation results available yet."
             )
@@ -513,7 +500,8 @@ class EvaluationPanel(BasePanel):
                 )
             except (TypeError, ValueError):
                 logger.error("Evaluation summary is invalid.", exc_info=True)
-                error = "Evaluation results are temporarily unavailable."
+                self._fail_closed_application_query()
+                return False
             else:
                 self._evaluation_error = None
                 self._evaluation_render = None
@@ -606,7 +594,7 @@ class EvaluationPanel(BasePanel):
         if not isinstance(plan_identity, (EvaluationPlanIdentity, FoldGroup)):
             return
         summary = self._evaluation_summary
-        options = summary.run_options(plan_identity) if summary else None
+        options = summary.runs.get(plan_identity) if summary else None
         if options is None:
             self._show_no_data_available()
             return
@@ -1074,37 +1062,55 @@ class EvaluationPanel(BasePanel):
         self.left_widget = left_widget
         self.left_layout = left_layout
 
-        # 1. Plots Group (Top)
-        plots_group = QGroupBox("EVALUATION PLOTS")
-        plots_group.setObjectName("EvaluationPlotsGroup")
-        self.plots_group = plots_group
-        plots_layout = QVBoxLayout(plots_group)
-        plots_layout.setContentsMargins(10, 20, 10, 10)
-        self.plots_layout = plots_layout
+        self.plots_group = QGroupBox("EVALUATION PLOTS")
+        self.plots_group.setObjectName("EvaluationPlotsGroup")
+        self.plots_layout = QVBoxLayout(self.plots_group)
+        self.plots_layout.setContentsMargins(10, 20, 10, 10)
+        self._build_chart_stack()
+        self.evaluation_controls_bar = self._build_controls()
+        self.plots_layout.addWidget(self.evaluation_controls_bar)
+        self.plots_layout.addWidget(self.plot_stack, stretch=1)
+        self._build_detail_pages()
+        left_layout.addWidget(self.plots_group, stretch=3)
+        left_layout.addWidget(self.bottom_tabs, stretch=1)
 
-        # Stacked Widget for Data vs No Data
+        self.right_panel = QWidget()
+        self.right_panel.setFixedWidth(INFO_SIDEBAR_WIDTH)
+        self.right_panel.setObjectName("RightPanel")
+        self.right_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.right_panel.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
+
+        self.right_layout = QVBoxLayout(self.right_panel)
+        self.right_layout.setContentsMargins(10, 20, 10, 20)
+
+        self.info_panel = AggregateInfoPanel(self.main_window)
+        self.right_layout.addWidget(self.info_panel)
+
+        self.right_layout.addStretch()
+
+        main_layout.addWidget(left_widget, stretch=1)
+        main_layout.addWidget(self.right_panel, stretch=0)
+        QTimer.singleShot(0, self._update_responsive_layout)
+
+    def _build_chart_stack(self) -> None:
         self.plot_stack = QStackedWidget()
         self.plot_stack.setStyleSheet(f"background-color: {Theme.BACKGROUND_DARK};")
 
-        # Page 0: Charts View
         self.charts_container = QWidget()
         self.charts_container.setStyleSheet(
             f"background-color: {Theme.BACKGROUND_DARK};"
         )
-        charts_layout = QHBoxLayout(self.charts_container)
-        charts_layout.setContentsMargins(0, 0, 0, 0)
-        charts_layout.setSpacing(6)
-        self.charts_layout = charts_layout
+        self.charts_layout = QHBoxLayout(self.charts_container)
+        self.charts_layout.setContentsMargins(0, 0, 0, 0)
+        self.charts_layout.setSpacing(6)
         self._charts_are_tabbed = False
         self._details_in_chart_tabs = False
 
-        # Matrix Widget
         self.matrix_widget = ConfusionMatrixWidget(self)
-        charts_layout.addWidget(self.matrix_widget, stretch=1)
+        self.charts_layout.addWidget(self.matrix_widget, stretch=1)
 
-        # Bar Chart Widget
         self.bar_chart = MetricsBarChartWidget(self)
-        charts_layout.addWidget(self.bar_chart, stretch=1)
+        self.charts_layout.addWidget(self.bar_chart, stretch=1)
 
         self.chart_tabs = QTabWidget(self.charts_container)
         self.chart_tabs.setObjectName("EvaluationChartTabs")
@@ -1117,12 +1123,12 @@ class EvaluationPanel(BasePanel):
 
         self.plot_stack.addWidget(self.charts_container)
 
-        # Page 1: No Data View
         self.no_data_label = QLabel("No Data Available")
         self.no_data_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.no_data_label.setStyleSheet(f"color: {Theme.TEXT_MUTED}; font-size: 11pt;")
         self.plot_stack.addWidget(self.no_data_label)
 
+    def _build_controls(self) -> ResponsiveControlsBar:
         def selector(
             minimum: int,
             maximum: int,
@@ -1142,8 +1148,11 @@ class EvaluationPanel(BasePanel):
             combo.setStyleSheet(
                 f"{Stylesheets.COMBO_BOX}\nQComboBox {{ min-width: {css_minimum}px; }}"
             )
-            if content_length is not None and (view := combo.view()) is not None:
-                view.setTextElideMode(Qt.TextElideMode.ElideRight)
+            if (view := combo.view()) is not None:
+                if content_length is not None:
+                    view.setTextElideMode(Qt.TextElideMode.ElideRight)
+                if (popup := view.window()) is not None:
+                    popup.setStyleSheet(f"background-color: {Theme.BACKGROUND_DARK};")
             return combo
 
         self.model_combo = selector(110, 240, content_length=20)
@@ -1153,14 +1162,6 @@ class EvaluationPanel(BasePanel):
         self.split_combo = selector(80, 130, css_minimum=70)
         self.split_combo.currentIndexChanged.connect(self.update_views)
 
-        for combo in (self.model_combo, self.run_combo, self.split_combo):
-            # The native popup margin is outside the styled item viewport.
-            view = combo.view()
-            popup = view.window() if view is not None else None
-            if popup is not None:
-                popup.setStyleSheet(f"background-color: {Theme.BACKGROUND_DARK};")
-
-        # Options
         self.chk_percentage = QCheckBox("Show percentages")
         self.chk_percentage.setStyleSheet(Stylesheets.CHECKBOX_MUTED)
         self.chk_percentage.setSizePolicy(
@@ -1174,7 +1175,7 @@ class EvaluationPanel(BasePanel):
         )
         self.chk_percentage.toggled.connect(self._on_percentage_toggled)
 
-        self.evaluation_controls_bar = ResponsiveControlsBar(
+        bar = ResponsiveControlsBar(
             [
                 ("Fold", self.model_combo),
                 ("Run", self.run_combo),
@@ -1184,60 +1185,31 @@ class EvaluationPanel(BasePanel):
             wrap_width=760,
             greedy_wrap=True,
         )
-        self.evaluation_controls_bar.setObjectName("EvaluationControlsBar")
-        plots_layout.addWidget(self.evaluation_controls_bar)
-        plots_layout.addWidget(self.plot_stack, stretch=1)
+        bar.setObjectName("EvaluationControlsBar")
+        return bar
 
-        # 2. Bottom Section (Tabs: Metrics & Model Summary)
+    def _build_detail_pages(self) -> None:
         self.bottom_tabs = QTabWidget()
         bottom_tab_bar = self.bottom_tabs.tabBar()
         if bottom_tab_bar is not None:
             bottom_tab_bar.setDrawBase(False)
 
-        # Tab 1: Metrics
-        self.metrics_tab = QWidget()
-        metrics_layout = QVBoxLayout(self.metrics_tab)
-        metrics_layout.setContentsMargins(10, 10, 10, 10)
-        self.metrics_table = MetricsTableWidget(self)
-        metrics_layout.addWidget(self.metrics_table)
-        self.bottom_tabs.addTab(self.metrics_tab, "Metrics Summary")
+        def page(content: QWidget, title: str) -> QWidget:
+            widget = QWidget()
+            layout = QVBoxLayout(widget)
+            layout.setContentsMargins(10, 10, 10, 10)
+            layout.addWidget(content)
+            self.bottom_tabs.addTab(widget, title)
+            return widget
 
-        # Tab 2: Model Summary
-        self.summary_tab = QWidget()
-        summary_layout = QVBoxLayout(self.summary_tab)
-        summary_layout.setContentsMargins(10, 10, 10, 10)
+        self.metrics_table = MetricsTableWidget(self)
+        self.metrics_tab = page(self.metrics_table, "Metrics Summary")
         self.summary_text = QTextEdit()
         self.summary_text.setReadOnly(True)
         self.summary_text.setFontFamily("Courier New")
         self.summary_text.setStyleSheet(Stylesheets.LOG_TEXT)
-        summary_layout.addWidget(self.summary_text)
-        self.bottom_tabs.addTab(self.summary_tab, "Model Summary")
+        self.summary_tab = page(self.summary_text, "Model Summary")
         self.bottom_tabs.currentChanged.connect(self._on_bottom_tab_changed)
-
-        # Add to left layout directly
-        left_layout.addWidget(plots_group, stretch=3)
-        left_layout.addWidget(self.bottom_tabs, stretch=1)
-
-        # --- Right Side: Sidebar ---
-        self.right_panel = QWidget()
-        self.right_panel.setFixedWidth(INFO_SIDEBAR_WIDTH)
-        self.right_panel.setObjectName("RightPanel")
-        self.right_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.right_panel.setStyleSheet(Stylesheets.SIDEBAR_CONTAINER)
-
-        self.right_layout = QVBoxLayout(self.right_panel)
-        self.right_layout.setContentsMargins(10, 20, 10, 20)
-
-        # Aggregate Info
-        self.info_panel = AggregateInfoPanel(self.main_window)
-        self.right_layout.addWidget(self.info_panel)
-
-        self.right_layout.addStretch()
-
-        # Add to main layout
-        main_layout.addWidget(left_widget, stretch=1)
-        main_layout.addWidget(self.right_panel, stretch=0)
-        QTimer.singleShot(0, self._update_responsive_layout)
 
     def resizeEvent(self, event):  # noqa: N802
         """Use one full-width chart at a time when the content area narrows."""

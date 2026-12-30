@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 from tests.unit.backend.application.application_test_support import (
-    _raw_mock,
-    _use_test_raw_factory,
+    _configured_training_service,
+    _sample_recording,
 )
 from XBrainLab.backend.application import (
     APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
@@ -177,7 +179,7 @@ def test_queries_and_stop_use_detached_state_without_copying_published_rows() ->
         message="concurrent command failure",
         recoverable=True,
     )
-    service._last_error = retained_error
+    service._session.last_error = retained_error
     service.state_snapshot.build = MagicMock(
         side_effect=AssertionError("control acknowledgement rebuilt mutable state"),
     )
@@ -187,7 +189,7 @@ def test_queries_and_stop_use_detached_state_without_copying_published_rows() ->
     assert result.ok is True
     assert result.state == committed.state
     assert result.changed_state == ChangedState()
-    assert service._last_error is retained_error
+    assert service._session.last_error is retained_error
     service.state_snapshot.build.assert_not_called()
     assert copies == []
     result.state.read_errors.append("caller edit")
@@ -199,7 +201,7 @@ def test_handler_error_and_refresh_failure_fails_closed_without_retry() -> None:
     service = ApplicationService(Study())
     before = service.get_state()
     service.state_snapshot.build = MagicMock(
-        side_effect=[before, RuntimeError("refresh unavailable")],
+        side_effect=[(before, ()), RuntimeError("refresh unavailable")],
     )
 
     result = service.execute(
@@ -233,7 +235,7 @@ def test_handler_failure_does_not_execute_hostile_exception_metaclass(
 
     service = ApplicationService(Study())
 
-    def fail(_command: ConfigureTrainingCommand) -> Any:
+    def fail(_command: ConfigureTrainingCommand, _before: Any) -> Any:
         raise HostileHandlerError("/srv/Clinical Records/Mary Example")
 
     monkeypatch.setattr(service.training_commands, "handle_configure_training", fail)
@@ -257,7 +259,7 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary(
 
     failure = InjectedTrainingFailure("injected training configuration failure")
 
-    def fail(_command: ConfigureTrainingCommand) -> Any:
+    def fail(_command: ConfigureTrainingCommand, _before: Any) -> Any:
         raise failure
 
     monkeypatch.setattr(service.training_commands, "handle_configure_training", fail)
@@ -279,13 +281,12 @@ def test_unexpected_handler_failure_is_logged_at_the_command_boundary(
 def test_legacy_training_output_namespace_is_an_actionable_precondition(
     monkeypatch,
 ) -> None:
-    service = ApplicationService(Study())
+    service = _configured_training_service()
 
     def fail(_command: TrainCommand) -> Any:
         raise LegacyOutputNamespaceError("private legacy namespace detail")
 
     monkeypatch.setattr(service.training_commands, "handle_train", fail)
-    service._ensure_command_allowed = MagicMock()
 
     result = service.execute(TrainCommand(confirmed=True))
 
@@ -305,7 +306,7 @@ def test_explicit_state_unknown_handler_failure_fails_closed_when_state_is_reada
 ) -> None:
     service = ApplicationService(Study())
 
-    def fail_with_partial_rollback(_command: Any) -> Any:
+    def fail_with_partial_rollback(_command: Any, _before: Any) -> Any:
         raise ApplicationError(
             message="Label rollback was incomplete.",
             error_type=ErrorType.INTERNAL,
@@ -358,7 +359,7 @@ def test_successful_mutation_fails_closed_when_updated_state_cannot_be_verified(
     )
     before = service.get_state()
     service.state_snapshot.build = MagicMock(
-        side_effect=[before, RuntimeError("refresh unavailable")],
+        side_effect=[(before, ()), RuntimeError("refresh unavailable")],
     )
 
     result = service.execute(NewSessionCommand(confirmed=True))
@@ -400,7 +401,7 @@ def test_capability_policy_covers_all_declared_commands():
 
 def test_epoch_capability_accepts_raw_data_without_preprocess_operation():
     service = ApplicationService(Study())
-    raw = _raw_mock()
+    raw = _sample_recording()
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = []
     service.get_state()
@@ -497,55 +498,6 @@ def test_every_declared_command_returns_result_envelope():
     assert seen == {name.value for name in CommandName}
 
 
-def test_raw_mutation_commands_block_after_epoch_without_side_effects():
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    service.study.data_manager.epoch_data = MagicMock()
-    service.dataset.remove_files = MagicMock()
-
-    result = service.execute(RemoveFilesCommand(indices=[0]))
-
-    assert result.failed is True
-    assert result.error_type == ErrorType.PRECONDITION
-    assert "Reset the session" in result.message
-    service.dataset.remove_files.assert_not_called()
-
-
-def test_apply_interpretation_blocks_after_epoch_without_import_side_effect(
-    tmp_path,
-):
-    source_dir = tmp_path / "new_source"
-    source_dir.mkdir()
-    eeg_path = source_dir / "sub-02_task-mi_raw.fif"
-    eeg_path.write_bytes(b"not loaded during scan")
-    service = ApplicationService(Study())
-    load = _use_test_raw_factory(service)
-
-    service.execute(ScanSourceCommand(source_path=str(source_dir)))
-    service.execute(PreviewInterpretationCommand())
-    validation = service.execute(ValidateInterpretationCommand())
-    raw = _raw_mock()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    service.study.data_manager.epoch_data = MagicMock()
-    service.get_state()
-    policy = service.get_capabilities()
-
-    result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert validation.ok is True
-    assert policy.get(CommandName.APPLY_INTERPRETATION).available is False
-    assert "Reset the session" in " ".join(
-        policy.get(CommandName.APPLY_INTERPRETATION).reasons,
-    )
-    assert result.failed is True
-    assert result.error_type == ErrorType.PRECONDITION
-    assert "Reset the session" in result.message
-    load.assert_not_called()
-
-
 def test_blocked_query_and_lifecycle_commands_still_return_result_envelopes():
     service = ApplicationService(Study())
 
@@ -566,25 +518,8 @@ def test_blocked_query_and_lifecycle_commands_still_return_result_envelopes():
         assert result.changed_state is not None
 
 
-def test_metadata_update_command_routes_through_service():
-    service = ApplicationService(Study())
-    raw = _raw_mock()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.study.data_manager.preprocessed_data_list = [raw]
-    service.dataset.update_metadata_batch = MagicMock(return_value=1)
-
-    result = service.execute(UpdateMetadataCommand(index=0, subject="S01"))
-
-    assert result.ok is True
-    assert result.command_name == CommandName.UPDATE_METADATA.value
-    assert result.diagnostics["success_count"] == 1
-    service.dataset.update_metadata_batch.assert_called_once_with(
-        [(0, "S01", None)],
-    )
-
-
 def test_query_state_returns_typed_dataset_summary():
-    raw = _raw_mock()
+    raw = _sample_recording()
     study = Study()
     study.data_manager.loaded_data_list = [raw]
     study.data_manager.preprocessed_data_list = [raw]
@@ -597,27 +532,43 @@ def test_query_state_returns_typed_dataset_summary():
     assert result.diagnostics["metadata"][0]["subject"] == "S01"
 
 
-def test_query_state_smart_filter_uses_study_port_target_file_argument():
-    service = ApplicationService(Study())
-    raw = object()
-    service.study.data_manager.loaded_data_list = [raw]
-    service.dataset.get_smart_filter_suggestions = MagicMock(return_value=[7, 8])
+def test_query_runs_the_same_request_that_was_admitted():
+    class ChangingQuery(str):
+        def __str__(self):
+            return next(names)
 
-    result = service.execute(
-        QueryStateCommand(
-            query="smart_filter_suggestions",
-            params={"target_index": 0, "target_count": 2},
-        ),
-    )
+    names = iter(("data_lists", "data_lists", "training_history"))
+    service = ApplicationService()
+    try:
+        result = service.execute(QueryStateCommand(query=ChangingQuery("data_lists")))
+        assert result.ok
+        assert result.diagnostics["raw_rows"] == []
+        assert result.diagnostics["preprocessed_rows"] == []
+    finally:
+        service.close()
 
-    assert result.ok is True
-    assert result.diagnostics == {"suggestions": [7, 8]}
-    service.dataset.get_smart_filter_suggestions.assert_called_once_with(raw, 2)
+
+def test_smart_filter_uses_the_selected_recording_and_requested_count():
+    service = ApplicationService()
+    first, target = _sample_recording(), _sample_recording("target.fif")
+    first.set_event(np.array([[10, 0, 1]]), {"other": 1})
+    target.set_event(np.array([[10, 0, 7], [20, 0, 8], [30, 0, 8]]), {"a": 7, "b": 8})
+    service.study.set_loaded_data_list([first, target])
+    for count, expected in [(1, 7), (2, 8)]:
+        result = service.execute(
+            QueryStateCommand(
+                query="smart_filter_suggestions",
+                params={"target_index": 1, "target_count": count},
+            ),
+        )
+        assert result.ok
+        assert result.diagnostics == {"suggestions": [expected]}
+    service.close()
 
 
 def test_new_session_requires_confirmation_and_clears_single_backend_session():
     service = ApplicationService(Study())
-    raw = _raw_mock()
+    raw = _sample_recording()
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = [raw]
 
@@ -626,43 +577,23 @@ def test_new_session_requires_confirmation_and_clears_single_backend_session():
     assert unconfirmed.failed is True
     assert unconfirmed.error_type == ErrorType.CONFIRMATION_REQUIRED
 
+    initial = service.get_view_publication()
+    delivered = []
+    service.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, delivered.append)
     confirmed = service.execute(NewSessionCommand(confirmed=True))
 
     assert confirmed.ok is True
     assert confirmed.command_name == "new_session"
     assert confirmed.state.raw.loaded is False
-
-
-def test_mutation_publishes_only_committed_application_view(monkeypatch):
-    service = ApplicationService(Study())
-    initial = service.get_view_publication()
-    publications = []
-    original_execute_allowed = service._execute_allowed
-
-    def execute_without_early_publication(command, name):
-        assert publications == []
-        return original_execute_allowed(command, name)
-
-    monkeypatch.setattr(service, "_execute_allowed", execute_without_early_publication)
-    service.subscribe(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        publications.append,
-    )
-
-    result = service.execute(NewSessionCommand(confirmed=True))
-
-    assert result.ok is True
-    assert len(publications) == 1
-    publication = publications[0]
-    assert publication.usable is True
-    assert publication.generation > initial.generation
-    assert publication.state == result.state
-    assert publication == service.get_view_publication()
+    final = service.get_view_publication()
+    assert delivered == [final]
+    assert final.usable and final.generation > initial.generation
+    assert final.state == confirmed.state
 
 
 def test_destructive_capabilities_expose_confirmation_boundary_metadata():
     service = ApplicationService(Study())
-    raw = _raw_mock()
+    raw = _sample_recording()
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = [raw]
     service.study.data_manager.datasets = [object()]
@@ -686,7 +617,7 @@ def test_destructive_capabilities_expose_confirmation_boundary_metadata():
 
 def test_set_montage_preprocess_operation_requires_ui_confirmation():
     service = ApplicationService(Study())
-    raw = _raw_mock()
+    raw = _sample_recording()
     service.study.data_manager.loaded_data_list = [raw]
     service.study.data_manager.preprocessed_data_list = [raw]
 

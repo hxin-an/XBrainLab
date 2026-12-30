@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from secrets import token_urlsafe
-from threading import Condition, Event, RLock, Thread, current_thread
-from time import monotonic
+from threading import Condition, Event, Thread, current_thread
 from typing import Any
 
+from XBrainLab.backend.utils.waiting import wait_budget
+
+from .commands import ConfigureTrainingCommand
 from .errors import PreconditionError
 from .owned_work import (
     OwnedOperationCancelledError,
@@ -18,7 +20,7 @@ from .owned_work import (
     owned_work_commit_boundary,
     wait_for_work_idle,
 )
-from .resource_guard import (
+from .training_resource_estimation import (
     TrainingResourcePreviewContext,
     TrainingResourcePreviewReceipt,
     TrainingResourcePreviewRequest,
@@ -37,21 +39,16 @@ _COMMAND_IDENTITY = "training_resource_preview"
 
 @dataclass(slots=True)
 class _PreviewJob:
-    sequence: int
     request: TrainingResourcePreviewRequest
     context: TrainingResourcePreviewContext
+    operation_id: str
     completed: Event = field(default_factory=Event)
-    result: TrainingResourcePreviewResult | None = None
-    error: BaseException | None = None
+    outcome: TrainingResourcePreviewResult | BaseException | None = None
     cancellation_message: str | None = None
-    operation_id: str = ""
 
-    def matches(
-        self,
-        request: TrainingResourcePreviewRequest,
-        context: TrainingResourcePreviewContext,
-    ) -> bool:
-        return self.request == request and self.context == context
+    def finish(self, outcome: TrainingResourcePreviewResult | BaseException) -> None:
+        self.outcome = outcome
+        self.completed.set()
 
 
 class TrainingResourcePreviewTicket:
@@ -65,9 +62,9 @@ class TrainingResourcePreviewTicket:
         wait_timeout = None if timeout is None else max(0.0, float(timeout))
         if not self._job.completed.wait(timeout=wait_timeout):
             raise TimeoutError("Training resource preview did not finish in time.")
-        if self._job.error is not None:
-            raise self._job.error
-        result = self._job.result
+        result = self._job.outcome
+        if isinstance(result, BaseException):
+            raise result
         if not isinstance(result, TrainingResourcePreviewResult):
             raise RuntimeError("Training resource preview completed without a result.")
         return result
@@ -101,16 +98,13 @@ class TrainingResourcePreviewCoordinator:
         self._estimate = estimate
         self._generation_is_current = generation_is_current
         self._registry = registry
-        self._lock = RLock()
-        self._idle = Condition(self._lock)
+        self._idle = Condition()
         self._pending: _PreviewJob | None = None
         self._active: _PreviewJob | None = None
         self._worker: Thread | None = None
         self._closing = False
-        self._sequence = 0
         self._last_completed: (
-            tuple[int, TrainingResourcePreviewRequest, TrainingResourcePreviewResult]
-            | None
+            tuple[TrainingResourcePreviewRequest, TrainingResourcePreviewResult] | None
         ) = None
 
     def submit(
@@ -127,41 +121,40 @@ class TrainingResourcePreviewCoordinator:
             if self._closing:
                 raise PreconditionError(_CLOSING_MESSAGE)
             for job in (self._active, self._pending):
-                if job is not None and job.matches(request, context):
+                if (
+                    job is not None
+                    and job.request == request
+                    and job.context == context
+                ):
                     return TrainingResourcePreviewTicket(job)
-            self._sequence += 1
             operation = self._registry.begin(
                 OwnedWorkKind.TRAINING_RESOURCE_PREVIEW,
                 cancellable=True,
                 stage="Queued training resource preview",
                 command_identity=_COMMAND_IDENTITY,
             )
-            job = _PreviewJob(
-                self._sequence,
-                request,
-                context,
-                operation_id=operation.operation_id,
-            )
-            obsolete = self._pending
+            job = _PreviewJob(request, context, operation.operation_id)
+            if self._pending is not None:
+                self._cancel_pending_job_locked(self._pending, _SUPERSEDED_MESSAGE)
             self._pending = job
-            if obsolete is not None:
-                self._cancel_pending_job_locked(obsolete, _SUPERSEDED_MESSAGE)
-            try:
-                self._ensure_worker_locked()
-            except BaseException:
-                if self._pending is job:
+            if self._worker is None or not self._worker.is_alive():
+                try:
+                    worker = Thread(
+                        target=self._worker_loop,
+                        name="xbrainlab-training-resource-preview",
+                        daemon=False,
+                    )
+                    worker.start()
+                    # The worker claims its first job under the same lock.
+                    self._worker = worker
+                except BaseException:
+                    self._worker = None
                     self._pending = None
-                self._registry.fail(
-                    job.operation_id,
-                    message="Training resource preview worker could not start.",
-                )
-                self._fail_job(
-                    job,
-                    RuntimeError("Training resource preview worker could not start."),
-                )
-                self._idle.notify_all()
-                raise
-            self._idle.notify_all()
+                    self._registry.fail(
+                        job.operation_id,
+                        message="Training resource preview worker could not start.",
+                    )
+                    raise
             return TrainingResourcePreviewTicket(job)
 
     def wait_for_idle(self, timeout: float | None = None) -> bool:
@@ -178,34 +171,30 @@ class TrainingResourcePreviewCoordinator:
                 return
             self._closing = True
             self._last_completed = None
-            pending = self._pending
-            self._pending = None
-            if pending is not None:
-                self._cancel_pending_job_locked(pending, _CLOSING_MESSAGE)
-            active = self._active
-            if active is not None:
-                self._request_job_cancellation(active, _CLOSING_MESSAGE)
-            self._idle.notify_all()
+            if self._pending is not None:
+                self._cancel_pending_job_locked(self._pending, _CLOSING_MESSAGE)
+                self._pending = None
+            if self._active is not None and self._registry.cancel(
+                self._active.operation_id
+            ):
+                self._active.cancellation_message = _CLOSING_MESSAGE
 
     def cancel_close(self) -> bool:
         """Reopen preview admission after a temporary desktop close fence."""
         with self._idle:
             self._closing = False
-            self._idle.notify_all()
             return True
 
     def close(self, timeout: float | None = 2.0) -> bool:
         """Fence and join the owned non-daemon worker within a bounded wait."""
         self.begin_close()
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
+        remaining = wait_budget(timeout)
         with self._idle:
             worker = self._worker
         if worker is not None and worker is not current_thread():
-            remaining = None if deadline is None else max(0.0, deadline - monotonic())
-            worker.join(timeout=remaining)
+            worker.join(timeout=remaining())
         with self._idle:
-            worker = self._worker
-            if worker is not None and not worker.is_alive():
+            if self._worker is not None and not self._worker.is_alive():
                 self._worker = None
             return self._is_idle_locked()
 
@@ -219,76 +208,48 @@ class TrainingResourcePreviewCoordinator:
         """Return exact non-blocking ownership for close diagnostics."""
         with self._idle:
             worker = self._worker
-            active_jobs = int(self._active is not None)
-            pending_jobs = int(self._pending is not None)
-            alive_workers = int(worker is not None and worker.is_alive())
-            remaining_workers = int(worker is not None)
             return {
                 "idle": self._is_idle_locked(),
-                "remaining_workers": remaining_workers,
-                "alive_workers": alive_workers,
-                "active_jobs": active_jobs,
-                "pending_jobs": pending_jobs,
+                "remaining_workers": int(worker is not None),
+                "alive_workers": int(worker is not None and worker.is_alive()),
+                "active_jobs": int(self._active is not None),
+                "pending_jobs": int(self._pending is not None),
             }
 
     def refinements_for_configuration(
         self,
-        command: Any,
+        command: ConfigureTrainingCommand,
     ) -> tuple[TrainingResourceRefinement, ...]:
         """Consume the latest matching refinement when a draft is saved."""
-        with self._idle:
-            completed = self._last_completed
-        if completed is None:
-            return ()
-        _sequence, request, result = completed
         from .training_submission import (  # noqa: PLC0415
             training_submission_resource_preview_receipt,
         )
 
         submitted_receipt = training_submission_resource_preview_receipt(command)
-        if result.receipt is None or submitted_receipt != result.receipt:
-            return ()
         with self._idle:
-            if self._last_completed == completed:
-                self._last_completed = None
+            if self._last_completed is None or submitted_receipt is None:
+                return ()
+            request, result = self._last_completed
+            if submitted_receipt != result.receipt:
+                return ()
+            self._last_completed = None
+
+        # Generation validation can acquire the Study lock.
         refinement = result.refinement
-        if refinement is None or not self._is_generation_current(request):
-            return ()
-        if getattr(command, "batch_size", None) != refinement.refined_value:
-            return ()
-        if _normalized(getattr(command, "device", None)) != request.device:
-            return ()
-        if _normalized(getattr(command, "optimizer", None)) != _normalized(
-            request.optimizer
+        if (
+            refinement is None
+            or not self._is_generation_current(request)
+            or command.batch_size != refinement.refined_value
+            or _normalized(command.device) != request.device
+            or _normalized(command.optimizer) != _normalized(request.optimizer)
         ):
             return ()
-        command_model = getattr(command, "model_name", None)
-        if request.model_name is not None and _normalized(command_model) != _normalized(
-            request.model_name
-        ):
-            return ()
-        command_params = dict(getattr(command, "model_params", {}) or {})
-        if request.model_name is not None and command_params != dict(
-            request.model_params
+        if request.model_name is not None and (
+            _normalized(command.model_name) != _normalized(request.model_name)
+            or (command.model_params or {}) != request.model_params
         ):
             return ()
         return (refinement,)
-
-    def _ensure_worker_locked(self) -> None:
-        worker = self._worker
-        if worker is not None and worker.is_alive():
-            return
-        worker = Thread(
-            target=self._worker_loop,
-            name="xbrainlab-training-resource-preview",
-            daemon=False,
-        )
-        self._worker = worker
-        try:
-            worker.start()
-        except BaseException:
-            self._worker = None
-            raise
 
     def _worker_loop(self) -> None:
         while True:
@@ -304,63 +265,36 @@ class TrainingResourcePreviewCoordinator:
 
     def _run_active_job(self, job: _PreviewJob) -> None:
         try:
-            self._registry.claim_start(
+            with self._registry.claim(
                 job.operation_id,
                 kind=OwnedWorkKind.TRAINING_RESOURCE_PREVIEW,
                 command_identity=_COMMAND_IDENTITY,
-            )
-            with self._registry.bind(job.operation_id):
+                failure_message="Training resource preview failed.",
+            ):
                 owned_work_checkpoint("Preparing training resource preview")
                 result = self._estimate_current_job(job)
                 owned_work_checkpoint("Verifying training resource preview")
                 with self._idle:
-                    newer_pending = (
-                        self._pending is not None
-                        and self._pending.sequence > job.sequence
-                    )
-                    if self._closing:
-                        self._request_job_cancellation(job, _CLOSING_MESSAGE)
+                    # begin_close cancels the active registry claim under this lock.
                     owned_work_checkpoint("Admitting training resource preview")
                     owned_work_commit_boundary("Publishing training resource preview")
-                    if not newer_pending:
-                        self._last_completed = (job.sequence, job.request, result)
-                    job.error = None
-                    job.result = result
-                    if self._active is job:
-                        self._active = None
                     self._registry.complete(job.operation_id)
-                    job.completed.set()
-                    self._idle.notify_all()
-        except OwnedOperationCancelledError:
-            self._finish_active_job(
-                job,
-                error=PreconditionError(job.cancellation_message or _CANCELLED_MESSAGE),
-                cancelled=True,
-            )
+                    # The single worker owns the active slot. Any queued draft is newer.
+                    if self._pending is None:
+                        self._last_completed = job.request, result
+                    self._active = None
+                    job.finish(result)
         except BaseException as exc:
-            self._finish_active_job(job, error=exc, cancelled=False)
-
-    def _finish_active_job(
-        self,
-        job: _PreviewJob,
-        *,
-        error: BaseException,
-        cancelled: bool,
-    ) -> None:
-        snapshot = self._registry.snapshot(job.operation_id)
-        if not snapshot.phase.terminal:
-            if cancelled:
-                self._registry.finish_cancelled(job.operation_id)
-            else:
-                self._registry.fail(
-                    job.operation_id,
-                    message="Training resource preview failed.",
-                )
-        with self._idle:
-            self._fail_job(job, error)
-            if self._active is job:
+            with self._idle:
                 self._active = None
-            self._idle.notify_all()
+                if isinstance(exc, OwnedOperationCancelledError):
+                    job.finish(
+                        PreconditionError(
+                            job.cancellation_message or _CANCELLED_MESSAGE
+                        )
+                    )
+                else:
+                    job.finish(exc)
 
     def _estimate_current_job(
         self,
@@ -371,7 +305,13 @@ class TrainingResourcePreviewCoordinator:
         owned_work_checkpoint("Resource estimate ready")
         if not isinstance(result, TrainingResourcePreviewResult):
             raise TypeError("Training resource preview returned an invalid contract.")
-        if not self._is_generation_current(job.request):
+        request = job.request
+        if (
+            result.request_generation != request.request_generation
+            or result.publication_generation != request.publication_generation
+            or result.requested_batch_size != request.batch_size
+            or not self._is_generation_current(request)
+        ):
             raise PreconditionError(_STALE_CONTEXT_MESSAGE)
         return replace(
             result,
@@ -393,24 +333,10 @@ class TrainingResourcePreviewCoordinator:
         except Exception:
             return False
 
-    def _request_job_cancellation(self, job: _PreviewJob, message: str) -> bool:
-        cancelled = self._registry.cancel(job.operation_id)
-        if cancelled:
-            job.cancellation_message = message
-        return cancelled
-
     def _cancel_pending_job_locked(self, job: _PreviewJob, message: str) -> None:
-        self._request_job_cancellation(job, message)
-        snapshot = self._registry.snapshot(job.operation_id)
-        if not snapshot.phase.terminal:
-            self._registry.finish_cancelled(job.operation_id)
-        self._fail_job(job, PreconditionError(message))
-
-    @staticmethod
-    def _fail_job(job: _PreviewJob, error: BaseException) -> None:
-        job.error = error
-        job.result = None
-        job.completed.set()
+        self._registry.cancel(job.operation_id)
+        self._registry.finish_cancelled(job.operation_id)
+        job.finish(PreconditionError(message))
 
 
 def _normalized(value: Any) -> str:

@@ -4,6 +4,8 @@ Loads gold-set JSON files, converts them into LangChain ``Document``
 objects, and indexes their embeddings into a Qdrant vector store.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import logging
@@ -11,30 +13,15 @@ import os
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
-from typing import Any, Protocol
+from typing import TYPE_CHECKING
 
 from .config import RAGConfig
 from .example_policy import validated_example
 
-try:
-    from langchain_core.documents import Document as _Document
-    from langchain_qdrant import Qdrant as _Qdrant
-    from qdrant_client.http import models as _rest
-except ImportError:
-    Document: Any = None
-    Qdrant: Any = None
-    rest: Any = None
-else:
-    Document = _Document
-    Qdrant = _Qdrant
-    rest = _rest
+if TYPE_CHECKING:
+    from langchain_core.documents import Document
 
 logger = logging.getLogger(__name__)
-
-
-class _DocumentLike(Protocol):
-    page_content: str
-    metadata: Mapping[str, object]
 
 
 class RAGIndexer:
@@ -52,23 +39,21 @@ class RAGIndexer:
         self.client = client
 
     @staticmethod
-    def load_gold_set() -> list[_DocumentLike]:
+    def load_gold_set() -> list[Document]:
         """Read the digest-verified examples for both retrieval branches."""
-        data = json.loads(RAGConfig.verified_gold_set())
+        from langchain_core.documents import Document  # noqa: PLC0415
+
         docs = []
-        for item in data:
-            example = validated_example(item)
-            if example is not None:
-                metadata, decision_name = example
-                metadata["decision_name"] = decision_name
+        for item in json.loads(RAGConfig.verified_gold_set()):
+            metadata = validated_example(item)
+            if metadata is not None:
                 docs.append(
                     Document(page_content=metadata["source_text"], metadata=metadata)
                 )
-
         logger.info("Loaded %s gold-set documents", len(docs))
         return docs
 
-    def index_data(self, docs: list[_DocumentLike]) -> bool:
+    def index_data(self, docs: list[Document]) -> bool:
         """Ensure the exact reviewed corpus is indexed once.
 
         A collection is reused only when its local manifest, persisted Qdrant
@@ -86,6 +71,9 @@ class RAGIndexer:
         if not docs:
             logger.warning("No documents to index.")
             return False
+
+        from langchain_qdrant import Qdrant  # noqa: PLC0415
+        from qdrant_client.http import models as rest  # noqa: PLC0415
 
         created_collection = False
         try:
@@ -211,12 +199,12 @@ class RAGIndexer:
         return True
 
     @classmethod
-    def document_ids(cls, docs: list[_DocumentLike]) -> list[str]:
+    def document_ids(cls, docs: list[Document]) -> list[str]:
         """Return stable point identities for the exact content and metadata."""
         return [point_id for point_id, _ in cls._document_identities(docs)]
 
     @classmethod
-    def _unique_payload_digests(cls, docs: list[_DocumentLike]) -> dict[str, str]:
+    def _unique_payload_digests(cls, docs: list[Document]) -> dict[str, str]:
         # Dict order preserves document order for the parallel embedding batch.
         digests = dict(cls._document_identities(docs))
         if len(digests) != len(docs):
@@ -226,9 +214,7 @@ class RAGIndexer:
         return digests
 
     @classmethod
-    def _document_identities(
-        cls, docs: list[_DocumentLike]
-    ) -> Iterator[tuple[str, str]]:
+    def _document_identities(cls, docs: list[Document]) -> Iterator[tuple[str, str]]:
         for doc in docs:
             digest = cls._payload_digest(
                 {"page_content": doc.page_content, "metadata": doc.metadata}

@@ -9,10 +9,8 @@ import shutil
 import subprocess
 import sys
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,12 +37,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from scripts.validation import data_import_capture_fixtures as fixtures
+from scripts.dev.evidence_io import same_json
 from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
+    capture_widget_scope,
     collect_source_identity,
-    dispose_capture_widget,
     inspect_screenshot_artifact,
     publish_capture_files,
     qt_control_text,
@@ -53,13 +51,20 @@ from scripts.validation.capture_artifacts import (
     save_capture_png,
     write_capture_manifest,
 )
+from scripts.validation.capture_config import capture_application
 from scripts.validation.data_import_capture_contract import (
     DATA_IMPORT_STEP_TITLES,
     MANIFEST_NAME,
+    REVIEW_ITEMS,
     WIZARD_COMPACT_STEP_TEXT,
     WIZARD_MANIFEST,
     WIZARD_STEP_TEXT,
-    next_step_action,
+)
+from scripts.validation.data_import_capture_fixtures import (
+    CANONICAL_SPECS,
+    CAPTURE_FAMILIES,
+    PLACEMENT_SPECS,
+    CanonicalCaptureSpec,
 )
 from scripts.validation.human_like_walkthrough.readiness import (
     assert_region_has_no_unpainted_block,
@@ -77,14 +82,6 @@ DEFAULT_OUTPUT_DIR = Path(
         str(ROOT / "build" / "dev-artifacts" / "data-import-wizard-steps"),
     )
 )
-DEFAULT_SIZE = (1220, 1320)
-REVIEW_COMPACT_SIZE = (1220, 560)
-PLACEMENT_MODE_SCREENSHOTS = {
-    "eeg_event": "match-label-placement-modes/eeg-event-order-full.png",
-    "time_field": "match-label-placement-modes/label-time-full.png",
-    "interval": "match-label-placement-modes/label-interval-full.png",
-    "event_code": "match-label-placement-modes/label-event-code-full.png",
-}
 GENERATOR_CLAIMS = (
     "Automated xcb evidence covers the canonical Data Import wizard surfaces.",
     "Loaded-label placement modes are hashed and bound in this root manifest.",
@@ -95,120 +92,6 @@ GENERATOR_LIMITATIONS = (
 )
 
 
-@dataclass(frozen=True)
-class CanonicalCaptureSpec:
-    filename: str
-    dialog_factory: Callable[[], QWidget]
-    step_title: str | None
-    expanded_advanced_details: bool = False
-    expected_size: tuple[int, int] = DEFAULT_SIZE
-    placement_mode: str | None = None
-
-    @property
-    def title(self) -> str:
-        return (
-            self.step_title if self.step_title is not None else "XBrainLab label table"
-        )
-
-    @property
-    def primary_action(self) -> str:
-        if self.step_title is None:
-            return "Close"
-        return next_step_action(self.step_title) or "Confirm and Import"
-
-    @property
-    def has_wizard_chrome(self) -> bool:
-        return self.step_title is not None
-
-
-PLACEMENT_SPECS = tuple(
-    CanonicalCaptureSpec(
-        filename,
-        partial(fixtures.placement_dialog, mode),
-        "Match Labels",
-        placement_mode=mode,
-    )
-    for mode, filename in PLACEMENT_MODE_SCREENSHOTS.items()
-)
-# Each family gets a fresh interpreter and X server. The public inventory is in
-# numbered wizard order even though source and metadata use the same dialog.
-CAPTURE_FAMILIES = {
-    "source": (
-        CanonicalCaptureSpec(
-            "01-choose-eeg-data-760px.png",
-            fixtures.main_dialog,
-            "Choose EEG Data",
-            expected_size=(760, 900),
-        ),
-        CanonicalCaptureSpec(
-            "01-choose-eeg-data.png", fixtures.main_dialog, "Choose EEG Data"
-        ),
-        CanonicalCaptureSpec(
-            "03-review-metadata.png", fixtures.main_dialog, "Review Metadata"
-        ),
-    ),
-    "labels": (
-        CanonicalCaptureSpec(
-            "02-load-labels-many-1040px.png",
-            fixtures.many_labels_dialog,
-            "Load Labels",
-            expected_size=(1040, 1100),
-        ),
-        CanonicalCaptureSpec(
-            "02-load-labels-many.png", fixtures.many_labels_dialog, "Load Labels"
-        ),
-    ),
-    "match": (
-        CanonicalCaptureSpec(
-            "04-match-labels-bids-events.png",
-            fixtures.bids_events_dialog,
-            "Match Labels",
-        ),
-        CanonicalCaptureSpec(
-            "04-match-labels-conversion-fallback.png",
-            fixtures.conversion_fallback_dialog,
-            "Match Labels",
-        ),
-        CanonicalCaptureSpec(
-            "04-match-labels-conversion-table-format-dialog.png",
-            fixtures.converted_label_table_dialog,
-            None,
-            expected_size=(900, 720),
-        ),
-        CanonicalCaptureSpec(
-            "04-match-labels-final-loaded-label-files.png",
-            fixtures.loaded_label_files_dialog,
-            "Match Labels",
-        ),
-        CanonicalCaptureSpec(
-            "04-match-labels-internal-advanced-760px.png",
-            fixtures.internal_events_dialog,
-            "Match Labels",
-            expanded_advanced_details=True,
-            expected_size=(760, 900),
-        ),
-    ),
-    "review": (
-        CanonicalCaptureSpec(
-            "05-review-and-import.png",
-            fixtures.review_import_dialog,
-            "Review and Import",
-            expected_size=REVIEW_COMPACT_SIZE,
-        ),
-    ),
-    "placement": PLACEMENT_SPECS,
-}
-CANONICAL_SPECS = tuple(
-    sorted(
-        (
-            spec
-            for family in CAPTURE_FAMILIES.values()
-            for spec in family
-            if not spec.placement_mode
-        ),
-        key=lambda spec: spec.filename,
-    )
-)
 EXPECTED_SURFACES = tuple(spec.filename for spec in CANONICAL_SPECS)
 
 
@@ -254,21 +137,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.only and output_dir.resolve() == DEFAULT_OUTPUT_DIR.resolve():
         parser.error("--only requires an explicitly separate --output-dir")
 
+    _publish_screenshots(output_dir, args.only)
+    return 0
+
+
+def _publish_screenshots(output_dir: Path, only: list[str] | None) -> None:
     selected_specs = [
-        spec for spec in CANONICAL_SPECS if not args.only or spec.filename in args.only
+        spec for spec in CANONICAL_SPECS if not only or spec.filename in only
     ]
     capture_started_at = datetime.now(UTC)
     source_identity_at_start = collect_source_identity(ROOT, refresh=True)
     session_id = f"{capture_started_at:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
     with capture_staging_directory(output_dir) as staging_dir:
-        if args.only:
+        if only:
             _capture_specs_in_process(selected_specs, staging_dir)
         else:
             _capture_specs_in_isolated_processes(
                 staging_dir, source_identity_at_start["source_digest"]
             )
         selected_surfaces = [spec.filename for spec in selected_specs]
-        qt_platform = QApplication.platformName() if args.only else "xcb"
+        qt_platform = QApplication.platformName() if only else "xcb"
         source_identity_at_completion = collect_source_identity(ROOT, refresh=True)
         manifest = WIZARD_MANIFEST.build(
             staging_dir,
@@ -281,63 +169,59 @@ def main(argv: list[str] | None = None) -> int:
             qt_platform=qt_platform,
             session_id=session_id,
         )
-        _bind_generator_manifest(
-            manifest, staging_dir, selected_specs, () if args.only else PLACEMENT_SPECS
+        manifest["capture_environment"].update(
+            platform=sys.platform,
+            virtual_screen=[1600, 1400],
+            scale_factor=os.environ.get("QT_SCALE_FACTOR", "1"),
+        )
+        viewports, modes = _generator_observations(
+            manifest, staging_dir, complete=not only
+        )
+        manifest["capture_environment"]["surface_viewports"] = viewports
+        manifest.update(
+            claims=list(GENERATOR_CLAIMS),
+            limitations=list(GENERATOR_LIMITATIONS),
+            placement_mode_screenshots=modes,
         )
         ok, reason = _validate_generator_manifest(
             manifest,
             output_dir=staging_dir,
-            require_complete=not bool(args.only),
+            require_complete=not bool(only),
         )
         if not ok:
             raise RuntimeError(f"Data Import capture contract failed: {reason}")
         write_capture_manifest(staging_dir / MANIFEST_NAME, manifest)
-        if args.only:
+        if only:
             publish_capture_files(
                 staging_dir, output_dir, selected_surfaces, manifest=MANIFEST_NAME
             )
         else:
             replace_capture_directory(staging_dir, output_dir, manifest=MANIFEST_NAME)
-    return 0
 
 
-def _bind_generator_manifest(
-    manifest: dict[str, Any],
-    output_dir: Path,
-    canonical_specs: Sequence[CanonicalCaptureSpec],
-    placement_specs: Sequence[CanonicalCaptureSpec],
-) -> None:
-    """Attach generator-specific viewport, claim, and placement evidence."""
-    scale_factor = os.environ.get("QT_SCALE_FACTOR", "1")
-    manifest["capture_environment"].update(
-        {
-            "platform": sys.platform,
-            "virtual_screen": [1600, 1400],
-            "scale_factor": scale_factor,
-            "surface_viewports": {
-                spec.filename: list(spec.expected_size)
-                for spec in (*canonical_specs, *placement_specs)
-            },
-        }
-    )
-    manifest["claims"] = list(GENERATOR_CLAIMS)
-    manifest["limitations"] = list(GENERATOR_LIMITATIONS)
-    manifest["placement_mode_screenshots"] = {
-        spec.placement_mode: _placement_metadata(output_dir, spec, scale_factor)
-        for spec in placement_specs
+def _generator_observations(
+    manifest: Mapping[str, Any], root: Path, *, complete: bool
+) -> tuple[dict[str, list[int]], dict[str, dict[str, Any]]]:
+    """Derive required sizes and remeasure each placement from the capture inventory."""
+    viewports = {
+        spec.filename: list(spec.expected_size)
+        for spec in CANONICAL_SPECS
+        if spec.filename in manifest["screenshots"]
     }
-
-
-def _placement_metadata(
-    root: Path, spec: CanonicalCaptureSpec, scale_factor: str
-) -> dict[str, Any]:
-    return {
-        **inspect_screenshot_artifact(root / spec.filename),
-        "path": spec.filename,
-        "mode": spec.placement_mode,
-        "viewport": list(spec.expected_size),
-        "scale_factor": scale_factor,
-    }
+    modes = {}
+    if complete:
+        for spec in PLACEMENT_SPECS:
+            viewports[spec.filename] = list(spec.expected_size)
+            modes[str(spec.placement_mode)] = {
+                **inspect_screenshot_artifact(root / spec.filename),
+                "path": spec.filename,
+                "mode": spec.placement_mode,
+                "viewport": list(spec.expected_size),
+                "scale_factor": str(
+                    manifest["capture_environment"].get("scale_factor") or ""
+                ),
+            }
+    return viewports, modes
 
 
 def _validate_generator_manifest(
@@ -347,7 +231,6 @@ def _validate_generator_manifest(
     require_complete: bool = True,
 ) -> tuple[bool, str]:
     """Validate the base integrity contract plus generator-owned evidence."""
-    placement_specs = PLACEMENT_SPECS if require_complete else ()
     ok, reason = WIZARD_MANIFEST.validate(
         payload,
         output_dir=output_dir,
@@ -364,45 +247,31 @@ def _validate_generator_manifest(
     # The base contract has verified the selected paths and decoded metadata.
     environment = payload["capture_environment"]
     screenshots = dict(payload["screenshots"])
-    expected_viewports = {
-        spec.filename: list(spec.expected_size)
-        for spec in (*CANONICAL_SPECS, *placement_specs)
-        if spec.filename in screenshots or spec.placement_mode
-    }
+    viewports, modes = _generator_observations(
+        payload, output_dir.expanduser().resolve(), complete=require_complete
+    )
     if (
         environment.get("qt_platform") != "xcb"
-        or environment.get("virtual_screen") != [1600, 1400]
+        or not same_json(environment.get("virtual_screen"), [1600, 1400])
         or not str(environment.get("scale_factor") or "")
-        or environment.get("surface_viewports") != expected_viewports
+        or not same_json(environment.get("surface_viewports"), viewports)
     ):
         return False, "Data Import environment/viewport/scale binding is incomplete."
-    placement_value = payload.get("placement_mode_screenshots")
-    placement = placement_value if isinstance(placement_value, Mapping) else {}
-    expected_modes = {
-        str(spec.placement_mode): spec
-        for spec in placement_specs
-        if spec.placement_mode
-    }
-    if set(placement) != set(expected_modes):
+    placement = payload.get("placement_mode_screenshots")
+    if not isinstance(placement, Mapping) or placement.keys() != modes.keys():
         return False, "Data Import placement screenshot manifest is incomplete."
-    root = output_dir.expanduser().resolve()
-    scale_factor = str(environment.get("scale_factor") or "")
-    for mode, spec in expected_modes.items():
-        observed = _placement_metadata(root, spec, scale_factor)
-        if placement[mode] != observed:
+    for mode, observed in modes.items():
+        if not same_json(placement[mode], observed):
             return (
                 False,
                 f"Data Import placement screenshot metadata/hash mismatch: {mode}.",
             )
-        screenshots[spec.filename] = observed
+        screenshots[observed["path"]] = observed
 
     for name, metadata in screenshots.items():
         if not metadata["readable"]:
             return False, f"Data Import screenshot is missing or unreadable: {name}."
-        if (
-            metadata["format"] != "PNG"
-            or metadata["dimensions"] != expected_viewports[name]
-        ):
+        if metadata["format"] != "PNG" or metadata["dimensions"] != viewports[name]:
             return False, f"Data Import PNG format or dimensions do not match: {name}."
     return True, ""
 
@@ -465,18 +334,14 @@ def _capture_specs_in_process(
     staging_dir: Path,
 ) -> None:
     """Capture a targeted noncanonical subset in one lightweight Qt process."""
-    instance = QApplication.instance()
-    app = instance if isinstance(instance, QApplication) else QApplication(sys.argv)
+    app = capture_application()
     app.setStyle("Fusion")
     for spec in specs:
-        dialog = spec.dialog_factory()
-        try:
+        with capture_widget_scope(app, spec.dialog_factory()) as dialog:
             _prepare_capture(dialog, spec, app)
             destination = staging_dir / spec.filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             _capture(dialog, destination, spec)
-        finally:
-            dispose_capture_widget(app, dialog)
 
 
 def _prepare_capture(
@@ -488,10 +353,10 @@ def _prepare_capture(
     widget.resize(expected)
     widget.show()
     app.processEvents()
-    if spec.step_title is not None:
+    if spec.has_wizard_chrome:
         if not isinstance(widget, DataInterpretationPreviewDialog):
             raise RuntimeError(f"Wizard capture has an invalid dialog: {spec.filename}")
-        widget._go_to_step(widget._step_titles.index(spec.step_title))
+        widget._go_to_step(widget._step_titles.index(spec.title))
         app.processEvents()
 
     # Showing the native dialog and switching pages can both fit it to its content.
@@ -514,7 +379,7 @@ def _prepare_capture(
     if spec.expanded_advanced_details and isinstance(
         widget, DataInterpretationPreviewDialog
     ):
-        widget.match_advanced_toggle.click()
+        widget.match.match_advanced_toggle.click()
         app.processEvents()
         _settle_window_for_capture(widget)
 
@@ -640,15 +505,7 @@ def _assert_review_surface_rendered(
     """Verify all six decisions and the visible recipe action in the final frame."""
     items = widget.findChildren(QLabel, "DataImportReviewItem")
     visible_items = {label.text() for label in items if label.isVisibleTo(widget)}
-    expected = {
-        "EEG data",
-        "Metadata",
-        "Label source",
-        "Label placement",
-        "Resource check",
-        "Recipe",
-    }
-    if visible_items != expected:
+    if visible_items != set(REVIEW_ITEMS):
         raise RuntimeError(f"Import review rows changed: {sorted(visible_items)}")
     controls: list[QWidget] = [
         label
@@ -658,7 +515,7 @@ def _assert_review_surface_rendered(
     ]
     for name in ("DataImportReviewSummary", "DataImportReviewStatus"):
         if sum(control.objectName().startswith(name) for control in controls) != len(
-            expected
+            REVIEW_ITEMS
         ):
             raise RuntimeError(f"Import review must show six {name} labels.")
     controls.append(_visible_label_with_text(widget, "Import review"))

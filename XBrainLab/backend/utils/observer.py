@@ -29,7 +29,6 @@ class _NotificationBatchState:
     """Context-owned deferred events for one outer notification batch."""
 
     generation: int
-    depth: int = 1
     pending_events: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = field(
         default_factory=dict
     )
@@ -157,11 +156,14 @@ class Observable:
             batch.pending_events[event_name] = (args, kwargs)
             return True
 
+        return self._notify_all(event_name, args, kwargs)
+
+    def _notify_all(self, event_name: str, args: tuple, kwargs: dict) -> bool:
+        """Immediate and batched broadcasts both visit every subscriber."""
         delivered = True
         for callback in self._observer_snapshot(event_name):
-            delivered = (
-                self._safe_call(event_name, callback, *args, **kwargs) and delivered
-            )
+            if self._invoke_callback(event_name, callback, args, kwargs) is False:
+                delivered = False
         return delivered
 
     def notify_delivery(
@@ -183,16 +185,7 @@ class Observable:
         delivered = False
         deferred = False
         for callback in callbacks:
-            try:
-                result = callback(*args, **kwargs)
-            except Exception as exc:
-                logger.error(
-                    "Error in subscriber for %s: %s",
-                    event_name,
-                    exc,
-                    exc_info=True,
-                )
-                return ObserverDeliveryStatus.FAILED
+            result = self._invoke_callback(event_name, callback, args, kwargs)
             if result is False or result is ObserverDeliveryStatus.FAILED:
                 return ObserverDeliveryStatus.FAILED
             if result is True or result is ObserverDeliveryStatus.DELIVERED:
@@ -223,13 +216,8 @@ class Observable:
             # ``changed`` is emitted only once here.
 
         """
-        active = self._batch_state.get()
-        if active is not None:
-            active.depth += 1
-            try:
-                yield
-            finally:
-                active.depth -= 1
+        if self._batch_state.get() is not None:
+            yield
             return
 
         with self._batch_ledger_lock:
@@ -246,22 +234,8 @@ class Observable:
                 pending = dict(batch.pending_events)
                 batch.pending_events.clear()
                 for evt_name, (evt_args, evt_kwargs) in pending.items():
-                    delivered = True
-                    for callback in self._observer_snapshot(evt_name):
-                        delivered = (
-                            self._safe_call(
-                                evt_name,
-                                callback,
-                                *evt_args,
-                                **evt_kwargs,
-                            )
-                            and delivered
-                        )
-                    self._remember_batched_delivery(
-                        generation,
-                        evt_name,
-                        delivered,
-                    )
+                    delivered = self._notify_all(evt_name, evt_args, evt_kwargs)
+                    self._remember_batched_delivery(generation, evt_name, delivered)
             finally:
                 with self._batch_ledger_lock:
                     self._active_batch_generations.discard(generation)
@@ -284,28 +258,15 @@ class Observable:
                 oldest = next(iter(self._batch_delivery_results))
                 self._batch_delivery_results.pop(oldest, None)
 
-    def _safe_call(
-        self,
-        event_name: str,
-        callback: Callable,
-        *args,
-        **kwargs,
-    ) -> bool:
-        """Invoke a callback safely, logging errors without propagating them.
-
-        Args:
-            event_name: The event name (for error logging context).
-            callback: The subscriber function to call.
-            *args: Positional arguments to pass to the callback.
-            **kwargs: Keyword arguments to pass to the callback.
-
-        """
+    @staticmethod
+    def _invoke_callback(
+        event_name: str, callback: Callable, args: tuple, kwargs: dict
+    ) -> object:
+        """Preserve explicit acknowledgement values for typed delivery."""
         try:
-            result = callback(*args, **kwargs)
-        except Exception as e:
-            # Prevent one subscriber's error from breaking others
-
-            logger.error("Error in subscriber for %s: %s", event_name, e, exc_info=True)
+            return callback(*args, **kwargs)
+        except Exception as exc:
+            logger.error(
+                "Error in subscriber for %s: %s", event_name, exc, exc_info=True
+            )
             return False
-        else:
-            return result is not False

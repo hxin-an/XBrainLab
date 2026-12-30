@@ -24,6 +24,7 @@ import mne
 import numpy as np
 from scipy.io import savemat
 
+from scripts.dev.evidence_io import same_json
 from scripts.validation.active_checkout import assert_active_checkout_import
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1731,11 +1732,6 @@ def _reviewed_choice_evidence(
         "observed": observed,
         "preserved": same_json(observed, expected),
     }
-
-
-def same_json(actual: object, expected: object) -> bool:
-    # JSON equality must distinguish boolean decisions from numeric 0 and 1.
-    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 def _label_map(mapping: Mapping[Any, Any]) -> dict[str, str]:

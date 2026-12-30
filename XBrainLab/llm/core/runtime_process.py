@@ -26,6 +26,10 @@ _EVENT_POLL_SECONDS = 0.05
 class LocalRuntimeRestartRequiredError(RuntimeError):
     """The owned model process is gone and must be explicitly recreated."""
 
+    def __init__(self, message: str, *, forced_cancel: bool = False) -> None:
+        super().__init__(message)
+        self.forced_cancel = forced_cancel
+
 
 class LocalRuntimeTurnBusyError(RuntimeError):
     """A second generation was rejected while the process owns one turn."""
@@ -215,6 +219,11 @@ def _local_runtime_process_main(
     """Load and serve one local engine entirely inside the owned process."""
     engine: _LocalEngine | None = None
     try:
+        # Only threads in this worker share progress output. A multiprocessing
+        # lock would retain a named semaphore if a blocked load is terminated.
+        from tqdm import tqdm  # noqa: PLC0415
+
+        tqdm.set_lock(threading.RLock())
         engine = engine_factory(config)
         engine.load_model()
     except BaseException as exc:
@@ -297,6 +306,7 @@ class LocalRuntimeProcessOwner:
         self._transport_ready = threading.Event()
         self._close_requested = threading.Event()
         self._active_generation_id: int | None = None
+        self._forced_cancel_id: int | None = None
         self._generation_sequence = 0
         self._initialized = False
         self._closed = False
@@ -421,6 +431,11 @@ class LocalRuntimeProcessOwner:
         with self._state_lock:
             if self._active_generation_id != generation_id:
                 return True
+            # A crash during the grace period is still an incident. Only fence
+            # a live generation that we are about to terminate ourselves.
+            if self.is_alive:
+                self._forced_cancel_id = generation_id
+            self._restart_required = True
         self._terminate_owned_process(restart_required=True)
         return not self.is_alive
 
@@ -547,7 +562,8 @@ class LocalRuntimeProcessOwner:
             if self._restart_required or not self.is_alive:
                 self._restart_required = True
                 raise LocalRuntimeRestartRequiredError(
-                    "The local model process stopped and must be recreated."
+                    "The local model process stopped and must be recreated.",
+                    forced_cancel=self._forced_cancel_id == generation_id,
                 )
 
     def _wait_for_runtime_event(self, *, deadline: float) -> _RuntimeEvent | None:

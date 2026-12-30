@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from threading import Event, Lock, Thread, Timer, current_thread
-from time import monotonic
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar
 
 from XBrainLab.backend.training.state import (
@@ -17,32 +17,18 @@ from XBrainLab.backend.training.state import (
 )
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.backend.utils.observer import Observable
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 if TYPE_CHECKING:
     from XBrainLab.backend.dataset.epochs import Epochs
+    from XBrainLab.backend.training.manager import TrainingManager
     from XBrainLab.backend.training.trainer import Trainer
-
-DATA_SPLITTING_REQUIREMENT = "Data Splitting"
-
-
-def resolve_training_missing_requirements(
-    requirements: Iterable[str],
-    *,
-    data_splitting_ready: bool,
-) -> list[str]:
-    """Align materialized training requirements with deferred split readiness."""
-    missing = [str(requirement) for requirement in requirements]
-    if not data_splitting_ready:
-        return missing
-    return [
-        requirement
-        for requirement in missing
-        if requirement != DATA_SPLITTING_REQUIREMENT
-    ]
 
 
 class TrainingStudyPort(Protocol):
     """Study state and mutations required by training product operations."""
+
+    training_manager: TrainingManager
 
     @property
     def trainer(self) -> Trainer | None: ...
@@ -114,8 +100,7 @@ class SaliencyDelivery(Generic[_Notification]):
         self._pending: dict[int, _Notification] = {}
         self._delivering: int | None = None
         self.delivered = delivered
-        self._timer: Timer | None = None
-        self._fallback: Thread | None = None
+        self._retry: Thread | None = None
         self.unavailable = False
 
     def state(self) -> SaliencyTerminalDeliveryState:
@@ -146,20 +131,18 @@ class SaliencyDelivery(Generic[_Notification]):
 
     def resume(self, worker: Thread | None = None) -> None:
         with self.lock:
-            if worker is not None and not self.claim_locked(worker):
-                return
+            if worker is not None:
+                if worker is not self._retry:
+                    return  # Discarded before wakeup.
+                self._retry = None
             if self._delivering is not None:
                 return
             self.unavailable = False
-            if not self._pending:
-                self.idle.set()
-                return
-            self._delivering = min(self._pending)
+            generation = self._select_next_locked()
 
-        while True:
+        while generation is not None:
             with self.lock:
-                generation = self._delivering
-                if generation is None:
+                if generation != self._delivering:
                     return
                 notification = self._pending[generation]
             try:
@@ -173,20 +156,26 @@ class SaliencyDelivery(Generic[_Notification]):
                 self._delivering = None
                 if not acknowledged:
                     break
-                self.delivered = generation
-                for old in tuple(self._pending):
-                    if old <= generation:
-                        del self._pending[old]
-                if not self._pending:
-                    self.idle.set()
-                    return
-                self._delivering = min(self._pending)
-        self.schedule()
+                generation = self._select_next_locked(acknowledged=generation)
+        if generation is not None:
+            self.schedule()
+
+    def _select_next_locked(self, *, acknowledged: int | None = None) -> int | None:
+        """Advance the ledger and claim the next generation without a delivery gap."""
+        if acknowledged is not None:
+            self.delivered = acknowledged
+            for old in tuple(self._pending):
+                if old <= acknowledged:
+                    del self._pending[old]
+        self._delivering = min(self._pending, default=None)
+        if self._delivering is None:
+            self.idle.set()
+        return self._delivering
 
     @property
     def active(self) -> bool:
         """Called under the queue lock, including when reading delivery state."""
-        return self._timer is not None or self._fallback is not None
+        return self._retry is not None
 
     def schedule(self) -> None:
         """Try a timer, then a sleeping worker if the timer cannot be started."""
@@ -203,21 +192,18 @@ class SaliencyDelivery(Generic[_Notification]):
                     if use_timer:
                         worker = Timer(RETRY_DELAY, self._wake)
                         worker.daemon = True
-                        self._timer = worker
                     else:
                         worker = Thread(
                             target=self._wait_then_wake,
                             name="xbrainlab-saliency-delivery-retry",
                             daemon=True,
                         )
-                        self._fallback = worker
+                    self._retry = worker
                 worker.start()
             except Exception:
                 with self.lock:
-                    if worker is self._timer:
-                        self._timer = None
-                    if worker is self._fallback:
-                        self._fallback = None
+                    if worker is self._retry:
+                        self._retry = None
                     if not use_timer and self._pending and not self.active:
                         self.unavailable = True
                         self.idle.clear()
@@ -232,25 +218,14 @@ class SaliencyDelivery(Generic[_Notification]):
     def _wake(self) -> None:
         self.resume(current_thread())
 
-    def claim_locked(self, worker: Thread) -> bool:
-        """Transfer the wakeup to the drainer under the same queue lock."""
-        if worker is self._timer:
-            self._timer = None
-        elif worker is self._fallback:
-            self._fallback = None
-        else:
-            return False  # This queue discarded the wakeup.
-        return True
-
     def discard_locked(self) -> None:
         """Release pending wakeups when the queue is discarded under its lock."""
         self._pending.clear()
         self._delivering = None
         self.idle.set()
-        if self._timer is not None:
-            self._timer.cancel()
-        self._timer = None
-        self._fallback = None
+        if isinstance(self._retry, threading.Timer):
+            self._retry.cancel()
+        self._retry = None
         self.unavailable = False
 
 
@@ -261,6 +236,7 @@ class _TerminalHandoff:
     generation: int
     complete: threading.Event = field(default_factory=threading.Event)
     delivered: bool = False
+    start_rejected: bool = False
     run: TrainingRunIdentity | None = None
 
     def wait(self, timeout: float | None) -> bool:
@@ -285,8 +261,6 @@ class TrainingStateService(Observable):
         self._monitor_thread: threading.Thread | None = None
         self._shutdown_event = threading.Event()
         self._terminal_handoff_lock = threading.Lock()
-        self._terminal_handoff_sequence = 0
-        self._active_terminal_handoff: _TerminalHandoff | None = None
         self._terminal_handoffs: dict[int, _TerminalHandoff] = {}
 
     def is_training(self) -> bool:
@@ -297,13 +271,27 @@ class TrainingStateService(Observable):
         if self.is_training():
             raise RuntimeError("Training is already running")
 
-        self._retire_previous_monitor()
+        if not self._retire_previous_monitor(timeout=1.0):
+            raise RuntimeError("The previous training monitor is still shutting down")
         handoff = self._reserve_terminal_handoff()
 
         try:
             self._study.generate_plan(force_update=True, append=append)
             if interactive:
                 self._study.train(interact=True)
+        except BaseException:
+            # No terminal event is due for a rejected start. A waiter for
+            # this specific generation must still see failed delivery.
+            try:
+                rejected = not self.is_training()
+            except Exception:
+                # Preserve the original start error and fail closed on unknown state.
+                rejected = False
+            self._finish_handoff(handoff, delivered=False, start_rejected=rejected)
+            raise
+
+        try:
+            if interactive:
                 lifecycle = self._lifecycle_event()
                 if lifecycle is not None:
                     handoff.run = lifecycle.outcome.run
@@ -350,8 +338,7 @@ class TrainingStateService(Observable):
 
     def shutdown(self) -> None:
         self._shutdown_event.set()
-        if self._monitor_thread and self._monitor_thread.is_alive():
-            self._monitor_thread.join(timeout=1.0)
+        self._retire_previous_monitor(timeout=1.0)
         self.cancel_terminal_notification_waits(
             "Training monitoring stopped during application shutdown."
         )
@@ -362,39 +349,49 @@ class TrainingStateService(Observable):
         *,
         timeout: float | None = None,
     ) -> bool:
-        with self._terminal_handoff_lock:
-            target_generation = (
-                self._terminal_handoff_sequence if generation is None else generation
-            )
-            if target_generation == 0:
+        remaining = wait_budget(timeout)
+        with try_lock(self._terminal_handoff_lock, remaining()) as acquired:
+            if not acquired:
+                return False
+            if generation == 0:
                 return True
-            handoff = self._terminal_handoffs.get(target_generation)
-        return handoff is not None and handoff.wait(timeout)
+            if generation is None:
+                handoff = next(reversed(self._terminal_handoffs.values()), None)
+                if handoff is None or handoff.start_rejected:
+                    return True
+            else:
+                handoff = self._terminal_handoffs.get(generation)
+        return handoff is not None and handoff.wait(remaining())
+
+    def try_pipeline_read(self, timeout: float | None) -> AbstractContextManager[bool]:
+        """Check the training pipeline without waiting past a caller's deadline."""
+        return self._study.training_manager.try_pipeline_read(timeout)
 
     def wait_until_restart_safe(self, *, timeout: float | None = None) -> bool:
         """Wait until terminal publication and its monitor have both retired."""
-        if self._study.is_training():
-            return False
+        remaining = wait_budget(timeout)
+        with self.try_pipeline_read(remaining()) as acquired:
+            if not acquired or self._study.is_training():
+                return False
 
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-
-        def remaining() -> float | None:
-            if deadline is None:
-                return None
-            return max(0.0, deadline - monotonic())
-
-        with self._terminal_handoff_lock:
-            handoff = self._active_terminal_handoff
+        with try_lock(self._terminal_handoff_lock, remaining()) as acquired:
+            if not acquired:
+                return False
+            handoff = self._pending_handoff_locked()
         if handoff is not None and not handoff.wait(remaining()):
             return False
 
+        return self._retire_previous_monitor(timeout=remaining())
+
+    def _retire_previous_monitor(self, *, timeout: float | None) -> bool:
+        """Only release the exact monitor after it has physically exited."""
         thread = self._monitor_thread
         if thread is None:
             return True
-        if thread is threading.current_thread():
+        if thread is current_thread():
             return False
         if thread.is_alive():
-            thread.join(timeout=remaining())
+            thread.join(timeout=timeout)
         if thread.is_alive():
             return False
         if self._monitor_thread is thread:
@@ -403,7 +400,7 @@ class TrainingStateService(Observable):
 
     def cancel_terminal_notification_waits(self, reason: str) -> None:
         with self._terminal_handoff_lock:
-            handoff = self._active_terminal_handoff
+            handoff = self._pending_handoff_locked()
         if handoff is not None:
             logger.debug("Training terminal wait cancelled: %s", reason)
             self._finish_handoff(handoff, delivered=False)
@@ -439,34 +436,36 @@ class TrainingStateService(Observable):
             if delivered:
                 self._finish_handoff(handoff, delivered=True)
 
+    def _pending_handoff_locked(self) -> _TerminalHandoff | None:
+        """Only the newest generation can still be awaiting delivery."""
+        latest = next(reversed(self._terminal_handoffs.values()), None)
+        return latest if latest and not latest.complete.is_set() else None
+
     def _reserve_terminal_handoff(self) -> _TerminalHandoff:
         with self._terminal_handoff_lock:
-            if self._active_terminal_handoff is not None:
+            if self._pending_handoff_locked() is not None:
                 raise RuntimeError(
                     "The previous training terminal handoff was not delivered"
                 )
-            self._terminal_handoff_sequence += 1
-            handoff = _TerminalHandoff(generation=self._terminal_handoff_sequence)
+            generation = next(reversed(self._terminal_handoffs), 0) + 1
+            handoff = _TerminalHandoff(generation=generation)
             self._terminal_handoffs[handoff.generation] = handoff
-            self._active_terminal_handoff = handoff
             # Keep the latest 32 completed generations for delayed synchronous readers.
             self._terminal_handoffs.pop(handoff.generation - 33, None)
             return handoff
 
-    def _finish_handoff(self, handoff: _TerminalHandoff, *, delivered: bool) -> None:
+    def _finish_handoff(
+        self,
+        handoff: _TerminalHandoff,
+        *,
+        delivered: bool,
+        start_rejected: bool = False,
+    ) -> None:
         with self._terminal_handoff_lock:
-            if self._active_terminal_handoff is handoff:
+            if self._pending_handoff_locked() is handoff:
                 handoff.delivered = delivered
-                self._active_terminal_handoff = None
+                handoff.start_rejected = start_rejected
                 handoff.complete.set()
-
-    def _retire_previous_monitor(self) -> None:
-        thread = self._monitor_thread
-        if thread is None or not thread.is_alive():
-            return
-        thread.join(timeout=1.0)
-        if thread.is_alive():
-            raise RuntimeError("The previous training monitor is still shutting down")
 
     def clear_history(self) -> None:
         if self.is_training():
@@ -482,7 +481,7 @@ class TrainingStateService(Observable):
 
     def publish_training_terminal(self, event: TrainingLifecycleEvent) -> object:
         with self._terminal_handoff_lock:
-            handoff = self._active_terminal_handoff
+            handoff = self._pending_handoff_locked()
         delivered = self.notify("training_terminal_published", event)
         if delivered and handoff is not None and handoff.run == event.outcome.run:
             self._finish_handoff(handoff, delivered=True)

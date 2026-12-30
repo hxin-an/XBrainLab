@@ -34,6 +34,7 @@ from scripts.dev.user_site_evidence.publication import (
     EvidencePublicationError,
     artifact_name,
     bounded_stages,
+    bounded_summary,
     publish_capture_manifest,
     registry_datasets,
 )
@@ -721,6 +722,57 @@ def _workflow_text(
     return choice_lines, details
 
 
+def _moabb_stage_sections(
+    record: dict[str, Any], details: dict[str, list[str]]
+) -> Iterator[str]:
+    """Keep each stage's observed evidence beside its planned settings."""
+    screenshots = _stage_screenshots(record)
+    for heading, key in CASE_STAGES:
+        stage = record["stages"][key]
+        files = stage["evidence_files"]
+        references = (
+            "Published files: " + _evidence_links(files)
+            if files
+            else "Published XBrainLab run evidence: None."
+        )
+        points = "\n".join(f"- {item}" for item in (*details[key], references))
+        sections = [
+            f"### {heading}",
+            f"**Status:** {str(stage['status']).capitalize()}.\n\n{points}",
+        ]
+        if key == "evaluation":
+            sections.append(_render_observed_metrics(record))
+        sections.extend(screenshots.get(key, []))
+        if key == "reproducibility_and_limitations":
+            sections.append(_render_limitations(record))
+        yield "\n\n".join(filter(None, sections))
+
+
+def _moabb_claims(record: dict[str, Any]) -> tuple[str, str, str, str]:
+    """The same publication status governs every claim on a case page."""
+    if record["publication_status"] == "bounded":
+        return (
+            "This page includes bounded observations from one identified automated "
+            "XBrainLab run. They apply only to the identity and limits below.",
+            f"- Status: observed in run {_code(record['identity']['run_id'])}.",
+            "Use the immutable files and bounded metrics below when reviewing this run. Start a "
+            "new run identity before changing any source, choice, preprocessing, model, or seed.",
+            "The values below describe one identified automated run. They do not prove "
+            "compatibility with another dataset, source revision, model, or environment.",
+        )
+    return (
+        "This guide defines inputs and review checks. It does not publish a "
+        "completed XBrainLab run, metric, or saliency result.",
+        "- Status: pending visual confirmation in an identified XBrainLab run.",
+        "After the import checkpoint matches, apply the settings one stage at a "
+        "time. The guide remains Unverified until a run ID, app revision, dataset "
+        "revision, and immutable evidence files are published together.",
+        "The source contract identifies intended inputs and choices, not a "
+        "completed XBrainLab run. Observed or Bounded status requires a complete "
+        "identity and immutable evidence files.",
+    )
+
+
 def _render_moabb_page(
     source: dict[str, Any], dataset: dict[str, Any], record: dict[str, Any]
 ) -> str:
@@ -730,8 +782,7 @@ def _render_moabb_page(
     import_contract = dataset["import"]
     choices = import_contract["choices"]
     evidence_identity = record["identity"]
-    source_contract = record["generated_from"]
-    source_digest = source_contract["source_sha256"]
+    source_digest = record["generated_from"]["source_sha256"]
     status = record["publication_status"]
     status_label = str(status).capitalize()
     source_manifest_link = "../assets/manifests/moabb-datasets-v1.json"
@@ -751,175 +802,94 @@ def _render_moabb_page(
     choice_lines, stage_details = _workflow_text(
         dataset, record, selected_files, event_labels
     )
-    screenshots = _stage_screenshots(record)
-    stage_sections = []
-    for heading, key in CASE_STAGES:
-        stage = record["stages"][key]
-        stage_status = stage["status"]
-        detail_lines = "\n".join(f"- {line}" for line in stage_details[key])
-        if stage["evidence_files"]:
-            detail_lines += "\n- Published files: " + _evidence_links(
-                stage["evidence_files"]
-            )
-        else:
-            detail_lines += "\n- Published XBrainLab run evidence: None."
-        supplements = []
-        if key == "evaluation":
-            supplements.append(_render_observed_metrics(record))
-        supplements.extend(screenshots.get(key, []))
-        if key == "reproducibility_and_limitations":
-            supplements.append(_render_limitations(record))
-        supplement = "\n\n".join(item for item in supplements if item)
-        supplement_block = f"\n\n{supplement}" if supplement else ""
-        stage_sections.append(
-            f"### {heading}\n\n"
-            f"**Status:** {str(stage_status).capitalize()}.\n\n{detail_lines}"
-            f"{supplement_block}\n"
-        )
+    summary, expected_status, next_step, boundary = _moabb_claims(record)
+    source_list = "\n".join(source_files)
+    choices_list = "\n".join(f"- {line}" for line in choice_lines)
+    stages = "\n\n".join(_moabb_stage_sections(record, stage_details))
+    journey = f"[{source['profile_id']}]({source_manifest_link})"
+    adapter = f"[version {release['version']} at {release['commit'][:12]}]({identity['moabb_adapter_url']})"
+    doi = identity["dataset_doi"]
+    return f"""---
+title: {metadata["title"]}
+case_id: {record["case_id"]}
+evidence_record: case-studies/manifests/{record["case_id"]}.yml
+publication_status: {status}
+generated_from: moabb-datasets-v1
+---
 
-    published = status == "bounded"
-    evidence_summary = (
-        "This page includes bounded observations from one identified automated "
-        "XBrainLab run. They apply only to the identity and limits below."
-        if published
-        else (
-            "This guide defines inputs and review checks. It does not publish a "
-            "completed XBrainLab run, metric, or saliency result."
-        )
-    )
-    expected_status = (
-        f"- Status: observed in run {_code(evidence_identity['run_id'])}."
-        if published
-        else "- Status: pending visual confirmation in an identified XBrainLab run."
-    )
-    next_step = (
-        "Use the immutable files and bounded metrics below when reviewing this run. Start a "
-        "new run identity before changing any source, choice, preprocessing, model, or seed."
-        if published
-        else (
-            "After the import checkpoint matches, apply the settings one stage at a "
-            "time. The guide remains Unverified until a run ID, app revision, dataset "
-            "revision, and immutable evidence files are published together."
-        )
-    )
-    claim_boundary = (
-        "The values below describe one identified automated run. They do not prove "
-        "compatibility with another dataset, source revision, model, or environment."
-        if published
-        else (
-            "The source contract identifies intended inputs and choices, not a "
-            "completed XBrainLab run. Observed or Bounded status requires a complete "
-            "identity and immutable evidence files."
-        )
-    )
+# {metadata["title"]}
 
-    return (
-        "\n".join(
-            [
-                "---",
-                f"title: {metadata['title']}",
-                f"case_id: {record['case_id']}",
-                f"evidence_record: case-studies/manifests/{record['case_id']}.yml",
-                f"publication_status: {status}",
-                "generated_from: moabb-datasets-v1",
-                "---",
-                "",
-                f"# {metadata['title']}",
-                "",
-                "| | This guide uses |",
-                "| --- | --- |",
-                f"| Paradigm | {dataset['paradigm']} |",
-                f"| Scope | {_selection_scope(dataset)} |",
-                f"| Source format | {dataset['source_format']} |",
-                f"| Published run | {status_label} |",
-                "",
-                evidence_summary,
-                "",
-                "## Run this dataset",
-                "",
-                "Continue only while the selected files, labels, and visible checks match "
-                "this page.",
-                "",
-                "### Source and version",
-                "",
-                f"- Dataset: [{identity['title']}]({identity['repository_url']}).",
-                f"- Dataset DOI: [doi:{identity['dataset_doi']}](https://doi.org/{identity['dataset_doi']}).",
-                f"- Repository and license: {identity['repository']}, {_code(identity['license'])}.",
-                (
-                    f"- MOABB adapter: [version {release['version']} at "
-                    f"{release['commit'][:12]}]({identity['moabb_adapter_url']}); "
-                    f"[dataset reference]({identity['moabb_docs_url']})."
-                ),
-                (
-                    f"- Site source contract: [{source['profile_id']}]({source_manifest_link}), "
-                    f"SHA-256 {_code(source_digest)}."
-                ),
-                "",
-                *source_files,
-                "",
-                "### App action",
-                "",
-                "1. Obtain only the files listed above and verify every checksum before opening the app.",
-                "2. Open **Dataset** in XBrainLab.",
-                (
-                    f"3. Use **Import {import_contract['source_hint']}** and select "
-                    f"{_code(import_contract['entrypoint'])}."
-                ),
-                "4. Keep the import review open until the selected files and labels match this page.",
-                "",
-                "### Choices",
-                "",
-                f"- Use {_code(choices['label_carrier'])} as the label carrier.",
-                *[f"- {line}" for line in choice_lines],
-                "",
-                "### Expected checkpoint",
-                "",
-                f"- Selected EEG files: {selected_files}.",
-                f"- Resolved labels: {event_labels}.",
-                expected_status,
-                "",
-                "### Stop condition",
-                "",
-                "Stop before preprocessing if a checksum differs, the selected file set changes, "
-                "a run-specific label maps differently, or the app does not expose the stated choice. "
-                "Do not substitute values or interpret later output as evidence for this route.",
-                "",
-                "### Next step",
-                "",
-                next_step,
-                "",
-                "## Evidence identity",
-                "",
-                '??? info "Evidence record"',
-                f"    - **Status:** {status_label}",
-                (
-                    f"    - **Source journey:** "
-                    f"[{source['profile_id']}]({source_manifest_link})"
-                ),
-                f"    - **Source contract SHA-256:** {_code(source_digest)}",
-                (
-                    f"    - **MOABB release:** {_code(release['version'])} at "
-                    f"{_code(release['commit'])}"
-                ),
-                f"    - **Manifest ID:** {_evidence_value(evidence_identity['manifest_id'])}",
-                f"    - **App revision:** {_evidence_value(evidence_identity['app_revision'])}",
-                f"    - **Run ID:** {_evidence_value(evidence_identity['run_id'])}",
-                f"    - **Dataset revision:** {_evidence_value(evidence_identity['dataset_revision'])}",
-                (
-                    f"    - **Evidence files:** "
-                    f"{_evidence_links(evidence_identity['evidence_files'])}"
-                ),
-                "",
-                '!!! warning "Claim boundary"',
-                f"    {claim_boundary}",
-                "",
-                "## Evidence and limits",
-                "",
-                *stage_sections,
-                "",
-            ]
-        )
-    ).rstrip() + "\n"
+| | This guide uses |
+| --- | --- |
+| Paradigm | {dataset["paradigm"]} |
+| Scope | {_selection_scope(dataset)} |
+| Source format | {dataset["source_format"]} |
+| Published run | {status_label} |
+
+{summary}
+
+## Run this dataset
+
+Continue only while the selected files, labels, and visible checks match this page.
+
+### Source and version
+
+- Dataset: [{identity["title"]}]({identity["repository_url"]}).
+- Dataset DOI: [doi:{doi}](https://doi.org/{doi}).
+- Repository and license: {identity["repository"]}, {_code(identity["license"])}.
+- MOABB adapter: {adapter}; [dataset reference]({identity["moabb_docs_url"]}).
+- Site source contract: {journey}, SHA-256 {_code(source_digest)}.
+
+{source_list}
+
+### App action
+
+1. Obtain only the files listed above and verify every checksum before opening the app.
+2. Open **Dataset** in XBrainLab.
+3. Use **Import {import_contract["source_hint"]}** and select {_code(import_contract["entrypoint"])}.
+4. Keep the import review open until the selected files and labels match this page.
+
+### Choices
+
+- Use {_code(choices["label_carrier"])} as the label carrier.
+{choices_list}
+
+### Expected checkpoint
+
+- Selected EEG files: {selected_files}.
+- Resolved labels: {event_labels}.
+{expected_status}
+
+### Stop condition
+
+Stop before preprocessing if a checksum differs, the selected file set changes, \
+a run-specific label maps differently, or the app does not expose the stated choice. \
+Do not substitute values or interpret later output as evidence for this route.
+
+### Next step
+
+{next_step}
+
+## Evidence identity
+
+??? info "Evidence record"
+    - **Status:** {status_label}
+    - **Source journey:** {journey}
+    - **Source contract SHA-256:** {_code(source_digest)}
+    - **MOABB release:** {_code(release["version"])} at {_code(release["commit"])}
+    - **Manifest ID:** {_evidence_value(evidence_identity["manifest_id"])}
+    - **App revision:** {_evidence_value(evidence_identity["app_revision"])}
+    - **Run ID:** {_evidence_value(evidence_identity["run_id"])}
+    - **Dataset revision:** {_evidence_value(evidence_identity["dataset_revision"])}
+    - **Evidence files:** {_evidence_links(evidence_identity["evidence_files"])}
+
+!!! warning "Claim boundary"
+    {boundary}
+
+## Evidence and limits
+
+{stages}
+"""
 
 
 def _generator_identity(
@@ -1061,26 +1031,7 @@ def _check_moabb_publication_record(
     except (ValueError, OSError, RuntimeError) as exc:
         failures.append(f"{relative} {exc}")
         return
-    expected_summary = {
-        "saliency_methods": observations.get("saliency_methods"),
-        "source_evidence": {
-            "capture_manifest_sha256": manifest_sha,
-            "execution_sha256": publication.get("execution_sha256"),
-        },
-        "publication_status": "bounded",
-        "manifest_id": identity.get("manifest_id"),
-        "run_id": identity.get("run_id"),
-        "registry_sha256": source_digest,
-        "dataset_id": dataset_id,
-        "dataset_revision": identity.get("dataset_revision"),
-        "successful_through": "saliency",
-        "observed_metrics": observations.get("metrics"),
-        "limitations": observations.get("limitations"),
-        "application": {
-            "commit_sha": identity.get("app_revision"),
-            "source_digest": publication.get("application_source_digest"),
-        },
-    }
+    expected_summary = bounded_summary(dataset_id, identity, publication, observations)
     for field, expected in expected_summary.items():
         if summary.get(field) != expected:
             failures.append(f"{relative} bounded metrics disagree on {field}")

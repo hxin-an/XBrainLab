@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from collections.abc import Callable
@@ -17,6 +16,7 @@ from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import QApplication, QWidget
 
+from scripts.dev.evidence_io import file_sha256
 from scripts.validation.capture_config import isolated_capture_config
 from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_BLOCKED_REQUEST,
@@ -32,6 +32,7 @@ from scripts.validation.human_like_walkthrough.contract import (
     ASSISTANT_REQUIRED_FULL_WINDOW_SCREENSHOTS,
     ASSISTANT_STANDARD_DOCK_WIDTH,
     ASSISTANT_SUCCESS_REQUEST,
+    NARROW_VIEWPORT,
 )
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
@@ -64,7 +65,7 @@ from XBrainLab.ui.chat.action_card import AssistantConfirmationCard
 from XBrainLab.ui.dialogs.model_settings_dialog import ModelSettingsDialog
 
 # MainWindow.MINIMUM_SIZE is the narrowest supported product surface.
-NARROW_WINDOW_SIZE = QSize(760, 520)
+NARROW_WINDOW_SIZE = QSize(*NARROW_VIEWPORT)
 
 
 def command_summary(result: CommandResult) -> dict[str, Any]:
@@ -114,7 +115,7 @@ class AssistantSettingsIsolation:
 def _file_digest(path: Path) -> str:
     if not path.exists():
         return "<missing>"
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return file_sha256(path)
 
 
 def _runtime_sequence_since_failure(

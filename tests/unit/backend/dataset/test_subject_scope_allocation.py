@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
+from tests.unit.backend.dataset.allocation_fixtures import allocation_epochs
 from XBrainLab.backend.dataset.dataset import Dataset
-from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.splitting.allocation import DatasetGenerator
 from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import (
@@ -17,21 +17,15 @@ from XBrainLab.backend.splitting.options import (
 
 def scoped_epochs(subject_count=5, session_count=4, trials_per_session=10):
     count = subject_count * session_count * trials_per_session
-    result = Epochs([])
-    result.data = np.zeros((count, 1, 8), dtype=np.float32)
-    result.subject = np.repeat(
-        np.arange(subject_count), session_count * trials_per_session
+    return allocation_epochs(
+        np.arange(count) % 2,
+        sessions=np.tile(
+            np.repeat(np.arange(session_count), trials_per_session), subject_count
+        ),
+        subjects=np.repeat(
+            np.arange(subject_count), session_count * trials_per_session
+        ),
     )
-    result.session = np.tile(
-        np.repeat(np.arange(session_count), trials_per_session), subject_count
-    )
-    result.label = np.arange(count) % 2
-    result.idx = np.arange(count)
-    result.trial_group = np.arange(count)
-    result.subject_map = {index: f"S{index + 1:02d}" for index in range(subject_count)}
-    result.session_map = {index: f"session-{index}" for index in range(session_count)}
-    result.label_map = {0: "A", 1: "B"}
-    return result
 
 
 def config(
@@ -68,6 +62,22 @@ def test_full_holdout_applies_requested_counts_to_every_subject(
         assert set(epochs.label[scope & dataset.train_mask]) == {0, 1}
 
 
+def _assert_fold_unions(epochs, args, folds):
+    full = DatasetGenerator(epochs, config(**args)).generate()
+    individual = DatasetGenerator(
+        epochs, config(**args, train_type=TrainingType.IND)
+    ).generate()
+    assert len(full) == folds
+    assert len(individual) == folds * len(epochs.subject_map)
+    for fold, dataset in enumerate(full):
+        for partition in ("train_mask", "val_mask", "test_mask"):
+            masks = [getattr(item, partition) for item in individual[fold::folds]]
+            np.testing.assert_array_equal(
+                getattr(dataset, partition), np.logical_or.reduce(masks)
+            )
+    return full, individual
+
+
 @pytest.mark.parametrize("cv", [False, True])
 @pytest.mark.parametrize("split_type", [SplitByType.TRIAL, SplitByType.SESSION])
 def test_full_masks_are_foldwise_union_of_individual_masks(cv, split_type):
@@ -79,20 +89,7 @@ def test_full_masks_are_foldwise_union_of_individual_masks(cv, split_type):
         "validation": DataSplitter(ValSplitByType.TRIAL, "0.2", SplitUnit.RATIO),
         "cv": cv,
     }
-    full = DatasetGenerator(epochs, config(**args)).generate()
-    individual = DatasetGenerator(
-        epochs, config(**args, train_type=TrainingType.IND)
-    ).generate()
-    folds = 3 if cv else 1
-    for fold in range(folds):
-        for partition in ("train_mask", "val_mask", "test_mask"):
-            union = np.logical_or.reduce(
-                [
-                    getattr(individual[subject * folds + fold], partition)
-                    for subject in range(5)
-                ]
-            )
-            assert np.array_equal(getattr(full[fold], partition), union)
+    _assert_fold_unions(epochs, args, 3 if cv else 1)
 
 
 def test_finer_validation_ratio_uses_remaining_scope_of_each_subject():
@@ -240,7 +237,8 @@ def test_validation_class_proportions_follow_the_configured_scope(
             label
             for count_a, count_b in session_counts
             for label in [0] * count_a + [1] * count_b
-        ]
+        ],
+        dtype=np.int64,
     )
     specification = config(
         SplitByType.SESSION,
@@ -284,12 +282,7 @@ def test_unequal_subject_group_counts_keep_exact_cv_coverage_and_fold_unions(
         ),
         "cv": True,
     }
-    full = DatasetGenerator(epochs, config(**args)).generate()
-    individual = DatasetGenerator(
-        epochs, config(**args, train_type=TrainingType.IND)
-    ).generate()
-    assert len(full) == 3
-    assert len(individual) == 9
+    full, individual = _assert_fold_unions(epochs, args, 3)
     assert np.all(np.sum([dataset.test_mask for dataset in full], axis=0) == 1)
     values = epochs.trial_group if split_type is SplitByType.TRIAL else epochs.session
     for subject, count in enumerate(group_counts):
@@ -313,16 +306,6 @@ def test_unequal_subject_group_counts_keep_exact_cv_coverage_and_fold_unions(
             + full[fold].test_mask
             == 1
         )
-        for partition in ("train_mask", "val_mask", "test_mask"):
-            assert np.array_equal(
-                getattr(full[fold], partition),
-                np.logical_or.reduce(
-                    [
-                        getattr(individual[subject * 3 + fold], partition)
-                        for subject in range(3)
-                    ]
-                ),
-            )
 
 
 def _uneven_group_epochs(class_counts, split_type, *, extra_training_class=False):
@@ -339,17 +322,13 @@ def _uneven_group_epochs(class_counts, split_type, *, extra_training_class=False
         for label, count in enumerate(group)
         for _ in range(count)
     ]
-    epochs = scoped_epochs(1, 1, len(labels))
-    epochs.label = np.asarray(labels)
-    epochs.label_map = {label: f"class-{label}" for label in set(labels)}
     groups = np.repeat(np.arange(len(counts)), [sum(group) for group in counts])
-    epochs.trial_group = groups.copy()
-    if split_type is SplitByType.SESSION:
-        epochs.session = groups.copy()
-        epochs.session_map = {index: f"session-{index}" for index in range(len(counts))}
-    elif split_type is SplitByType.SUBJECT:
-        epochs.subject = groups.copy()
-        epochs.subject_map = {index: f"subject-{index}" for index in range(len(counts))}
+    epochs = allocation_epochs(
+        labels,
+        groups,
+        sessions=groups.copy() if split_type is SplitByType.SESSION else None,
+        subjects=groups.copy() if split_type is SplitByType.SUBJECT else None,
+    )
     epochs.epoch_window_provenance = tuple(
         EpochWindowProvenance(
             "content-sha256:" + "a" * 64,
@@ -513,14 +492,14 @@ def test_cancellation_during_paired_repair_rolls_back(monkeypatch):
     original_validation = generator._validation_mask
     repair_reached = False
 
-    def cancel_before_repaired_validation(scope, test_mask):
+    def cancel_before_repaired_validation(scope, test_mask, *args):
         nonlocal repair_reached
         # Every failed greedy attempt consumes group 5. Returning it to the
         # remainder is the first observable repair that can support Train.
         if 5 not in set(epochs.trial_group[test_mask]):
             repair_reached = True
             generator.set_interrupt()
-        return original_validation(scope, test_mask)
+        return original_validation(scope, test_mask, *args)
 
     monkeypatch.setattr(
         generator, "_validation_mask", cancel_before_repaired_validation
@@ -566,13 +545,13 @@ def test_impossible_train_class_capacity_does_not_repeat_validation_search(
     # A provably impossible class capacity must not multiply that work again.
     ordinary_attempts = 32
 
-    def count_validation_attempts(scope, test_mask):
+    def count_validation_attempts(scope, test_mask, *args):
         nonlocal validation_attempts
         validation_attempts += 1
         assert validation_attempts <= ordinary_attempts, (
             "Provably insufficient Train class capacity repeated Validation search"
         )
-        return original_validation(scope, test_mask)
+        return original_validation(scope, test_mask, *args)
 
     monkeypatch.setattr(generator, "_validation_mask", count_validation_attempts)
     with pytest.raises(ValueError, match="requested group counts"):

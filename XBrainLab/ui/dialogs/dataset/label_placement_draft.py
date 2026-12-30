@@ -10,7 +10,9 @@ from XBrainLab.backend.load_data.choices import (
     carrier_targets,
     target_event_codes,
 )
-from XBrainLab.backend.load_data.pairing import reviewed_target_paths
+from XBrainLab.backend.load_data.pairing import resolve_label_file_pairing
+from XBrainLab.backend.load_data.path_identity import bind_file_choices
+from XBrainLab.ui.dialogs.dataset.wizard_state import LabelSourceState
 
 _REVIEW_FIELDS = CARRIER_CHOICE_FIELDS | {
     "target_event_codes": "selected_target_event_codes",
@@ -24,34 +26,15 @@ class CarrierPlacementDraft:
 
     original: dict[str, Any]
     reviewed: dict[str, Any]
-    suggested_target: str
-    target: str
+    initial_targets: tuple[str, ...]
+    targets: tuple[str, ...]
 
-    @classmethod
-    def from_review(
-        cls,
-        original: dict[str, Any],
-        saved: dict[str, Any],
-        suggested_target: str,
-        recording_keys: dict[str, str],
-    ) -> CarrierPlacementDraft:
-        reviewed = dict(original)
-        for key, field in _REVIEW_FIELDS.items():
-            if key in saved:
-                reviewed[field] = saved[key]
-        target = str(reviewed.get("selected_target_file") or suggested_target).strip()
-        if target:
-            if target in recording_keys:
-                target = recording_keys[target]
-            elif target != suggested_target:
-                resolved = reviewed_target_paths([target], list(recording_keys))
-                # An excluded target requires an explicit reassignment.
-                target = (
-                    recording_keys[resolved[target]] if target in resolved else target
-                )
-        draft = cls(original, reviewed, suggested_target, target)
-        draft.overlay_value_decisions(saved.get("value_decisions"))
-        return draft
+    def target_edits(self) -> dict[str, Any]:
+        if not self.targets or self.targets == self.initial_targets:
+            return {}
+        if len(self.targets) == 1:
+            return {"target_file": self.targets[0]}
+        return {"target_files": list(self.targets)}
 
     def overlay_value_decisions(self, edits: Any) -> None:
         evidence = self.reviewed.get("value_decisions")
@@ -116,18 +99,15 @@ class CarrierPlacementDraft:
         )
 
     def _original_value(self, key: str) -> str:
-        if key == "target_file":
-            return self.suggested_target
         return str(self.original.get(CARRIER_CHOICE_FIELDS[key]) or "").strip()
 
     def edited_choices(
         self,
         rule: dict[str, str],
         *,
-        placement: str,
-        duration_field: str,
-        time_model: str,
-        target_codes: list[str],
+        displayed_anchor: str,
+        selection: list[str] | None,
+        defaults: list[str],
         decisions: dict[str, Any] | None,
     ) -> dict[str, Any]:
         current = {
@@ -136,26 +116,28 @@ class CarrierPlacementDraft:
         }
         current["role"] = current["role"] or "external labels"
         current.update(rule)
-        current.update(
-            target_file=self.target,
-            placement_method=placement,
-            duration_field=duration_field,
-        )
-        if target_codes and current["anchor"] not in target_codes:
-            current["anchor"] = target_codes[0]
+        placement = rule["placement_method"]
+        target_codes = []
+        fallback = self._original_value("time_model") or "trial_order"
+        if placement == "eeg_event":
+            time_model = fallback
+            target_codes = self.event_targets(selection, defaults)
+            if target_codes and current["anchor"] not in target_codes:
+                current["anchor"] = target_codes[0]
+        else:
+            time_model = rule.get("time_model") or self.anchor_time_model(
+                displayed_anchor, self.original, fallback=fallback
+            )
+        if placement == "time_field":
+            current["time_model"] = time_model
         changed: dict[str, Any] = {
             key: value
             for key, value in current.items()
             if value and value != self._original_value(key)
         }
+        changed.update(self.target_edits())
         if decisions:
             changed["value_decisions"] = decisions
-        if (
-            placement == "time_field"
-            and time_model
-            and time_model != self._original_value("time_model")
-        ):
-            changed["time_model"] = time_model
         if target_codes and (
             changed
             or target_codes
@@ -168,6 +150,64 @@ class CarrierPlacementDraft:
             if time_model:
                 changed["time_model"] = time_model
             for key, value in current.items():
-                if key != "target_file" and value:
+                if value:
                     changed.setdefault(key, value)
         return changed
+
+
+def _carrier_key(carrier: dict[str, Any]) -> str:
+    return str(carrier.get("path") or carrier.get("name") or "").strip()
+
+
+def _review_with_edits(
+    original: dict[str, Any], saved: dict[str, Any]
+) -> dict[str, Any]:
+    """Apply pending edits before pairing, including edits from a cancelled preview."""
+    reviewed = dict(original)
+    if "target_file" in saved or "target_files" in saved:
+        reviewed.pop("selected_target_file", None)
+        reviewed.pop("selected_target_files", None)
+    for key, field in _REVIEW_FIELDS.items():
+        if key in saved:
+            reviewed[field] = saved[key]
+    return reviewed
+
+
+def reviewed_placements(
+    sources: LabelSourceState,
+    recordings: dict[str, str],
+    saved: Any,
+    previous: dict[str, CarrierPlacementDraft],
+    edits: dict[str, Any],
+) -> dict[str, CarrierPlacementDraft]:
+    """Preserve mounted edits and bind saved choices only for newly visible carriers."""
+    # Keep excluded carriers in the scope for ambiguous basename resolution.
+    saved = bind_file_choices(
+        {k: v for k, v in saved.items() if isinstance(v, dict)}
+        if isinstance(saved, dict)
+        else {},
+        (_carrier_key(row) for row in sources.all_carriers),
+    )
+    carriers = {
+        key: row for row in sources.visible_carriers() if (key := _carrier_key(row))
+    }
+    reviewed = {
+        key: _review_with_edits(row, saved.get(key, {}))
+        for key, row in carriers.items()
+    }
+    pairing = resolve_label_file_pairing(list(reviewed.values()), list(recordings))
+    assignments: dict[str, list[str]] = {}
+    for eeg, path in pairing.file_mapping.items():
+        assignments.setdefault(path, []).append(recordings[eeg])
+
+    result: dict[str, CarrierPlacementDraft] = {}
+    for key, carrier in carriers.items():
+        if key in previous:
+            draft = previous[key]
+            draft.overlay_value_decisions(edits.get(key))
+        else:
+            targets = tuple(assignments.get(key, ()))
+            draft = CarrierPlacementDraft(carrier, reviewed[key], targets, targets)
+            draft.overlay_value_decisions(saved.get(key, {}).get("value_decisions"))
+        result[key] = draft
+    return result

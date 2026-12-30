@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import MagicMock
-
 import pytest
 from PIL import Image
 
@@ -26,22 +23,14 @@ from scripts.validation.run_native_platform_product_smoke import (
 
 @pytest.mark.parametrize("failure_phase", ["prepare", "first_frame", "stable_frame"])
 def test_capture_callback_failure_closes_real_service(
-    qapp, qtbot, tmp_path, monkeypatch, failure_phase
+    qapp, qtbot, tmp_path, monkeypatch, failure_phase, observe_services
 ):
     from PyQt6.QtCore import QTimer
 
     from scripts.validation import capture_ui_baseline as capture
     from XBrainLab.backend.application import runtime
 
-    services = []
-    original_get_service = runtime.get_application_service
-
-    def observe_service(study):
-        service = original_get_service(study)
-        services.append(service)
-        return service
-
-    monkeypatch.setattr(runtime, "get_application_service", observe_service)
+    services = observe_services(runtime)
     calls = []
 
     def frame(_window, _path, **_kwargs):
@@ -78,8 +67,6 @@ def test_capture_callback_failure_closes_real_service(
             ]:
                 widget.close()
                 widget.deleteLater()
-        for service in services:
-            service.close()
         qapp.setQuitOnLastWindowClosed(previous_quit_policy)
 
 
@@ -96,36 +83,30 @@ def test_default_baseline_covers_both_filter_section_states():
     } <= set(DPI_APP_POLISH_SURFACES)
 
 
-def test_is_nearly_black_detects_empty_image(tmp_path):
-    image_path = tmp_path / "black.png"
-    Image.new("RGB", (20, 20), (0, 0, 0)).save(image_path)
-
-    assert is_nearly_black(image_path) is True
-
-
-def test_is_nearly_black_detects_visible_content(tmp_path):
-    image_path = tmp_path / "visible.png"
-    Image.new("RGB", (20, 20), (255, 255, 255)).save(image_path)
-
-    assert is_nearly_black(image_path) is False
+@pytest.mark.parametrize(("gray", "empty"), [(0, True), (255, False)])
+def test_is_nearly_black(tmp_path, gray, empty):
+    image_path = tmp_path / "frame.png"
+    Image.new("RGB", (20, 20), (gray,) * 3).save(image_path)
+    assert is_nearly_black(image_path) is empty
 
 
-def test_consecutive_frame_gate_accepts_settled_frames(tmp_path):
+@pytest.mark.parametrize(("before", "after", "code"), [(32, 32, 0), (0, 220, 5)])
+def test_consecutive_frame_gate(tmp_path, before, after, code):
     first = tmp_path / "first.png"
     second = tmp_path / "second.png"
-    Image.new("RGB", (100, 100), (32, 32, 32)).save(first)
-    Image.new("RGB", (100, 100), (32, 32, 32)).save(second)
+    for path, gray in ((first, before), (second, after)):
+        Image.new("RGB", (100, 100), (gray,) * 3).save(path)
+    assert _validate_consecutive_frames(first, second) == code
 
-    assert _validate_consecutive_frames(first, second) == 0
 
-
-def test_consecutive_frame_gate_rejects_partial_repaint(tmp_path):
-    first = tmp_path / "first.png"
-    second = tmp_path / "second.png"
-    Image.new("RGB", (100, 100), (0, 0, 0)).save(first)
-    Image.new("RGB", (100, 100), (220, 220, 220)).save(second)
-
-    assert _validate_consecutive_frames(first, second) == 5
+def _shutdown_snapshot(workers=0):
+    return {
+        "application_closed": True,
+        "pre_close_application_idle": True,
+        "pre_close_remaining_workers": workers,
+        "pre_close_remaining_subprocesses": 0,
+        "close_attempt_id": "ui-baseline-close-attempt",
+    }
 
 
 def _measure(candidate_dir, reference_dir, source_identity):
@@ -140,13 +121,7 @@ def _measure(candidate_dir, reference_dir, source_identity):
             "ok": True,
             "timed_out": False,
             "window_visible": False,
-            "snapshot": {
-                "application_closed": True,
-                "pre_close_application_idle": True,
-                "pre_close_remaining_workers": 0,
-                "pre_close_remaining_subprocesses": 0,
-                "close_attempt_id": "ui-baseline-close-attempt",
-            },
+            "snapshot": _shutdown_snapshot(),
         },
     )
 
@@ -171,6 +146,22 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
             current_source_identity=source_identity,
         )
 
+    with monkeypatch.context() as patch:
+
+        def unexpected_comparison(*args):
+            pytest.fail("Fresh publication repeated the pixel comparison")
+
+        patch.setattr(baseline, "_compare_rgb", unexpected_comparison)
+        assert baseline._validate_baseline_record(
+            payload,
+            output_dir=candidate_dir,
+            reference_dir=reference_dir,
+            current_source_identity=source_identity,
+        ) == (True, "")
+        patch.setitem(payload["screenshots"][EXPECTED_UI_ARTIFACTS[0]], "exists", 1)
+        ok, reason = verify(payload)
+        assert not ok and "screenshots changed" in reason
+
     ok, reason = verify(payload)
     assert ok, reason
     assert payload["passed"] is True
@@ -188,9 +179,13 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
 
     comparisons = payload["comparisons"]
     assert isinstance(comparisons, dict)
-    for metric in ("mean_diff", "changed_ratio"):
+    for metric, damage in (
+        ("mean_diff", 0.5),
+        ("changed_ratio", 0.5),
+        ("mean_diff", False),
+    ):
         with monkeypatch.context() as patch:
-            patch.setitem(comparisons[EXPECTED_UI_ARTIFACTS[0]], metric, 0.5)
+            patch.setitem(comparisons[EXPECTED_UI_ARTIFACTS[0]], metric, damage)
             ok, reason = verify(payload)
             assert not ok and "comparison" in reason, metric
 
@@ -203,66 +198,48 @@ def test_baseline_evidence_binds_candidate_references_and_source(tmp_path, monke
 
 
 def test_shutdown_snapshot_requires_owned_work_to_be_idle():
-    assert shutdown_snapshot_is_clean(
-        {
-            "application_closed": True,
-            "pre_close_application_idle": True,
-            "pre_close_remaining_workers": 0,
-            "pre_close_remaining_subprocesses": 0,
-            "close_attempt_id": "ui-baseline-close-attempt",
-        }
-    )
-    assert not shutdown_snapshot_is_clean(
-        {
-            "application_closed": True,
-            "pre_close_application_idle": True,
-            "pre_close_remaining_workers": 1,
-            "pre_close_remaining_subprocesses": 0,
-            "close_attempt_id": "ui-baseline-close-attempt",
-        }
-    )
+    assert shutdown_snapshot_is_clean(_shutdown_snapshot())
+    assert not shutdown_snapshot_is_clean(_shutdown_snapshot(workers=1))
 
 
-def _ready_switch_page(index, *, on_ready):
-    on_ready(SimpleNamespace(index=index))
-    return True
+@pytest.mark.parametrize(("target", "index"), [(4, 4), (AI_DOCK_STEP, 0)])
+def test_prepare_capture_step_opens_real_panel_once(
+    test_app, monkeypatch, target, index
+):
+    calls = []
+    switch = test_app.switch_page
 
+    def activate(page, *, on_ready):
+        assert callable(on_ready)
+        calls.append(page)
+        return switch(page, on_ready=on_ready)
 
-def test_prepare_capture_step_switches_panel(qapp):
-    del qapp
-    window = MagicMock()
-    window.switch_page.side_effect = _ready_switch_page
+    monkeypatch.setattr(test_app, "switch_page", activate)
+    if target == AI_DOCK_STEP:
+        test_app.init_agent()
+        manager = test_app.agent_manager
+        dock = manager.chat_dock
+        assert not dock.isVisible()
+        show, update = dock.show, manager.update_ai_btn_state
 
-    _prepare_capture_step(window, 4)
+        def reveal():
+            calls.append("show")
+            show()
 
-    window.switch_page.assert_called_once()
-    assert window.switch_page.call_args.args == (4,)
-    assert callable(window.switch_page.call_args.kwargs["on_ready"])
+        def reflect(visible):
+            calls.append(("update", visible))
+            update(visible)
 
-
-def test_prepare_capture_step_opens_ai_dock_on_dataset_page(qapp):
-    del qapp
-    chat_dock = MagicMock()
-    agent_manager = SimpleNamespace(
-        agent_initialized=False,
-        chat_dock=chat_dock,
-        update_ai_btn_state=MagicMock(),
-    )
-    switch_page = MagicMock(side_effect=_ready_switch_page)
-    window = SimpleNamespace(
-        switch_page=switch_page,
-        agent_manager=agent_manager,
-        ai_btn=object(),  # Only the manager may update this button.
-    )
-
-    _prepare_capture_step(window, AI_DOCK_STEP)
-
-    switch_page.assert_called_once()
-    assert switch_page.call_args.args == (0,)
-    assert callable(switch_page.call_args.kwargs["on_ready"])
-    assert window.agent_manager.agent_initialized is False
-    chat_dock.show.assert_called_once_with()
-    window.agent_manager.update_ai_btn_state.assert_called_once_with(True)
+        monkeypatch.setattr(dock, "show", reveal)
+        monkeypatch.setattr(manager, "update_ai_btn_state", reflect)
+    _prepare_capture_step(test_app, target)
+    assert test_app.stack.currentIndex() == index
+    if target == AI_DOCK_STEP:
+        assert calls == [0, "show", ("update", True)]
+        assert not manager.agent_initialized
+        assert dock.isVisible() and test_app.ai_btn.isChecked()
+    else:
+        assert calls == [index]
 
 
 @pytest.mark.parametrize(

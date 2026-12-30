@@ -24,6 +24,7 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.llm.core.model_catalog import (
+    cache_io_path,
     format_bytes,
     inspect_model_download_consumption,
     model_cache_candidates,
@@ -208,7 +209,7 @@ def run_download_task(repo_id, cache_dir, result_queue: _DownloadMessages):
         # This BLOCKS until done.
         model_path = snapshot_download(
             repo_id=repo_id,
-            cache_dir=cache_dir,
+            cache_dir=str(cache_io_path(cache_dir)),
             revision=spec.revision,
             allow_patterns=spec.allow_patterns,
         )
@@ -274,11 +275,9 @@ class DownloadWorker(QObject):
         self._is_cancelled = False
         self._process: BaseProcess | None = None
         self._queue: ProcessQueue[tuple[str, Any]] | None = None
-        self._cleanup_attempts = 0
         self._cleanup_snapshot = ProcessCleanupSnapshot(ProcessCleanupPhase.IDLE)
         self._child_start_confirmed = False
-        self._pending_terminal_kind: str | None = None
-        self._pending_terminal_payload = ""
+        self._pending_terminal: tuple[ModelDownloadStatus, str] | None = None
         self._terminal_emitted = False
         self._next_consumption_check_at = 0.0
         self._last_consumption_bytes: int | None = None
@@ -321,7 +320,7 @@ class DownloadWorker(QObject):
                 self._finish_or_defer_terminal()
                 return
 
-            while self._pending_terminal_kind is None:
+            while self._pending_terminal is None:
                 if self._is_cancelled:
                     self._record_pending_failure("Cancelled by user")
                     break
@@ -355,36 +354,22 @@ class DownloadWorker(QObject):
 
         self._finish_or_defer_terminal()
 
-    def _check_queue(self):
-        """Reads and processes messages from the download queue.
-
-        Returns:
-            ``True`` if the download finished or failed (terminal state),
-            ``False`` if only progress updates were received.
-
-        """
-        try:
-            # Get all available messages
-            while True:
-                if self._queue is None:
-                    break
+    def _check_queue(self) -> bool:
+        """Drain progress until the first terminal message or an empty queue."""
+        while self._queue is not None:
+            try:
                 msg_type, data = self._queue.get_nowait()
-
-                if msg_type == "progress":
-                    pct, msg = data
-                    self._publish_progress(int(pct), str(msg))
-
-                elif msg_type == "finished":
-                    self._record_pending_success(str(data))
-                    return True
-
-                elif msg_type == "error":
-                    self._record_pending_failure(str(data))
-                    return True
-
-        except queue.Empty:
-            pass
-
+            except queue.Empty:
+                break
+            if msg_type == "progress":
+                pct, msg = data
+                self._publish_progress(int(pct), str(msg))
+            elif msg_type == "finished":
+                self._record_pending_success(str(data))
+                return True
+            elif msg_type == "error":
+                self._record_pending_failure(str(data))
+                return True
         return False
 
     def _check_consumption_if_due(self, *, now: float | None = None) -> bool:
@@ -457,14 +442,12 @@ class DownloadWorker(QObject):
         return time.monotonic() - self._started_at >= self._deadline_seconds
 
     def _record_pending_success(self, path: str) -> None:
-        if self._pending_terminal_kind is None:
-            self._pending_terminal_kind = "finished"
-            self._pending_terminal_payload = path
+        if self._pending_terminal is None:
+            self._pending_terminal = (ModelDownloadStatus.SUCCEEDED, path)
 
     def _record_pending_failure(self, error: str) -> None:
-        if self._pending_terminal_kind is None:
-            self._pending_terminal_kind = "failed"
-            self._pending_terminal_payload = str(error)
+        if self._pending_terminal is None:
+            self._pending_terminal = (ModelDownloadStatus.FAILED, error)
 
     @staticmethod
     def _safe_exit_code(process: BaseProcess) -> object:
@@ -500,14 +483,13 @@ class DownloadWorker(QObject):
         if self._terminal_emitted:
             return
         self._terminal_emitted = True
-        kind = self._pending_terminal_kind or "failed"
-        payload = self._pending_terminal_payload or (
-            "Download worker stopped without a terminal result."
+        status, payload = self._pending_terminal or (ModelDownloadStatus.FAILED, "")
+        signal = (
+            self.download_finished
+            if status is ModelDownloadStatus.SUCCEEDED
+            else self.download_failed
         )
-        if kind == "finished":
-            self.download_finished.emit(payload)
-        else:
-            self.download_failed.emit(payload)
+        signal.emit(payload or "Download worker stopped without a terminal result.")
 
     def retry_cleanup(self) -> None:
         """Run one bounded recovery cycle in the worker QThread."""
@@ -521,26 +503,22 @@ class DownloadWorker(QObject):
         if not process:
             return True
 
-        self._begin_cleanup_attempt()
+        self._publish_cleanup_state(
+            ProcessCleanupPhase.CLEANING,
+            "Stopping model download subprocess.",
+        )
         alive = self._query_process_alive(process, operation="is_alive")
         if alive is None:
             return False
 
         if not alive:
-            if not self._child_start_confirmed:
-                return self._close_process_handle(process)
-            if not self._join_process(
-                process,
-                PROCESS_JOIN_TIMEOUT_SEC,
-                operation="join",
-            ):
-                return False
-            alive = self._query_process_alive(process, operation="is_alive after join")
-            if alive is None:
-                return False
-            if alive:
-                self._publish_cleanup_retry("Child process revived after join.")
-                return False
+            if self._child_start_confirmed:
+                alive = self._join_and_probe(process, PROCESS_JOIN_TIMEOUT_SEC)
+                if alive is None:
+                    return False
+                if alive:
+                    self._publish_cleanup_retry("Child process revived after join.")
+                    return False
             return self._close_process_handle(process)
 
         self._child_start_confirmed = True
@@ -548,26 +526,20 @@ class DownloadWorker(QObject):
             ("terminate", PROCESS_TERMINATE_JOIN_TIMEOUT_SEC),
             ("kill", PROCESS_KILL_JOIN_TIMEOUT_SEC),
         ):
-            if operation == "kill" and not hasattr(process, "kill"):
-                self._publish_cleanup_retry(
-                    "Child process is still alive and kill() is unavailable."
-                )
-                return False
             try:
                 if operation == "terminate":
                     process.terminate()
-                else:
+                elif hasattr(process, "kill"):
                     process.kill()
+                else:
+                    self._publish_cleanup_retry(
+                        "Child process is still alive and kill() is unavailable."
+                    )
+                    return False
             except Exception as exc:
                 self._publish_cleanup_exception(operation, exc)
                 return False
-            if not self._join_process(
-                process, timeout, operation=f"join after {operation}"
-            ):
-                return False
-            alive = self._query_process_alive(
-                process, operation=f"is_alive after {operation}"
-            )
+            alive = self._join_and_probe(process, timeout, operation)
             if alive is None:
                 return False
             if not alive:
@@ -575,13 +547,6 @@ class DownloadWorker(QObject):
 
         self._publish_cleanup_retry("Child process is still alive after kill().")
         return False
-
-    def _begin_cleanup_attempt(self) -> None:
-        self._cleanup_attempts = int(getattr(self, "_cleanup_attempts", 0)) + 1
-        self._publish_cleanup_state(
-            ProcessCleanupPhase.CLEANING,
-            "Stopping model download subprocess.",
-        )
 
     def _query_process_alive(
         self,
@@ -595,19 +560,20 @@ class DownloadWorker(QObject):
             self._publish_cleanup_exception(operation, exc)
             return None
 
-    def _join_process(
-        self,
-        process: BaseProcess,
-        timeout_sec: float,
-        *,
-        operation: str,
-    ) -> bool:
+    def _join_and_probe(
+        self, process: BaseProcess, timeout: float, operation: str = ""
+    ) -> bool | None:
+        """A timed join alone cannot establish that the child has exited."""
         try:
-            process.join(timeout_sec)
+            process.join(timeout)
         except Exception as exc:
-            self._publish_cleanup_exception(operation, exc)
-            return False
-        return True
+            self._publish_cleanup_exception(
+                f"join after {operation}" if operation else "join", exc
+            )
+            return None
+        return self._query_process_alive(
+            process, operation=f"is_alive after {operation or 'join'}"
+        )
 
     def _close_process_handle(self, process: BaseProcess) -> bool:
         """Close only after a verified reap or when no child was ever observed."""
@@ -660,15 +626,13 @@ class DownloadWorker(QObject):
     ) -> None:
         snapshot = ProcessCleanupSnapshot(
             phase=phase,
-            attempt=int(getattr(self, "_cleanup_attempts", 0)),
+            attempt=self._cleanup_snapshot.attempt
+            + int(phase is ProcessCleanupPhase.CLEANING),
             message=message,
             diagnostic_message=diagnostic_message,
         )
         self._cleanup_snapshot = snapshot
-        signal = getattr(self, "cleanup_state_changed", None)
-        emit = getattr(signal, "emit", None)
-        if callable(emit):
-            emit(snapshot)
+        self.cleanup_state_changed.emit(snapshot)
 
     def _reap_process(self) -> bool:
         """Run a bounded cleanup cycle while retaining unresolved ownership."""
@@ -758,18 +722,7 @@ class ModelDownloader(QObject):
         self._last_cleanup_snapshot = ProcessCleanupSnapshot(ProcessCleanupPhase.IDLE)
 
     def start_download(self, repo_id: str, cache_dir: str) -> bool:
-        """Starts a model download in a background thread.
-
-        If a download is already running, this call is rejected.
-
-        Args:
-            repo_id: HuggingFace repository identifier to download.
-            cache_dir: Local directory for storing downloaded files.
-
-        Returns:
-            ``True`` when a new worker was started, otherwise ``False``.
-
-        """
+        """Start only once cleanup has released all previous thread ownership."""
         if not self.is_idle():
             return False
 
@@ -799,7 +752,7 @@ class ModelDownloader(QObject):
         worker.download_failed.connect(thread.quit)
         worker.download_finished.connect(worker.deleteLater)
         worker.download_failed.connect(worker.deleteLater)
-        thread.finished.connect(self._on_thread_finished)
+        thread.finished.connect(self._publish_terminal)
         thread.finished.connect(thread.deleteLater)
 
         try:
@@ -837,43 +790,26 @@ class ModelDownloader(QObject):
                 if not sip.isdeleted(unstarted):
                     sip.delete(unstarted)
 
-        self._thread = None
-        self.worker = None
-        self._active_target = None
-        self._pending_outcome = None
-        cleanup = ProcessCleanupSnapshot(
+        self._last_cleanup_snapshot = ProcessCleanupSnapshot(
             phase=ProcessCleanupPhase.REAPED,
             message="Model download thread startup was released.",
             diagnostic_message=diagnostic,
         )
-        self._last_cleanup_snapshot = cleanup
-        outcome = ModelDownloadOutcome(
+        self._pending_outcome = ModelDownloadOutcome(
             target=target,
             status=ModelDownloadStatus.FAILED,
             message=(
                 "Model download could not start. "
                 "Check the application log and try again."
             ),
-            process_cleanup=cleanup,
             diagnostic_message=diagnostic,
         )
-        self.terminal.emit(outcome)
-        self.failed.emit(outcome)
+        self._publish_terminal()
 
     def cancel_download(self):
-        """Cancels the active download, if any.
-
-        Sets the worker's cancellation flag.  The worker loop will
-        terminate the subprocess and emit ``failed`` with a cancellation
-        message.
-        """
+        """Leave the worker event loop alive until process cleanup completes."""
         if self.worker:
             self.worker.cancel()
-
-        # We DO NOT quit or kill the QThread immediately.
-        # We let the worker loop process the cancellation and exit gracefully.
-        # This ensures the process is consistently terminated.
-        # Cleanup signals will handle the rest.
 
     def shutdown(self) -> bool:
         """Request cancellation without blocking the Qt GUI thread.
@@ -912,7 +848,6 @@ class ModelDownloader(QObject):
                 ),
             )
             self._record_cleanup_state(snapshot)
-            return False
         return False
 
     def _record_success(self, path: str) -> None:
@@ -926,35 +861,24 @@ class ModelDownloader(QObject):
 
     def _record_failure(self, error: str) -> None:
         """Store a worker failure until QThread terminal cleanup finishes."""
-        failure_code = (
-            ModelDownloadFailureCode.CANCELLED
-            if error == "Cancelled by user"
-            else (
-                ModelDownloadFailureCode.TIMEOUT
-                if error
-                in {
-                    MODEL_DOWNLOAD_TIMEOUT_DIAGNOSTIC,
-                    MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC,
-                }
-                else ModelDownloadFailureCode.FAILED
-            )
-        )
-        status = (
-            ModelDownloadStatus.CANCELLED
-            if failure_code is ModelDownloadFailureCode.CANCELLED
-            else ModelDownloadStatus.FAILED
-        )
-        public_message = (
-            "Model download cancelled."
-            if status is ModelDownloadStatus.CANCELLED
-            else (
-                MODEL_DOWNLOAD_TIMEOUT_PUBLIC_MESSAGE
-                if failure_code is ModelDownloadFailureCode.TIMEOUT
-                else MODEL_DOWNLOAD_FAILURE_PUBLIC_MESSAGE
-            )
-        )
+        target = self._require_active_target()
+        if error == "Cancelled by user":
+            failure_code = ModelDownloadFailureCode.CANCELLED
+            public_message = "Model download cancelled."
+            status = ModelDownloadStatus.CANCELLED
+        else:
+            status = ModelDownloadStatus.FAILED
+            if error in {
+                MODEL_DOWNLOAD_TIMEOUT_DIAGNOSTIC,
+                MODEL_DOWNLOAD_INACTIVITY_DIAGNOSTIC,
+            }:
+                failure_code = ModelDownloadFailureCode.TIMEOUT
+                public_message = MODEL_DOWNLOAD_TIMEOUT_PUBLIC_MESSAGE
+            else:
+                failure_code = ModelDownloadFailureCode.FAILED
+                public_message = MODEL_DOWNLOAD_FAILURE_PUBLIC_MESSAGE
         self._pending_outcome = ModelDownloadOutcome(
-            target=self._require_active_target(),
+            target=target,
             status=status,
             message=public_message,
             failure_code=failure_code,
@@ -963,7 +887,7 @@ class ModelDownloader(QObject):
         if status is not ModelDownloadStatus.CANCELLED:
             logger.error(
                 "Model download failed for %s: %s",
-                self._require_active_target().repo_id,
+                target.repo_id,
                 error,
             )
 
@@ -986,8 +910,8 @@ class ModelDownloader(QObject):
     def active_target(self) -> ModelDownloadTarget | None:
         return self._active_target
 
-    def _on_thread_finished(self) -> None:
-        """Publish one outcome only after the worker reaped its subprocess."""
+    def _publish_terminal(self) -> None:
+        """Release ownership before notifying callers on startup failure or exit."""
         self._thread = None
         self.worker = None
         outcome = self._pending_outcome or ModelDownloadOutcome(

@@ -7,8 +7,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ..application.owned_work import owned_work_checkpoint
-
 if TYPE_CHECKING:
     from ..dataset.recording import Raw
 
@@ -22,10 +20,13 @@ def reviewed_event_targets(
     defaults: Sequence[str], aliases: Mapping[str, str]
 ) -> dict[str, list[str]]:
     """Exact codes take priority. Other display names can select several codes."""
-    targets = {name: [name] for name in defaults}
-    for code in dict.fromkeys(defaults):
+    # Keep exact names separate from added aliases so multiple codes may
+    # share a display label without repeatedly scanning the reviewed list.
+    exact = dict.fromkeys(defaults)
+    targets = {name: [name] for name in exact}
+    for code in exact:
         label = aliases.get(code)
-        if label and label not in defaults:
+        if label and label not in exact:
             targets.setdefault(label, []).append(code)
     return targets
 
@@ -48,13 +49,15 @@ def epoch_event_selection(
 
 def validate_epoch_events(recordings: list[Raw], *, windowed: bool) -> None:
     """Inspect detached recordings because event detection can populate their cache."""
+    # The resource estimator imports selection helpers without loading MNE.
+    from .base import checked_recordings  # noqa: PLC0415
+
     message = (
         "Validating sliding-window EEG recordings"
         if windowed
         else "Validating EEG epoch recordings"
     )
-    for index, recording in enumerate(recordings):
-        owned_work_checkpoint(message, completed=index, total=len(recordings))
+    for recording in checked_recordings(recordings, message):
         if not recording.is_raw():
             raise ValueError("Only raw data can be epoched, got epochs")
         events, event_ids = recording.get_event_list()
@@ -65,4 +68,3 @@ def validate_epoch_events(recordings: list[Raw], *, windowed: bool) -> None:
                 "Should only contain single event label, "
                 f"found events={len(events)}, event_id={len(event_ids)}"
             )
-        owned_work_checkpoint(message, completed=index + 1, total=len(recordings))

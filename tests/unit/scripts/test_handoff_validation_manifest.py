@@ -400,7 +400,7 @@ def test_required_public_io_gate_uses_exact_mandatory_nodes() -> None:
             for name in methods
         ),
         "tests/integration/io/test_public_bids_fixture.py",
-        "tests/integration/pipeline/test_public_cross_source_training_smoke.py",
+        "tests/integration/pipeline/test_public_cross_source_training_smoke.py::test_verified_public_fixture_facts",
     )
 
 

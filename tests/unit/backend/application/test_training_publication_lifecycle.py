@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import inspect
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread
-from time import monotonic
 
 import pytest
 
@@ -106,70 +106,60 @@ def test_application_service_delegates_publication_lifecycle_ownership() -> None
         assert forbidden_assignment not in service_source
 
 
-def test_training_terminal_delivery_retries_once_before_acknowledgement() -> None:
-    attempts: list[TrainingLifecycleEvent] = []
-    acknowledgements = iter((False, True))
-
-    def publish(event: TrainingLifecycleEvent) -> bool:
-        attempts.append(event)
-        return next(acknowledgements)
-
-    coordinator = _coordinator(publish_training_terminal=publish)
-    event = _training_event(token=1, run=1, publication=11)
-
-    assert coordinator.publish_training_terminal(event) is True
-    assert coordinator.publish_training_terminal(event) is True
-
-    assert attempts == [event, event]
-    state = coordinator.training_delivery_state()
-    assert state.pending_count == 0
-    assert state.delivered_count == 1
-    assert state.retry_count == 1
-
-
-@pytest.mark.parametrize("manual", [True, False], ids=["explicit", "autonomous"])
-def test_training_terminal_delivery_retains_persistent_failure_until_acknowledged(
-    manual,
-):
+@pytest.mark.parametrize("retry", ["immediate", "explicit", "autonomous"])
+def test_training_terminal_retries_until_one_acknowledgement(retry):
     attempts = []
     accepted = Event()
-    retry_enabled = False
+    retry_enabled = Event()
 
     def publish(event):
         attempts.append(event)
-        if retry_enabled or (not manual and len(attempts) == 3):
+        if (
+            (retry == "immediate" and len(attempts) == 2)
+            or (retry == "autonomous" and len(attempts) == 3)
+            or retry_enabled.is_set()
+        ):
             accepted.set()
             return True
         return False
 
     coordinator = _coordinator(publish_training_terminal=publish)
-    event = (
-        _training_event(token=2, run=2, publication=12)
-        if manual
-        else _training_event(token=3, run=3, publication=13)
-    )
+    event = _training_event(token=2, run=2, publication=12)
     try:
-        assert coordinator.publish_training_terminal(event) is False
-        if manual:
+        immediate = retry == "immediate"
+        assert coordinator.publish_training_terminal(event) is immediate
+        if retry == "explicit":
             pending = coordinator.training_delivery_state()
             assert pending.pending_count == 1
             assert pending.active_count == 0
             assert pending.retry_count == 2
-            retry_enabled = True
+            retry_enabled.set()
             assert coordinator.retry_training_terminal_delivery() is True
+        elif immediate:
+            assert coordinator.training_delivery_state().retry_count == 1
         else:
             assert accepted.wait(timeout=1.0)
+
         assert (
-            coordinator.wait_for_training_delivery(timeout=0.1 if manual else 1.0)
+            coordinator.wait_for_training_delivery(
+                timeout=0.1 if retry == "explicit" else 1.0
+            )
             is True
         )
+        assert coordinator.publish_training_terminal(event) is True
         state = coordinator.training_delivery_state()
-        assert state.pending_count == 0
-        assert state.active_count == 0
+        assert state.pending_count == state.active_count == 0
         assert state.delivered_count == 1
-        assert attempts == [event, event, event]
+        assert attempts == [event] * (2 if immediate else 3)
     finally:
         coordinator.close()
+
+
+def _assert_closed(coordinator):
+    state = coordinator.training_delivery_state()
+    assert state.pending_count == state.active_count == state.delivered_count == 0
+    assert state.retry_owner_active is False
+    assert state.closed is True
 
 
 def test_close_fences_active_callback_without_waiting_or_committing() -> None:
@@ -215,53 +205,26 @@ def test_close_fences_active_callback_without_waiting_or_committing() -> None:
     assert not closer.is_alive()
     assert publish_results == [False]
 
-    state = coordinator.training_delivery_state()
-    assert state.pending_count == 0
-    assert state.active_count == 0
-    assert state.delivered_count == 0
-    assert state.closed is True
+    _assert_closed(coordinator)
 
 
-def test_close_rejects_new_training_terminal_delivery() -> None:
-    attempts: list[TrainingLifecycleEvent] = []
+@pytest.mark.parametrize("pending", [False, True], ids=["idle", "pending-retry"])
+def test_close_stops_retries_and_rejects_new_delivery(pending):
+    attempts = []
     coordinator = _coordinator(
-        publish_training_terminal=lambda event: attempts.append(event) or True
-    )
-    event = _training_event(token=5, run=5, publication=15)
-
-    coordinator.close()
-
-    assert coordinator.publish_training_terminal(event) is False
-    assert coordinator.retry_training_terminal_delivery() is False
-    assert attempts == []
-
-    state = coordinator.training_delivery_state()
-    assert state.pending_count == 0
-    assert state.active_count == 0
-    assert state.delivered_count == 0
-    assert state.retry_owner_active is False
-    assert state.closed is True
-
-
-def test_close_stops_the_pending_autonomous_retry_owner() -> None:
-    attempts: list[TrainingLifecycleEvent] = []
-    coordinator = _coordinator(
-        publish_training_terminal=lambda event: attempts.append(event) or False
+        publish_training_terminal=lambda event: attempts.append(event) or not pending
     )
     event = _training_event(token=6, run=6, publication=16)
-
-    assert coordinator.publish_training_terminal(event) is False
-    assert coordinator.training_delivery_state().retry_owner_active is True
+    if pending:
+        assert coordinator.publish_training_terminal(event) is False
+        assert coordinator.training_delivery_state().retry_owner_active is True
 
     coordinator.close()
-    attempts_after_close = len(attempts)
-
+    after_close = attempts.copy() if pending else []
     assert coordinator.publish_training_terminal(event) is False
-    assert len(attempts) == attempts_after_close
-    state = coordinator.training_delivery_state()
-    assert state.pending_count == 0
-    assert state.retry_owner_active is False
-    assert state.closed is True
+    assert coordinator.retry_training_terminal_delivery() is False
+    assert attempts == after_close
+    _assert_closed(coordinator)
 
 
 def test_active_callback_can_close_without_deadlocking_or_committing() -> None:
@@ -292,28 +255,34 @@ def test_active_callback_can_close_without_deadlocking_or_committing() -> None:
     assert coordinator.training_delivery_state().delivered_count == 0
 
 
-def test_training_terminal_delivery_is_monotonic_across_publications() -> None:
-    delivered: list[TrainingLifecycleEvent] = []
+@pytest.mark.parametrize(
+    "same_run", [False, True], ids=["different-runs", "later-token"]
+)
+def test_delivered_run_is_not_republished_or_replaced_by_stale_event(same_run):
+    delivered = []
     coordinator = _coordinator(
         publish_training_terminal=lambda event: delivered.append(event) or True
     )
     first = _training_event(token=4, run=1, publication=20)
-    second = _training_event(token=5, run=2, publication=21)
+    second = _training_event(
+        token=5, run=1 if same_run else 2, publication=20 if same_run else 21
+    )
     stale = _training_event(token=3, run=3, publication=19)
-
-    assert coordinator.publish_training_terminal(first) is True
-    assert coordinator.publish_training_terminal(second) is True
-    assert coordinator.publish_training_terminal(stale) is True
-
-    assert delivered == [first, second]
+    for event in (first, second, stale):
+        assert coordinator.publish_training_terminal(event) is True
+    expected = [first] if same_run else [first, second]
+    assert delivered == expected
     state = coordinator.training_delivery_state()
-    assert state.latest_publication_generation == 21
-    assert state.delivered_count == 2
+    assert state.latest_publication_generation == second.publication_generation
+    assert state.pending_count == 0
+    assert state.delivered_count == len(expected)
+    coordinator.close()
 
 
-def test_training_terminal_callback_runs_outside_the_ledger_lock() -> None:
+@pytest.mark.parametrize(("run", "accepted"), [(2, True), (1, True), (1, False)])
+def test_training_terminal_callback_runs_outside_the_ledger_lock(run, accepted):
     first = _training_event(token=6, run=1, publication=30)
-    second = _training_event(token=7, run=2, publication=31)
+    second = _training_event(token=7, run=run, publication=31)
     delivered: list[TrainingLifecycleEvent] = []
     nested_results: list[bool] = []
     coordinator: TrainingPublicationLifecycleCoordinator
@@ -322,6 +291,7 @@ def test_training_terminal_callback_runs_outside_the_ledger_lock() -> None:
         delivered.append(event)
         if event == first:
             nested_results.append(coordinator.publish_training_terminal(second))
+            return accepted
         return True
 
     coordinator = _coordinator(publish_training_terminal=publish)
@@ -337,15 +307,19 @@ def test_training_terminal_callback_runs_outside_the_ledger_lock() -> None:
     assert not worker.is_alive()
     assert result == [True]
     assert nested_results == [False]
-    assert delivered == [first, second]
+    assert delivered == ([first] if run == 1 and accepted else [first, second])
+    assert coordinator.training_delivery_state().pending_count == 0
 
 
-def test_newer_training_publication_preserves_older_pending_delivery() -> None:
+@pytest.mark.parametrize(
+    "same_run", [False, True], ids=["preserve-other-run", "supersede-same-run"]
+)
+def test_pending_delivery_is_superseded_only_for_the_same_run(same_run):
     attempts: list[TrainingLifecycleEvent] = []
     new_delivered = Event()
     allow_old = False
     old = _training_event(token=8, run=1, publication=40)
-    new = _training_event(token=9, run=2, publication=41)
+    new = _training_event(token=9, run=1 if same_run else 2, publication=41)
 
     def publish(event: TrainingLifecycleEvent) -> bool:
         attempts.append(event)
@@ -358,58 +332,52 @@ def test_newer_training_publication_preserves_older_pending_delivery() -> None:
 
     assert coordinator.publish_training_terminal(old) is False
     assert coordinator.training_delivery_state().pending_count == 1
-    coordinator.publish_training_terminal(new)
+    result = coordinator.publish_training_terminal(new)
     assert new_delivered.wait(timeout=1.0)
 
     state = coordinator.training_delivery_state()
     assert state.latest_publication_generation == 41
-    assert state.pending_count == 1
     assert state.delivered_count == 1
-
-    allow_old = True
-    assert coordinator.retry_training_terminal_delivery() is True
-    assert coordinator.wait_for_training_delivery(timeout=1.0) is True
-    state = coordinator.training_delivery_state()
-    assert state.pending_count == 0
-    assert state.delivered_count == 2
+    if same_run:
+        assert result is True
+        assert state.pending_count == 0
+    else:
+        assert state.pending_count == 1
+        allow_old = True
+        assert coordinator.retry_training_terminal_delivery() is True
+        assert coordinator.wait_for_training_delivery(timeout=1.0) is True
+        state = coordinator.training_delivery_state()
+        assert state.pending_count == 0
+        assert state.delivered_count == 2
     assert old in attempts
     assert new in attempts
-
-
-def test_newer_terminal_for_same_run_supersedes_unrendered_revision() -> None:
-    old = _training_event(token=10, run=1, publication=42)
-    new = _training_event(token=11, run=1, publication=43)
-    coordinator = _coordinator(
-        publish_training_terminal=lambda event: event == new,
-    )
-
-    assert coordinator.publish_training_terminal(old) is False
-    assert coordinator.training_delivery_state().pending_count == 1
-
-    assert coordinator.publish_training_terminal(new) is True
-
-    state = coordinator.training_delivery_state()
-    assert state.pending_count == 0
-    assert state.delivered_count == 1
     coordinator.close()
 
 
-def test_later_token_for_delivered_run_is_acknowledged_without_redelivery() -> None:
-    delivered: list[TrainingLifecycleEvent] = []
-    coordinator = _coordinator(
-        publish_training_terminal=lambda event: delivered.append(event) or True,
-    )
-    first = _training_event(token=12, run=1, publication=44)
-    later = _training_event(token=13, run=1, publication=44)
+def test_wait_includes_the_gap_between_queuing_and_delivering(monkeypatch):
+    queued, release = Event(), Event()
+    coordinator = _coordinator(publish_training_terminal=lambda _: True)
+    drain = coordinator._drain
 
-    assert coordinator.publish_training_terminal(first) is True
-    assert coordinator.publish_training_terminal(later) is True
+    def pause(**kwargs):
+        queued.set()
+        assert release.wait(2)
+        return drain(**kwargs)
 
-    state = coordinator.training_delivery_state()
-    assert delivered == [first]
-    assert state.pending_count == 0
-    assert state.delivered_count == 1
-    coordinator.close()
+    monkeypatch.setattr(coordinator, "_drain", pause)
+    event = _training_event(token=10, run=10, publication=50)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        publish = pool.submit(coordinator.publish_training_terminal, event)
+        try:
+            assert queued.wait(2)
+            assert coordinator.training_delivery_state().pending_count == 1
+            waiting = pool.submit(coordinator.wait_for_training_delivery, 2)
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.1)
+        finally:
+            release.set()
+        assert publish.result(timeout=2)
+        assert waiting.result(timeout=2)
 
 
 def test_persistent_failure_exhausts_autonomous_retry_without_hanging() -> None:
@@ -421,20 +389,46 @@ def test_persistent_failure_exhausts_autonomous_retry_without_hanging() -> None:
 
     assert coordinator.publish_training_terminal(event) is False
 
-    deadline = monotonic() + 2.0
-    while coordinator.training_delivery_state().retry_owner_active:
-        assert monotonic() < deadline
-        Event().wait(0.01)
-
+    assert not coordinator.wait_for_training_delivery(timeout=2.0)
     state = coordinator.training_delivery_state()
+    assert not state.retry_owner_active
     assert state.pending_count == 1
     assert state.retry_exhausted is True
-    assert len(attempts) < 20
+    assert attempts == [event] * 8
     assert coordinator.wait_for_training_delivery(timeout=0.1) is False
     coordinator.close()
 
 
-def test_saliency_partial_acknowledgement_retries_only_missing_event() -> None:
+def test_unavailable_retry_worker_preserves_unacknowledged_run(monkeypatch):
+    event = _training_event(token=11, run=11, publication=51)
+    attempts = []
+
+    def unavailable(**_kwargs):
+        raise RuntimeError("retry thread unavailable")
+
+    def publish(item):
+        attempts.append(item)
+        return len(attempts) == 3
+
+    coordinator = _coordinator(publish_training_terminal=publish)
+    with monkeypatch.context() as fault:
+        fault.setattr(
+            "XBrainLab.backend.application.training_publication_lifecycle.Thread",
+            unavailable,
+        )
+        assert not coordinator.publish_training_terminal(event)
+    assert not coordinator.wait_for_training_delivery(timeout=0)
+    state = coordinator.training_delivery_state()
+    assert state.retry_exhausted and not state.retry_owner_active
+    assert state.pending_count == 1
+    assert coordinator.retry_training_terminal_delivery()
+    assert attempts == [event] * 3
+    assert coordinator.wait_for_training_delivery(timeout=0)
+    assert not coordinator.training_delivery_state().retry_exhausted
+
+
+@pytest.mark.parametrize("remember", [True, False])
+def test_saliency_partial_acknowledgement_retries_only_missing_event(remember) -> None:
     analysis_events: list[TrainingLifecycleEvent] = []
     visualization_attempts: list[SaliencyTerminalNotification] = []
     visualization_acknowledged = False
@@ -455,7 +449,8 @@ def test_saliency_partial_acknowledgement_retries_only_missing_event() -> None:
         status=status,
         analysis_event=event,
     )
-    coordinator.remember_saliency_terminal(status)
+    if remember:
+        coordinator.remember_saliency_terminal(status)
 
     assert coordinator.deliver_saliency_terminal(notification) is False
     visualization_acknowledged = True
@@ -494,10 +489,13 @@ def test_saliency_newer_generation_supersedes_old_and_close_discards_it() -> Non
     coordinator.remember_saliency_terminal(old)
     coordinator.remember_saliency_terminal(new)
     coordinator.remember_saliency_terminal(old)
+    assert coordinator.pending_saliency_terminal() == new
+    coordinator.discard_saliency_terminal(old)
 
     assert coordinator.pending_saliency_terminal() == new
 
-    coordinator.discard_pending()
+    coordinator.close()
 
+    assert not coordinator.remember_saliency_terminal(new)
     assert coordinator.pending_saliency_terminal() is None
     assert coordinator.saliency_delivery_state().pending_generations == ()

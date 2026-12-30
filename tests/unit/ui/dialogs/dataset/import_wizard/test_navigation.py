@@ -85,19 +85,19 @@ def test_wizard_controls_never_show_as_independent_windows(
                 }
             dialog = _make_dialog(
                 qtbot,
-                scan_result={
+                {
                     "eeg_files": [eeg_file],
                     "source_kind": "bids" if source_kind == "bids" else "files",
                     "bids": {"is_bids": source_kind == "bids"},
                 },
-                preview=preview,
                 validation_decision=_validation_decision(decision),
                 initial_step=initial_step,
                 choices={"skip_labels": initial_step == "Review and Import"},
+                **preview,
             )
             _show_step(dialog, "Review and Import", show=True)
             qtbot.wait(0)
-            dialog.save_recipe_check.click()
+            dialog.review.save_recipe_check.click()
             qtbot.wait(0)
             dialog.close()
     finally:
@@ -109,22 +109,20 @@ def test_wizard_controls_never_show_as_independent_windows(
 def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(["/tmp/source/sub-01_task-mi.fif"]),
-        preview={
-            "source_selection": "Single file",
-            "metadata_preview": [_mi_metadata()],
-            "warnings": ["Review metadata."],
-            "confirmation_items": ["Confirm session metadata."],
-            "event_roles": {
-                "cue": "class label candidate",
-                "onset": "time anchor",
-            },
-            "class_map": {"1": "left", "2": "right"},
-            "downstream_impacts": ["Training uses this recipe trace."],
-        },
+        _source_scan(["/tmp/source/sub-01_task-mi.fif"]),
         validation_decision=_single_issue(
             "needs_confirmation", "Match Labels", "Confirm event role mapping."
         ),
+        source_selection="Single file",
+        metadata_preview=[_mi_metadata()],
+        warnings=["Review metadata."],
+        confirmation_items=["Confirm session metadata."],
+        event_roles={
+            "cue": "class label candidate",
+            "onset": "time anchor",
+        },
+        class_map={"1": "left", "2": "right"},
+        downstream_impacts=["Training uses this recipe trace."],
     )
 
     assert dialog.windowTitle() == "Import EEG Data"
@@ -137,11 +135,11 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     assert "Review Metadata" in panel_titles
     assert "Match Labels" in panel_titles
     assert "Review and Import" in panel_titles
-    advanced_header = dialog.match_advanced_toggle.parentWidget()
+    advanced_header = dialog.match.match_advanced_toggle.parentWidget()
     assert advanced_header is not None
     assert advanced_header.objectName() == "DataImportPanelHeader"
-    assert dialog.event_group.title() == ""
-    event_group_text = _label_text(dialog.event_group)
+    assert dialog.match.internal.event_group.title() == ""
+    event_group_text = _label_text(dialog.match.internal.event_group)
     assert "Labels inside EEG files" in event_group_text
     assert dialog.findChild(QLabel, "InterpretationSummary") is None
     scope_text = _group_text(dialog, "Choose EEG Data")
@@ -149,14 +147,14 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
     assert "Single file" in scope_text
     assert "Scan location" in scope_text
     assert "Type" not in scope_text
-    assert dialog.confirmation_label.text() == ""
+    assert dialog.review.confirmation_label.text() == ""
     dialog.resize(1040, 760)
     _show_step(dialog, "Review and Import", show=True)
     qtbot.wait(0)
     review_text = _visible_step_text(dialog, "Review and Import")
     assert [
         label.text()
-        for label in dialog.import_review_card.findChildren(
+        for label in dialog.review.import_review_card.findChildren(
             QLabel, "DataImportReviewItem"
         )
         if label.isVisibleTo(dialog)
@@ -189,30 +187,28 @@ def test_data_interpretation_preview_dialog_renders_payload(qtbot):
 def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             ["/tmp/source/sub-01_task-mi_raw.fif"], ["/tmp/source/events.tsv"]
         ),
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_raw.fif",
-                    subject="01",
-                    session="01",
-                    task="mi",
-                    run="1",
-                ),
-            ],
-            "label_carrier_preview": [
-                _onset_table(
-                    "/tmp/source/events.tsv",
-                    "TSV",
-                    target_file="sub-01_task-mi_raw.fif",
-                    role="class cue labels",
-                ),
-            ],
-            "event_roles": {"trial_type": "class cue"},
-        },
         decision="safe",
+        metadata_preview=[
+            _metadata(
+                "sub-01_task-mi_raw.fif",
+                subject="01",
+                session="01",
+                task="mi",
+                run="1",
+            ),
+        ],
+        label_carrier_preview=[
+            _onset_table(
+                "/tmp/source/events.tsv",
+                "TSV",
+                target_file="sub-01_task-mi_raw.fif",
+                role="class cue labels",
+            ),
+        ],
+        event_roles={"trial_type": "class cue"},
     )
     _show_wizard(qtbot, dialog, 960, 640)
 
@@ -236,8 +232,8 @@ def test_data_interpretation_preview_dialog_uses_one_panel_per_step(qtbot):
     assert not dialog.next_button.isVisible()
     assert ok_button.isVisible()
     assert ok_button.text() == "Confirm and Import"
-    assert not dialog.confirmation_label.isVisible()
-    assert dialog.save_recipe_check.isVisible()
+    assert not dialog.review.confirmation_label.isVisible()
+    assert dialog.review.save_recipe_check.isVisible()
 
 
 def test_data_interpretation_preview_dialog_shows_selected_files_not_scan_type(qtbot):
@@ -265,11 +261,7 @@ def test_choose_eeg_data_cards_stay_compact_for_small_selection(qtbot):
     _show_step(dialog, "Choose EEG Data", show=True)
     qtbot.wait(0)
 
-    metric_cards = [
-        card
-        for card in dialog.findChildren(QFrame)
-        if card.objectName() == "DataImportMetricCard"
-    ]
+    metric_cards = dialog.findChildren(QFrame, "DataImportMetricCard")
     assert metric_cards
     assert max(card.height() for card in metric_cards) <= 150
     vertical_scrollbar = dialog.scroll_area.verticalScrollBar()
@@ -293,22 +285,7 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
     }
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan([source], source=source),
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    Path(source).name,
-                    subject=("", "missing"),
-                    task=("", "missing"),
-                    run="04",
-                )
-            ],
-            "internal_event_preview": {
-                "candidate_label_events": [
-                    {"event_code": "T1", "class_name": "left fist"},
-                ]
-            },
-        },
+        _source_scan([source], source=source),
         validation_decision=_validation_decision(
             "blocked",
             [
@@ -321,6 +298,19 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
         ),
         initial_step="Review and Import",
         choices=staged_choices,
+        metadata_preview=[
+            _metadata(
+                Path(source).name,
+                subject=("", "missing"),
+                task=("", "missing"),
+                run="04",
+            )
+        ],
+        internal_event_preview={
+            "candidate_label_events": [
+                {"event_code": "T1", "class_name": "left fist"},
+            ]
+        },
     )
     dialog.show()
     qtbot.wait(0)
@@ -333,15 +323,12 @@ def test_cancelled_revalidation_restores_staged_metadata_draft(qtbot):
         == (staged_choices["metadata_overrides"])
     )
     assert dialog.apply_button.isEnabled()
-    assert not dialog.review_actions_panel.isVisibleTo(dialog)
+    assert not dialog.review.review_actions_panel.isVisibleTo(dialog)
 
 
 def test_data_interpretation_preview_dialog_can_open_at_resume_step(qtbot):
     dialog = _make_dialog(
-        qtbot,
-        scan_result=_gdf_scan(),
-        decision="safe",
-        initial_step="Review Metadata",
+        qtbot, _gdf_scan(), decision="safe", initial_step="Review Metadata"
     )
     dialog.show()
     qtbot.wait(0)
@@ -354,29 +341,35 @@ def test_data_interpretation_preview_dialog_can_open_at_resume_step(qtbot):
 def test_data_interpretation_preview_dialog_prefers_preview_counts(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             [f"/tmp/source/sub-{subject}.fif" for subject in ("01", "02", "03")],
             ["/tmp/source/events.tsv"],
         ),
-        preview={
-            "file_count": 2,
-            "label_carrier_count": 0,
-            "metadata_preview": [
-                _metadata(
-                    f"sub-{subject}.fif",
-                    subject=subject,
-                    session=None,
-                    task=None,
-                    run=None,
-                )
-                for subject in ("01", "03")
-            ],
-        },
         decision="safe",
+        file_count=2,
+        label_carrier_count=0,
+        metadata_preview=[
+            _metadata(
+                f"sub-{subject}.fif",
+                subject=subject,
+                session=None,
+                task=None,
+                run=None,
+            )
+            for subject in ("01", "03")
+        ],
     )
 
-    assert dialog._file_count() == 2
-    assert dialog._label_carrier_count() == 0
+    page = dialog.step_stack.widget(0)
+    assert page is not None
+    counts = {}
+    for card in page.findChildren(QFrame, "DataImportMetricCard"):
+        title = card.findChild(QLabel, "DataImportMetricTitle")
+        value = card.findChild(QLabel, "DataImportMetricValue")
+        assert title is not None and value is not None
+        counts[title.text()] = value.text()
+    assert counts["EEG files"] == "2"
+    assert counts["Label carriers"] == "0"
     assert dialog.file_tree.topLevelItemCount() == 2
 
 
@@ -393,25 +386,21 @@ def test_data_interpretation_preview_dialog_keeps_apply_actions_visible(qtbot):
     ]
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             [f"/tmp/source/sub-{index:02d}_task-mi_raw.fif" for index in range(1, 18)]
         ),
-        preview={
-            "file_count": 17,
-            "metadata_preview": metadata_preview,
-            "event_roles": {
-                f"event_{index}": "class label candidate" for index in range(1, 16)
-            },
-            "confirmation_items": [
-                f"Confirm event_{index} role." for index in range(1, 16)
-            ],
-        },
         validation_decision={
             "decision": "needs_confirmation",
             "required_confirmations": [
                 f"Confirm event_{index} role." for index in range(1, 16)
             ],
         },
+        file_count=17,
+        metadata_preview=metadata_preview,
+        event_roles={
+            f"event_{index}": "class label candidate" for index in range(1, 16)
+        },
+        confirmation_items=[f"Confirm event_{index} role." for index in range(1, 16)],
     )
     _show_wizard(qtbot, dialog, 1040, 520)
 
@@ -431,32 +420,32 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
     events = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_run-01.fif"], [events]),
-        preview={
-            "class_map": {"left": "Left hand", "right": "Right hand"},
-            "class_map_source": "label_carriers",
-            "label_carrier_preview": [
-                _onset_table(
-                    events,
-                    "TSV",
-                    label_candidates=["trial_type", "value"],
-                    anchor_candidates=["onset", "sample"],
-                    granularity="event",
-                    role="class cue labels",
-                ),
-            ],
-            "warnings": ["Review label-event mapping before applying."],
-        },
+        _source_scan(["/tmp/source/sub-01_task-mi_run-01.fif"], [events]),
         decision="needs_confirmation",
+        class_map={"left": "Left hand", "right": "Right hand"},
+        class_map_source="label_carriers",
+        label_carrier_preview=[
+            _onset_table(
+                events,
+                "TSV",
+                label_candidates=["trial_type", "value"],
+                anchor_candidates=["onset", "sample"],
+                granularity="event",
+                role="class cue labels",
+            ),
+        ],
+        warnings=["Review label-event mapping before applying."],
     )
     _show_wizard(qtbot, dialog)
     dialog._fit_all_tree_columns_to_viewport()
     qtbot.wait(0)
 
-    assert dialog.event_tree.textElideMode() == Qt.TextElideMode.ElideRight
+    assert (
+        dialog.match.internal.event_tree.textElideMode() == Qt.TextElideMode.ElideRight
+    )
     for tree in (
         dialog.file_tree,
-        dialog.event_tree,
+        dialog.match.internal.event_tree,
     ):
         header = tree.header()
         assert header is not None
@@ -473,36 +462,34 @@ def test_data_interpretation_preview_dialog_tables_fit_product_layout(qtbot):
     assert "#ffffff" not in dialog.styleSheet().lower()
     assert "#000000" not in dialog.styleSheet().lower()
 
-    assert dialog.rule_label_field_combo.currentData() == "trial_type"
+    assert dialog.match.placement.rule_label_field_combo.currentData() == "trial_type"
 
 
 def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot):
     events = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(["/tmp/source/sub-01_task-mi_run-01.fif"], [events]),
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_run-01.fif",
-                    subject="01",
-                    session="session-01",
-                    task="motor-imagery",
-                    run="01",
-                ),
-            ],
-            "label_carrier_preview": [
-                _bids_events(
-                    events,
-                    label_candidates=["trial_type"],
-                    anchor_candidates=["onset"],
-                    role="class cue labels",
-                ),
-            ],
-            "event_roles": {"trial_type": "class cue"},
-            "recipe_trace": ["scan:scan-1", "candidate:candidate-1"],
-        },
+        _source_scan(["/tmp/source/sub-01_task-mi_run-01.fif"], [events]),
         validation_decision=_validation_decision("safe"),
+        metadata_preview=[
+            _metadata(
+                "sub-01_task-mi_run-01.fif",
+                subject="01",
+                session="session-01",
+                task="motor-imagery",
+                run="01",
+            ),
+        ],
+        label_carrier_preview=[
+            _bids_events(
+                events,
+                label_candidates=["trial_type"],
+                anchor_candidates=["onset"],
+                role="class cue labels",
+            ),
+        ],
+        event_roles={"trial_type": "class cue"},
+        recipe_trace=["scan:scan-1", "candidate:candidate-1"],
     )
     _show_wizard(qtbot, dialog, 760, 720)
 
@@ -529,7 +516,7 @@ def test_data_interpretation_preview_dialog_tables_shrink_without_overflow(qtbot
 
     for step_title, tree in (
         ("Review Metadata", dialog.file_tree),
-        ("Match Labels", dialog.event_tree),
+        ("Match Labels", dialog.match.internal.event_tree),
     ):
         _show_step(dialog, step_title)
         qtbot.wait(0)
@@ -594,20 +581,18 @@ def test_data_interpretation_preview_dialog_skip_labels_keeps_metadata_edits(qtb
     recording = "/tmp/source/sub-01_task-mi.fif"
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan([recording]),
+        _source_scan([recording]),
         choices={"metadata_overrides": {recording: {"subject": "01"}}},
-        preview={
-            "metadata_preview": [_mi_metadata()],
-            "class_map": {"1": "left", "2": "right"},
-        },
         decision="needs_confirmation",
+        metadata_preview=[_mi_metadata()],
+        class_map={"1": "left", "2": "right"},
     )
 
     metadata_item = _metadata_row(dialog)
     metadata_item.setText(2, "session-01")
 
     _show_step(dialog, "Load Labels")
-    dialog.skip_labels_btn.click()
+    dialog.labels.skip_labels_btn.click()
 
     result = dialog.get_result()
 
@@ -678,7 +663,7 @@ def test_data_interpretation_preview_dialog_shows_format_boundaries(qtbot):
     )
 
     _show_step(dialog, "Review and Import")
-    label = dialog._review_summary_value_labels["EEG data"]
+    label = dialog.review.review_grid.cells["EEG data"].summary
     assert "BrainVision" not in label.text()
     assert "XDF / LSL: blocked" in label.text()
     details = label.toolTip()

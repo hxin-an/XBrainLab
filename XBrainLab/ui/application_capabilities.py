@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
-from inspect import getattr_static
 from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, Protocol, TypeVar, cast
 from weakref import ReferenceType, ref
 
@@ -31,7 +30,8 @@ from XBrainLab.ui.interaction_outcome import (
 
 if TYPE_CHECKING:
     from XBrainLab.backend.application.dataset_split_preview import (
-        DatasetSplitContext,
+        DatasetSplitContextPublication,
+        DatasetSplitContextRequest,
         DatasetSplitPreviewPublication,
         DatasetSplitPreviewRequest,
     )
@@ -60,10 +60,7 @@ if TYPE_CHECKING:
     from XBrainLab.backend.application.training_resource_preview_coordinator import (
         TrainingResourcePreviewTicket,
     )
-    from XBrainLab.backend.application.view_publication import (
-        InterpretationReviewIdentity,
-    )
-    from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
+    from XBrainLab.ui.main_window import MainWindow
 
 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE = (
     "XBrainLab could not safely complete this action from the current window "
@@ -86,7 +83,17 @@ class _PublicationReader(Protocol):
         ...
 
 
-class EvaluationQueryPort(_PublicationReader, Protocol):
+class _OperationPort(Protocol):
+    """Every scheduled command and render can be released before completion."""
+
+    def cancel_owned_operation(self, operation_id: str) -> bool: ...
+
+    def fail_owned_operation(
+        self, operation_id: str, *, message: str
+    ) -> OwnedOperationSnapshot: ...
+
+
+class EvaluationQueryPort(_PublicationReader, _OperationPort, Protocol):
     """Narrow read port used by the Evaluation panel."""
 
     def begin_evaluation_render(
@@ -105,8 +112,12 @@ class EvaluationQueryPort(_PublicationReader, Protocol):
         ...
 
 
-class ApplicationCommandPort(Protocol):
-    """Narrow command dispatch port for desktop panels."""
+class ApplicationCommandPort(_OperationPort, Protocol):
+    """Dispatch commands and own asynchronous work before scheduling."""
+
+    def begin_owned_operation(self, command: Command) -> OwnedOperationSnapshot: ...
+
+    def get_owned_operation(self, operation_id: str) -> OwnedOperationSnapshot: ...
 
     def execute(
         self,
@@ -181,34 +192,22 @@ class TrainingQueryPort(_PublicationReader, Protocol):
         """Submit one advisory estimate without transferring worker ownership."""
         ...
 
-    def training_resource_preview_background_work_snapshot(
-        self,
-    ) -> dict[str, int | bool]:
-        """Return exact backend-owned preview worker counts."""
-        ...
-
     def begin_training_resource_preview_shutdown(self) -> None:
-        """Fence new preview work during a desktop close attempt."""
+        """Fence new preview work when a standalone panel closes."""
         ...
 
-    def cancel_training_resource_preview_shutdown(self) -> bool:
-        """Reopen preview admission after a cancelled close attempt."""
-        ...
+    def get_dataset_split_context(
+        self, request: DatasetSplitContextRequest
+    ) -> DatasetSplitContextPublication: ...
+
+    def get_dataset_split_preview(
+        self, request: DatasetSplitPreviewRequest
+    ) -> DatasetSplitPreviewPublication: ...
+
+    def cancel_dataset_split_preview(self, request_id: str) -> bool: ...
 
 
-class TrainingTransientProgressPort(Protocol):
-    """Notification-only port for non-authoritative live Training progress."""
-
-    def subscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
-        """Subscribe to the sole transient progress event."""
-        ...
-
-    def unsubscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
-        """Unsubscribe from the sole transient progress event."""
-        ...
-
-
-class VisualizationQueryPort(_PublicationReader, Protocol):
+class VisualizationQueryPort(_PublicationReader, _OperationPort, Protocol):
     """Narrow read port used by the Visualization panel."""
 
     def begin_saliency_render(
@@ -251,20 +250,6 @@ class CommandReviewContext:
     publication_generation: int
 
 
-@dataclass(frozen=True)
-class DatasetSplitDialogBinding:
-    """Detached context and application callbacks required by the split dialog."""
-
-    split_context: DatasetSplitContext
-    publication_generation: int
-    preview_provider: Callable[
-        [DatasetSplitPreviewRequest],
-        DatasetSplitPreviewPublication,
-    ]
-    preview_canceller: Callable[[str], bool]
-    initial_specification: DatasetSplitSpecification | None = None
-
-
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Port = TypeVar("_Port")
@@ -288,12 +273,34 @@ class ApplicationUiRuntime:
     """Production adapter from a genuine Study to ApplicationService."""
 
     study: Study
-    desktop_host_ref: ReferenceType[Any] | None = None
+    desktop_host_ref: ReferenceType[MainWindow] | None = None
 
-    def _desktop_host(self) -> Any | None:
+    @classmethod
+    def for_study(
+        cls, study: object, host: MainWindow | None = None
+    ) -> ApplicationUiRuntime | None:
+        """Bind once at construction, without starting a backend service."""
+        if not issubclass(type(study), Study):
+            return None
+        return cls(cast(Study, study), ref(host) if host is not None else None)
+
+    @property
+    def training_progress(self) -> ApplicationPublicationSubscriptionPort:
+        return _StudyTrainingTransientUiPort(self.study)
+
+    @property
+    def deferred(self) -> bool:
+        host = self._desktop_host()
+        return (
+            host is not None
+            and host._defer_initial_application_runtime
+            and self.existing_service() is None
+        )
+
+    def _desktop_host(self) -> MainWindow | None:
         return self.desktop_host_ref() if self.desktop_host_ref is not None else None
 
-    def _existing_service(self) -> ApplicationService | None:
+    def existing_service(self) -> ApplicationService | None:
         from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
             get_initialized_application_service,
         )
@@ -302,23 +309,17 @@ class ApplicationUiRuntime:
 
     def _service(self) -> ApplicationService:
         host = self._desktop_host()
-        ensure_renderer = getattr(
-            host,
-            "_ensure_application_publication_renderer",
-            None,
-        )
-        if callable(ensure_renderer):
-            renderer = ensure_renderer()
-            service = getattr(renderer, "service", None)
-            if service is not None:
-                return service
-        if bool(getattr(host, "_closing_in_progress", False)):
-            service = self._existing_service()
-            if service is not None:
-                return service
-            raise RuntimeError(
-                "Application runtime is unavailable while the desktop is closing."
-            )
+        if host is not None:
+            renderer = host._ensure_application_publication_renderer()
+            if renderer is not None:
+                return renderer.service
+            if host._closing_in_progress:
+                service = self.existing_service()
+                if service is not None:
+                    return service
+                raise RuntimeError(
+                    "Application runtime is unavailable while the desktop is closing."
+                )
         from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
             get_application_service,
         )
@@ -375,21 +376,11 @@ class ApplicationUiRuntime:
     begin_training_resource_preview = _service_call(
         lambda service: service.begin_training_resource_preview
     )
-    training_resource_preview_background_work_snapshot = _service_call(
-        lambda service: service.training_resource_preview_background_work_snapshot
-    )
-    begin_training_resource_preview_shutdown = _service_call(
-        lambda service: service.begin_training_resource_preview_shutdown
-    )
-    cancel_training_resource_preview_shutdown = _service_call(
-        lambda service: service.cancel_training_resource_preview_shutdown
-    )
-    request_shutdown_fence = _service_call(
-        lambda service: service.request_shutdown_fence
-    )
-    release_shutdown_fence = _service_call(
-        lambda service: service.release_shutdown_fence
-    )
+
+    def begin_training_resource_preview_shutdown(self) -> None:
+        service = self.existing_service()
+        if service is not None:
+            service.begin_training_resource_preview_shutdown()
 
     def query_training_history(
         self,
@@ -411,50 +402,44 @@ class ApplicationUiRuntime:
             expected_publication_generation=expected_publication_generation,
         )
 
-    def _publication_host(self, event_name: str) -> Any | None:
+    @staticmethod
+    def _validate_publication_event(event_name: str) -> None:
         from XBrainLab.backend.application.view_publication import (  # noqa: PLC0415
             APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
         )
 
         if event_name != APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT:
             raise ValueError("UI runtime exposes only application publications.")
-        return self._desktop_host()
 
     def subscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
-        host = self._publication_host(event_name)
-        defer_subscription = getattr(
-            host,
-            "_defer_application_runtime_subscription",
-            None,
-        )
-        if callable(defer_subscription) and defer_subscription(event_name, callback):
-            return
+        self._validate_publication_event(event_name)
         self._service().subscribe(event_name, callback)
 
     def unsubscribe(self, event_name: str, callback: Callable[..., Any]) -> None:
-        host = self._publication_host(event_name)
-        cancel_deferred = getattr(
-            host,
-            "_cancel_deferred_application_runtime_subscription",
-            None,
-        )
-        if callable(cancel_deferred) and cancel_deferred(event_name, callback):
-            return
-        service = self._existing_service()
+        self._validate_publication_event(event_name)
+        service = self.existing_service()
         if service is not None:
             service.unsubscribe(event_name, callback)
 
     def wait_for_background_tasks(self, timeout: float | None = None) -> bool:
         """Observe owned work without starting a service or binding a renderer."""
-        service = self._existing_service()
-        return service is None or service.wait_for_background_tasks(timeout=timeout)
+        service = self.existing_service()
+        try:
+            return service is None or service.wait_for_background_tasks(timeout=timeout)
+        except Exception:
+            logger.exception("Could not verify application background task shutdown")
+            return False
 
     def close(self) -> bool:
-        service = self._existing_service()
+        service = self.existing_service()
         if service is None:
             return True
-        service.close()
-        return bool(service.is_closed)
+        try:
+            service.close()
+            return bool(service.is_closed)
+        except Exception:
+            logger.exception("Could not finalize the application runtime")
+            return False
 
 
 @dataclass(frozen=True)
@@ -474,86 +459,10 @@ class _StudyTrainingTransientUiPort:
         self.study.training_state_service.unsubscribe(event_name, callback)
 
 
-def _declared_context_attribute(context: Any, name: str) -> Any | None:
-    """Read only attributes genuinely declared by a context or its type.
-
-    Dynamic proxies such as ``MagicMock`` manufacture arbitrary attributes and
-    parent chains on access. Treating those values as product ownership can
-    loop forever or silently bind the wrong runtime.
-    """
-    if context is None:
-        return None
-    try:
-        getattr_static(context, name)
-    except AttributeError:
-        return None
-    try:
-        return getattr(context, name)
-    except Exception:
-        return None
-
-
-def _declared_parent(context: Any) -> Any | None:
-    parent = _declared_context_attribute(context, "parent")
-    if not callable(parent):
-        return None
-    try:
-        return parent()
-    except Exception:
-        return None
-
-
-def _context_owners(context: Any) -> Iterator[Any]:
-    """Visit each widget and its declared desktop before climbing to its parent."""
-    visited: set[int] = set()
-    while context is not None and id(context) not in visited:
-        visited.add(id(context))
-        yield context
-        main_window = _declared_context_attribute(context, "main_window")
-        if main_window is not None:
-            yield main_window
-        context = _declared_parent(context)
-
-
-def find_study(context: Any) -> Any | None:
-    """Find the nearest Study object from a widget/panel/manager context."""
-    for owner in _context_owners(context):
-        study = _declared_context_attribute(owner, "study")
-        if study is not None:
-            return study
-    return None
-
-
 def application_ui_runtime(context: Any) -> ApplicationUiRuntime | None:
-    """Resolve the production UI runtime from a genuine Study context."""
-    study = find_study(context)
-    if not issubclass(type(study), Study):
-        return None
-    desktop_host = _find_desktop_runtime_host(context)
-    return ApplicationUiRuntime(
-        cast(Study, study),
-        ref(desktop_host) if desktop_host is not None else None,
-    )
-
-
-def _find_desktop_runtime_host(context: Any) -> Any | None:
-    """Find the MainWindow-like owner that binds visible publication delivery."""
-    for owner in _context_owners(context):
-        if callable(
-            getattr_static(owner, "_ensure_application_publication_renderer", None)
-        ):
-            return owner
-    return None
-
-
-def training_transient_ui_port(
-    context: Any,
-) -> TrainingTransientProgressPort | None:
-    """Resolve the notification-only Training progress adapter."""
-    study = find_study(context)
-    if not issubclass(type(study), Study):
-        return None
-    return _StudyTrainingTransientUiPort(cast(Study, study))
+    """Read only the binding supplied to this surface. Qt ancestry is unrelated."""
+    runtime = getattr(context, "application_runtime", None)
+    return runtime if isinstance(runtime, ApplicationUiRuntime) else None
 
 
 def resolve_application_port(
@@ -569,27 +478,8 @@ def has_real_application_context(context: Any) -> bool:
 
 def is_application_runtime_deferred(context: Any) -> bool:
     """Return whether first paint intentionally precedes command-runtime startup."""
-    study = find_study(context)
-    if not issubclass(type(study), Study):
-        return False
-    main_window = getattr(context, "main_window", None)
-    host = main_window if main_window is not None else context
-    return bool(
-        getattr(host, "_defer_initial_application_runtime", False)
-        and not application_runtime_initialized(context)
-    )
-
-
-def application_runtime_initialized(context: Any) -> bool:
-    """Read command-runtime readiness without constructing the service."""
-    study = find_study(context)
-    if not issubclass(type(study), Study):
-        return False
-    from XBrainLab.backend.application.runtime import (  # noqa: PLC0415
-        application_service_initialized,
-    )
-
-    return application_service_initialized(cast(Study, study))
+    runtime = context.application_runtime
+    return runtime is not None and runtime.deferred
 
 
 def get_application_view_publication(
@@ -664,23 +554,6 @@ def get_command_review_context(
     )
 
 
-def get_interpretation_review(
-    context: Any,
-    *,
-    expected_identity: InterpretationReviewIdentity | None = None,
-    runtime: ApplicationUiRuntime | None = None,
-) -> dict[str, Any]:
-    """Return the current review through the production ApplicationService."""
-    application_runtime = resolve_application_port(context, runtime)
-    if application_runtime is None:
-        raise ControllerCompatibilityUnavailableError(
-            CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
-        )
-    return application_runtime.get_interpretation_review(
-        expected_identity=expected_identity,
-    )
-
-
 def get_epoch_dialog_context(
     context: Any,
     *,
@@ -711,7 +584,7 @@ def get_training_model_signal_context(
     runtime: TrainingQueryPort | None = None,
 ) -> dict[str, Any] | None:
     """Read detached model-admission metadata through ApplicationService."""
-    query_port = runtime if runtime is not None else application_ui_runtime(context)
+    query_port = resolve_application_port(context, runtime)
     if query_port is None:
         return None
     try:
@@ -755,44 +628,6 @@ def get_preprocess_render_publication(
     return publication
 
 
-def get_dataset_split_dialog_binding(
-    context: Any,
-    *,
-    publication_generation: int,
-    runtime: ApplicationUiRuntime | None = None,
-    initial_specification: DatasetSplitSpecification | None = None,
-) -> DatasetSplitDialogBinding | None:
-    """Bind detached split context and preview callbacks to one generation."""
-    from XBrainLab.backend.application.dataset_split_preview import (  # noqa: PLC0415
-        DatasetSplitContextPublication,
-        DatasetSplitContextRequest,
-    )
-
-    application_runtime = resolve_application_port(context, runtime)
-    if application_runtime is None:
-        return None
-
-    request = DatasetSplitContextRequest(
-        publication_generation=publication_generation,
-    )
-    publication = application_runtime.get_dataset_split_context(request)
-    if not isinstance(publication, DatasetSplitContextPublication):
-        raise TypeError("Application runtime returned an invalid dataset split context")
-    if (
-        publication.request != request
-        or publication.generation != publication_generation
-    ):
-        raise ValueError("Dataset split context does not match the reviewed generation")
-
-    return DatasetSplitDialogBinding(
-        split_context=publication.context,
-        publication_generation=publication.generation,
-        preview_provider=application_runtime.get_dataset_split_preview,
-        preview_canceller=application_runtime.cancel_dataset_split_preview,
-        initial_specification=initial_specification,
-    )
-
-
 def blocked_reason(capability: CommandCapability | None, fallback: str) -> str:
     """Format a capability block reason for UI warnings/tooltips."""
     if capability is None:
@@ -800,6 +635,18 @@ def blocked_reason(capability: CommandCapability | None, fallback: str) -> str:
     if capability.reasons:
         return "\n".join(capability.reasons)
     return fallback
+
+
+def is_read_contention(result: CommandResult | None) -> bool:
+    """A read missed the Study lock, not a policy block on active work."""
+    return (
+        result is not None
+        and result.failed
+        and result.recoverable
+        and result.diagnostics.get("application_busy") is True
+        and result.diagnostics.get("state_preserved") is True
+        and not result.diagnostics.get("code")
+    )
 
 
 def is_stale_publication_result(result: Any) -> bool:
@@ -810,43 +657,18 @@ def is_stale_publication_result(result: Any) -> bool:
     )
 
 
-def _execute_runtime_command(
-    runtime: ApplicationCommandPort,
-    command: Command,
-    *,
-    expected_publication_generation: int | None,
-    operation_id: str | None = None,
-) -> CommandResult:
-    if operation_id is not None:
-        return runtime.execute(
-            command,
-            expected_publication_generation=expected_publication_generation,
-            operation_id=operation_id,
-        )
-    if expected_publication_generation is None:
-        return runtime.execute(command)
-    return runtime.execute(
-        command,
-        expected_publication_generation=expected_publication_generation,
-    )
-
-
 def cancel_application_operation(
     context: Any,
     operation_id: str,
     *,
-    runtime: ApplicationCommandPort
-    | EvaluationQueryPort
-    | VisualizationQueryPort
-    | None = None,
+    runtime: _OperationPort | None = None,
 ) -> bool:
     """Cancel one backend-owned operation without entering the command lock."""
     application_runtime = resolve_application_port(context, runtime)
-    canceller = getattr(application_runtime, "cancel_owned_operation", None)
-    if not callable(canceller):
+    if application_runtime is None:
         return False
     try:
-        return bool(canceller(operation_id))
+        return application_runtime.cancel_owned_operation(operation_id)
     except Exception:
         logger.exception("Could not cancel application operation %s", operation_id)
         return False
@@ -857,18 +679,14 @@ def fail_application_operation(
     operation_id: str,
     *,
     message: str,
-    runtime: ApplicationCommandPort
-    | EvaluationQueryPort
-    | VisualizationQueryPort
-    | None = None,
+    runtime: _OperationPort | None = None,
 ) -> bool:
     """Terminate ownership when a UI worker could not be scheduled."""
     application_runtime = resolve_application_port(context, runtime)
-    fail = getattr(application_runtime, "fail_owned_operation", None)
-    if not callable(fail):
+    if application_runtime is None:
         return False
     try:
-        fail(operation_id, message=message)
+        application_runtime.fail_owned_operation(operation_id, message=message)
     except Exception:
         logger.exception("Could not fail application operation %s", operation_id)
         return False
@@ -883,25 +701,12 @@ def get_application_operation(
 ) -> OwnedOperationSnapshot | None:
     """Read lock-independent application progress for visible status surfaces."""
     application_runtime = resolve_application_port(context, runtime)
-    getter = getattr(application_runtime, "get_owned_operation", None)
-    if not callable(getter):
+    if application_runtime is None:
         return None
     try:
-        snapshot = getter(operation_id)
+        return application_runtime.get_owned_operation(operation_id)
     except (KeyError, RuntimeError):
         return None
-    return cast("OwnedOperationSnapshot", snapshot)
-
-
-def _begin_runtime_operation(
-    runtime: ApplicationCommandPort,
-    command: Command,
-) -> str | None:
-    """Allocate product ownership when the supplied runtime supports it."""
-    begin = getattr(runtime, "begin_owned_operation", None)
-    if not callable(begin):
-        return None
-    return _operation_id(begin(command))
 
 
 def _operation_id(snapshot: object) -> str:
@@ -934,68 +739,11 @@ def execute_application_command(
             expected_publication_generation=expected_publication_generation,
             reviewed_preprocess_boundary=reviewed_preprocess_boundary,
         )
-    return _execute_runtime_command(
-        application_runtime,
-        command,
-        expected_publication_generation=expected_publication_generation,
+    if expected_publication_generation is None:
+        return application_runtime.execute(command)
+    return application_runtime.execute(
+        command, expected_publication_generation=expected_publication_generation
     )
-
-
-def request_application_shutdown_fence(
-    context: Any,
-    *,
-    runtime: ApplicationUiRuntime | None = None,
-) -> bool:
-    """Close command admission immediately without waiting for the command lock."""
-    application_runtime = resolve_application_port(context, runtime)
-    if application_runtime is None:
-        return False
-    application_runtime.request_shutdown_fence()
-    return True
-
-
-def release_application_shutdown_fence(
-    context: Any,
-    *,
-    runtime: ApplicationUiRuntime | None = None,
-) -> bool:
-    """Reopen command admission immediately after a cancelled close attempt."""
-    application_runtime = resolve_application_port(context, runtime)
-    if application_runtime is None:
-        return False
-    released = application_runtime.release_shutdown_fence()
-    return released is not False
-
-
-def application_background_tasks_idle(
-    context: Any,
-    *,
-    timeout: float | None = 0.0,
-    runtime: ApplicationUiRuntime | None = None,
-) -> bool:
-    """Observe application-owned worker completion without blocking the GUI."""
-    application_runtime = resolve_application_port(context, runtime)
-    waiter = getattr(application_runtime, "wait_for_background_tasks", None)
-    if not callable(waiter):
-        return True
-    try:
-        return bool(waiter(timeout=timeout))
-    except Exception:
-        logger.exception("Could not verify application background task shutdown")
-        return False
-
-
-def close_application_runtime(context: Any) -> bool:
-    """Close the existing application runtime without constructing a new one."""
-    application_runtime = application_ui_runtime(context)
-    closer = getattr(application_runtime, "close", None)
-    if not callable(closer):
-        return True
-    try:
-        return bool(closer())
-    except Exception:
-        logger.exception("Could not finalize the application runtime")
-        return False
 
 
 def execute_application_command_async(
@@ -1035,7 +783,7 @@ def execute_application_command_async(
         return False
 
     try:
-        operation_id = _begin_runtime_operation(application_runtime, command)
+        operation_id = _operation_id(application_runtime.begin_owned_operation(command))
     except PreconditionError:
         return False
     except Exception:
@@ -1050,14 +798,13 @@ def execute_application_command_async(
             on_result=on_result,
             on_error=on_error,
         )
-        if operation_id is not None and on_operation_started is not None:
+        if on_operation_started is not None:
             # Expose the identity before the scheduler may block or run the worker.
             on_operation_started(operation_id)
         started = QtApplicationCommandRunner(
             context=context,
             command=command,
-            execute=lambda: _execute_runtime_command(
-                application_runtime,
+            execute=lambda: application_runtime.execute(
                 command,
                 expected_publication_generation=expected_publication_generation,
                 operation_id=operation_id,
@@ -1072,7 +819,7 @@ def execute_application_command_async(
     except Exception:
         logger.exception("Could not schedule async application command")
         started = False
-    if not started and operation_id is not None:
+    if not started:
         fail_application_operation(
             context,
             operation_id,

@@ -1,9 +1,9 @@
 from dataclasses import replace
 from threading import Thread
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 
 from tests.summary_data import raw_summary_row
 from XBrainLab.backend.application.runtime import get_application_service
@@ -39,51 +39,27 @@ def test_mainwindow_owns_publication_renderer_before_assistant_init(main_window)
     assert renderer.parent() is main_window
 
 
-def test_assistant_first_start_installs_desktop_publication_owner(make_main_window):
-    observations = {}
+def test_assistant_first_start_installs_desktop_publication_owner(lazy_window):
+    from XBrainLab.ui.components.agent_manager import AgentManager
 
-    class RecordingAgentManager(QObject):
-        status_message_received = pyqtSignal(str)
+    def create_manager(window, study, *, application_service):
+        assert window._application_publication_renderer.service is application_service
+        return AgentManager(window, study, application_service=application_service)
 
-        def __init__(
-            self,
-            main_window,
-            study,
-            *,
-            application_service,
-        ):
-            super().__init__(main_window)
-            observations["renderer_before_manager"] = (
-                main_window._application_publication_renderer is not None
-            )
-            observations["service"] = application_service
-            self.chat_dock = None
-
-        def init_ui(self):
-            observations["ui_initialized"] = True
-
-        def connect_visualization_monitor(self):
-            return None
-
-    with (
-        patch.object(MainWindow, "_schedule_startup_prewarm"),
-        patch(
-            "XBrainLab.ui.main_window._load_agent_manager_class",
-            return_value=RecordingAgentManager,
-        ),
+    assert lazy_window._application_publication_renderer is None
+    with patch(
+        "XBrainLab.ui.main_window._load_agent_manager_class",
+        return_value=create_manager,
     ):
-        window = make_main_window()
-        assert window._application_publication_renderer is None
+        lazy_window.init_agent()
 
-        window.init_agent()
-
-    renderer = window._application_publication_renderer
-    assert renderer is not None
-    assert observations == {
-        "renderer_before_manager": True,
-        "service": renderer.service,
-        "ui_initialized": True,
-    }
+    manager = lazy_window.agent_manager
+    assert (
+        manager.application_service
+        is lazy_window._application_publication_renderer.service
+    )
+    assert manager.chat_panel is not None
+    assert manager.chat_dock is not None
 
 
 def _dataset_panel(window: MainWindow):
@@ -113,19 +89,11 @@ def test_mainwindow_replays_initial_publication_after_deferred_startup(
     study = window.study
     assert window._application_publication_renderer is None
     assert application_service_initialized(study) is False
-    assert window._deferred_application_subscriptions
     assert dataset.sidebar.import_btn.isEnabled() is False
 
-    with patch.object(
-        dataset,
-        "rebind_application_publication_port",
-    ) as rebind_dataset:
-        renderer = window._ensure_application_publication_renderer()
-
+    renderer = window._ensure_application_publication_renderer()
     assert renderer is not None
-    rebind_dataset.assert_not_called()
     assert application_service_initialized(study) is True
-    assert window._deferred_application_subscriptions == []
     publication = renderer.service.get_view_publication()
     qtbot.waitUntil(
         lambda: (dataset._last_application_revision >= publication.revision),
@@ -141,6 +109,111 @@ def test_mainwindow_replays_initial_publication_after_deferred_startup(
     assert dataset.sidebar.import_btn.isEnabled() is True
 
 
+def test_panel_opened_during_shell_retry_must_finish_before_ack(main_window, qtbot):
+    renderer = main_window._application_publication_renderer
+    qtbot.waitUntil(lambda: renderer.pending_publication is None)
+    service, terminal = _observe_training_terminal(main_window)
+    info = main_window.info_service
+    render = info.render_publication
+
+    def open_panel(publication):
+        main_window._materialize_panel(1)
+        return render(publication)
+
+    with patch.object(info, "render_publication", return_value=False):
+        assert service.publication_lifecycle.publish_training_terminal_state() is False
+        revision = service.get_view_publication().revision
+        qtbot.waitUntil(
+            lambda: main_window.dataset_panel._last_application_revision == revision
+        )
+    with patch.object(info, "render_publication", side_effect=open_panel):
+        assert renderer._attempt_pending_render() is False
+        assert main_window.preprocess_panel._last_application_revision < revision
+        assert not terminal
+    qtbot.waitUntil(lambda: len(terminal) == 1)
+    assert main_window.preprocess_panel._last_application_revision == revision
+
+
+def test_desktop_dispatches_once_to_all_open_panels(main_window, qtbot):
+    from XBrainLab.backend.application.view_publication import (
+        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
+    )
+
+    renderer = main_window._application_publication_renderer
+    service = renderer.service
+    qtbot.waitUntil(lambda: renderer.pending_publication is None)
+    initial = service.get_view_publication()
+    panels = [main_window._materialize_panel(i) for i in range(5)]
+    assert len(service._observers[APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT]) == 1
+    qtbot.waitUntil(
+        lambda: all(p._last_application_revision == initial.revision for p in panels)
+    )
+
+    service, terminal = _observe_training_terminal(main_window)
+    dataset, preprocess = panels[:2]
+    with (
+        patch.object(dataset, "update_panel", return_value=False),
+        patch.object(preprocess, "update_panel", wraps=preprocess.update_panel) as draw,
+        patch.object(
+            main_window.info_service,
+            "render_publication",
+            wraps=main_window.info_service.render_publication,
+        ) as info,
+    ):
+        assert service.publication_lifecycle.publish_training_terminal_state() is False
+        revision = service.get_view_publication().revision
+        qtbot.waitUntil(
+            lambda: all(p._last_application_revision == revision for p in panels[1:])
+        )
+        assert renderer._attempt_pending_render() is False
+        assert terminal == []
+        draw.assert_called_once()
+        info.assert_called_once()
+    qtbot.waitUntil(lambda: len(terminal) == 1)
+    assert dataset._last_application_revision == revision
+
+
+def test_unmounted_panel_with_desktop_runtime_subscribes_independently(
+    main_window, qtbot
+):
+    from XBrainLab.ui.panels.preprocess.panel import PreprocessPanel
+
+    panel = PreprocessPanel(
+        main_window, publication_port=main_window.application_runtime
+    )
+    qtbot.addWidget(panel)
+    service, terminal = _observe_training_terminal(main_window)
+    service.publication_lifecycle.publish_training_terminal_state()
+    revision = service.get_view_publication().revision
+    qtbot.waitUntil(lambda: panel._last_application_revision == revision)
+    qtbot.waitUntil(lambda: len(terminal) == 1)
+
+
+def test_desktop_failure_does_not_starve_other_panels(main_window, qtbot):
+    renderer = main_window._application_publication_renderer
+    preprocess = main_window._materialize_panel(1)
+    qtbot.waitUntil(lambda: renderer.pending_publication is None)
+    service, terminal = _observe_training_terminal(main_window)
+    with (
+        patch.object(
+            main_window.dataset_panel,
+            "_apply_publication_inline",
+            side_effect=RuntimeError("inline failure"),
+        ),
+        patch.object(
+            main_window.info_service,
+            "render_publication",
+            side_effect=RuntimeError("shell failure"),
+        ),
+    ):
+        assert service.publication_lifecycle.publish_training_terminal_state() is False
+        revision = service.get_view_publication().revision
+        qtbot.waitUntil(lambda: preprocess._last_application_revision == revision)
+        assert terminal == []
+    qtbot.waitUntil(lambda: len(terminal) == 1)
+    assert main_window.dataset_panel._last_application_revision == revision
+
+
 def test_mainwindow_rebinds_dataset_publication_after_service_reinitialization(
     main_window,
     qtbot,
@@ -151,9 +224,15 @@ def test_mainwindow_rebinds_dataset_publication_after_service_reinitialization(
     from PyQt6 import sip
 
     original_service = original_renderer.service
+    preprocess = main_window._materialize_panel(1)
+    service, terminal = _observe_training_terminal(main_window)
+    service.publication_lifecycle.publish_training_terminal_state()
+    qtbot.waitUntil(lambda: len(terminal) == 1)
+    old_revision = preprocess._last_application_revision
     previous = main_window.dataset_panel._application_render_ledger
 
-    main_window.study._application_service = None
+    original_service.close()
+    assert original_service.is_closed
     replacement_renderer = main_window._ensure_application_publication_renderer()
 
     assert replacement_renderer is not None
@@ -161,6 +240,9 @@ def test_mainwindow_rebinds_dataset_publication_after_service_reinitialization(
     assert replacement_renderer.service is not original_service
     assert original_renderer._disposed is True
     qtbot.waitUntil(lambda: sip.isdeleted(previous), timeout=1000)
+    revision = replacement_renderer.service.get_view_publication().revision
+    assert revision < old_revision
+    qtbot.waitUntil(lambda: preprocess._last_application_revision == revision)
     dataset_port = main_window.dataset_panel._publication_port
     assert dataset_port is not None
     assert (
@@ -185,8 +267,7 @@ def test_mainwindow_does_not_rebuild_or_rebind_publication_while_unavailable(
     main_window._application_publication_renderer = None
     main_window.study._application_service = None
     main_window._closing_in_progress = closing
-    rebind = MagicMock()
-    main_window.dataset_panel.rebind_application_publication_port = rebind
+    ledger = main_window.dataset_panel._application_render_ledger
 
     with (
         patch("XBrainLab.ui.main_window.sip.isdeleted", return_value=deleted),
@@ -197,7 +278,7 @@ def test_mainwindow_does_not_rebuild_or_rebind_publication_while_unavailable(
         assert main_window._ensure_application_publication_renderer() is None
 
     get_service.assert_not_called()
-    rebind.assert_not_called()
+    assert main_window.dataset_panel._application_render_ledger is ledger
     assert main_window.study._application_service is None
 
 

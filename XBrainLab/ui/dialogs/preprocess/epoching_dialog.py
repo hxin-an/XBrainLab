@@ -4,14 +4,13 @@ Provides controls for selecting events, specifying the time window
 (tmin/tmax), and optionally applying baseline correction.
 """
 
-from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from PyQt6.QtCore import QEvent, QSignalBlocker, QSize, Qt
 from PyQt6.QtGui import QShowEvent
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
     QAbstractSpinBox,
     QCheckBox,
     QDialogButtonBox,
@@ -19,13 +18,9 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -35,45 +30,20 @@ from XBrainLab.backend.application.epoch_context import (
     EpochContextAvailabilityCode,
     EpochWindowMode,
     build_epoch_confirmation_requirement,
-    epoch_handoff_matches_context,
     validated_epoch_context_availability,
     validated_epoch_window_mode,
 )
-from XBrainLab.backend.event_semantics import event_code_sort_key
 from XBrainLab.ui.components.modal_presentation import show_warning
-from XBrainLab.ui.components.presentation import fit_table_to_all_rows
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import (
     checkbox_stylesheet,
-    configure_dark_table,
+    dialog_scroll_area,
     normalize_dialog_button_box,
 )
 from XBrainLab.ui.dialogs.preprocess.common import create_preprocess_switch
 from XBrainLab.ui.styles.stylesheets import Stylesheets
 
-
-def _label_source_display(value: object) -> str:
-    text = str(value or "").strip()
-    return {
-        "bids_events": "BIDS events",
-        "loaded_label_files": "loaded label files",
-        "external_files": "loaded label files",
-        "embedded_events": "labels inside EEG files",
-        "internal_events": "labels inside EEG files",
-    }.get(text, text.replace("_", " ") if text else "import")
-
-
-def _placement_mode_display(values: list[str]) -> str:
-    labels = {
-        "internal_events": "Events inside EEG files",
-        "eeg_event": "EEG event order",
-        "time_field": "Label time",
-        "interval": "Label interval",
-        "event_code": "Label event code",
-    }
-    displayed = [labels.get(value, value.replace("_", " ")) for value in values]
-    return ", ".join(displayed) if displayed else "Manual event selection"
-
+from .epoch_events import epoch_draft, event_table
 
 _BASELINE_ORDER_ERROR = "Baseline start must be less than or equal to baseline end."
 _BASELINE_WINDOW_ERROR = "Baseline must stay inside the EEG epoch time window."
@@ -196,35 +166,19 @@ def validate_epoch_submission(
 
 
 class EpochingDialog(BaseDialog):
-    """Dialog for configuring epoching parameters (time-lock).
-
-    Allows selection of events, time window (tmin, tmax), and baseline
-    correction. Displays duration info and warnings for short epochs.
-
-    Attributes:
-        params: Tuple of (baseline, selected_events, tmin, tmax) after acceptance.
-        event_list: QTableWidget displaying available event types.
-        tmin_spin: QDoubleSpinBox for epoch start time.
-        tmax_spin: QDoubleSpinBox for epoch end time.
-        duration_label: QLabel showing computed epoch duration.
-        warning_label: QLabel showing duration warnings.
-        baseline_check: QCheckBox to enable/disable baseline correction.
-        b_min_spin: QDoubleSpinBox for baseline start time.
-        b_max_spin: QDoubleSpinBox for baseline end time.
-
-    """
+    """Review event choices, time window and baseline before epoch creation."""
 
     def __init__(
         self,
         parent,
         *,
-        epoch_context: dict,
-        epoch_handoff: dict | None = None,
+        epoch_context: dict[str, Any],
+        epoch_handoff: dict[str, Any] | None = None,
         assistant_suggestions: dict[str, str] | None = None,
     ):
         if not isinstance(epoch_context, dict):
             raise TypeError("epoch_context must be a detached dictionary")
-        self.epoch_context = self._normalized_epoch_context(
+        self.epoch_context = epoch_draft(
             epoch_context,
             epoch_handoff,
             assistant_suggestions,
@@ -282,12 +236,7 @@ class EpochingDialog(BaseDialog):
         content_layout.setSpacing(8)
         content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        scroll = QScrollArea()
-        scroll.setObjectName("EpochDialogContentScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll = dialog_scroll_area("EpochDialogContentScroll")
         scroll.setWidget(content)
         self.content_scroll = scroll
 
@@ -308,86 +257,46 @@ class EpochingDialog(BaseDialog):
         if self.epoch_context.get("has_import_hint"):
             content_layout.addWidget(self._build_import_hint_card())
 
-        # 1. Event Selection
+        content_layout.addWidget(self._events_card())
+        content_layout.addWidget(self._window_card())
+        content_layout.addWidget(self._baseline_card())
+        layout.addWidget(scroll, stretch=1)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        cancel_button = QPushButton("Cancel")
+        cancel_button.setObjectName("EpochSecondaryButton")
+        cancel_button.clicked.connect(self.reject)
+        footer.addWidget(cancel_button)
+        footer.addStretch()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        normalize_dialog_button_box(buttons, ok_text="Confirm")
+        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_button is not None:
+            ok_button.setObjectName("EpochPrimaryButton")
+            self.create_button = ok_button
+        buttons.accepted.connect(self.accept)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
+
+        # Connect only after every field participating in validation exists.
+        self.event_list.itemChanged.connect(self.update_duration_info)
+        self.tmin_spin.valueChanged.connect(self.update_duration_info)
+        self.tmax_spin.valueChanged.connect(self.update_duration_info)
+        self.update_duration_info()
+
+    def _events_card(self) -> QFrame:
         event_group, _, event_layout = self._build_section_card("Events")
         event_layout.setSpacing(6)
         event_hint = QLabel(self._event_hint_text())
         event_hint.setWordWrap(True)
         event_layout.addWidget(event_hint)
-        event_list = QTableWidget()
-        self.event_list = event_list
-        event_list.setColumnCount(4)
-        event_list.setHorizontalHeaderLabels(["Use", "Event", "Type", "Count"])
-        configure_dark_table(event_list, object_name="EpochEventTable")
-        event_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        event_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        event_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        event_list.setShowGrid(False)
-        # This public, visible table is the downstream projection of the
-        # backend-owned applied handoff.  It deliberately includes kept
-        # non-class events: the checked rows below are only the supervised
-        # epoch selection, not the import's complete event catalog.
-        event_list.setProperty(
-            "appliedEventCatalog",
-            self._applied_event_catalog_evidence(),
-        )
-        event_vertical_header = event_list.verticalHeader()
-        if event_vertical_header is not None:
-            event_vertical_header.setDefaultSectionSize(25)
-            event_vertical_header.setMinimumSectionSize(24)
+        self.event_list = event_table(self.epoch_context)
+        event_layout.addWidget(self.event_list)
+        return event_group
 
-        available_events = self.epoch_context.get("available_events") or []
-
-        recommended_events = set(self.epoch_context.get("recommended_events") or [])
-        rows = []
-        for event in sorted(available_events, key=self._event_item_sort_key):
-            event_name = str(event.get("name") or "").strip()
-            if not event_name:
-                continue
-            rows.append((event_name, event))
-
-        event_list.setRowCount(len(rows))
-        for row, (event_name, event) in enumerate(rows):
-            use_item = QTableWidgetItem("")
-            use_item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled
-                | Qt.ItemFlag.ItemIsUserCheckable
-                | Qt.ItemFlag.ItemIsSelectable
-            )
-            use_item.setCheckState(
-                Qt.CheckState.Checked
-                if event_name in recommended_events
-                else Qt.CheckState.Unchecked
-            )
-            event_list.setItem(row, 0, use_item)
-
-            count = event.get("count")
-            fields = (
-                event_name,
-                "Training label"
-                if event_name in recommended_events
-                else "Available event",
-                f"{count} events" if count is not None else "-",
-            )
-            tooltip = f"{event_name}: {count} event(s)" if count is not None else ""
-            if tooltip:
-                use_item.setToolTip(tooltip)
-            for column, text in enumerate(fields, 1):
-                item = QTableWidgetItem(text)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if tooltip:
-                    item.setToolTip(tooltip)
-                event_list.setItem(row, column, item)
-
-        event_header = event_list.horizontalHeader()
-        if event_header is not None:
-            event_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-            event_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        fit_table_to_all_rows(event_list)
-        event_layout.addWidget(event_list)
-        content_layout.addWidget(event_group)
-
-        # 2. Parameters
+    def _window_card(self) -> QFrame:
         param_group, _, param_layout = self._build_section_card("Time Window")
         window_mode_text = self._window_mode_text()
         if window_mode_text:
@@ -442,9 +351,9 @@ class EpochingDialog(BaseDialog):
         window_grid.setColumnStretch(4, 1)
         param_layout.addLayout(window_grid)
 
-        content_layout.addWidget(param_group)
+        return param_group
 
-        # Baseline
+    def _baseline_card(self) -> QFrame:
         suggested_baseline = self.epoch_context.get("suggested_baseline")
         baseline_check = create_preprocess_switch(
             checked=self._baseline_is_inside_window(suggested_baseline)
@@ -517,32 +426,7 @@ class EpochingDialog(BaseDialog):
         baseline_layout.addWidget(baseline_content)
         baseline_content.setEnabled(baseline_check.isChecked())
 
-        content_layout.addWidget(baseline_group)
-        layout.addWidget(scroll, stretch=1)
-
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 0, 0)
-        cancel_button = QPushButton("Cancel")
-        cancel_button.setObjectName("EpochSecondaryButton")
-        cancel_button.clicked.connect(self.reject)
-        footer.addWidget(cancel_button)
-        footer.addStretch()
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-        normalize_dialog_button_box(buttons, ok_text="Confirm")
-        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if ok_button is not None:
-            ok_button.setObjectName("EpochPrimaryButton")
-            self.create_button = ok_button
-        buttons.accepted.connect(self.accept)
-        footer.addWidget(buttons)
-        layout.addLayout(footer)
-
-        # Connect only after every field participating in validation exists.
-        event_list.itemChanged.connect(self.update_duration_info)
-        self.tmin_spin.valueChanged.connect(self.update_duration_info)
-        self.tmax_spin.valueChanged.connect(self.update_duration_info)
-        self.update_duration_info()
+        return baseline_group
 
     def _fit_to_visible_content(self) -> None:
         """Fit content height, retaining screen-bounded scrolling for long forms."""
@@ -764,124 +648,6 @@ class EpochingDialog(BaseDialog):
             return ""
         return self.context_availability.window_explanation
 
-    @staticmethod
-    def _normalized_epoch_context(
-        epoch_context: dict,
-        epoch_handoff: dict | None,
-        assistant_suggestions: dict[str, str] | None,
-    ) -> dict:
-        context = dict(epoch_context)
-        handoff = dict(epoch_handoff or {})
-        if handoff:
-            if not epoch_handoff_matches_context(context, handoff):
-                reason = (
-                    "The import handoff does not match this EEG epoch setup. "
-                    "Reopen Time Epoching from the current dataset."
-                )
-                context["context_availability"] = EpochContextAvailability.unavailable(
-                    EpochContextAvailabilityCode.INVALID_CONTEXT,
-                    reason,
-                ).to_payload()
-                context.update(
-                    {
-                        "recommended_events": [],
-                        "epoch_handoff": handoff,
-                        "handoff_ready": False,
-                        "handoff_blockers": [reason],
-                    }
-                )
-                return context
-            blockers = [str(item) for item in handoff.get("supervised_blockers", [])]
-            ready = bool(handoff.get("ready")) and not blockers
-
-            def handoff_values(key: str) -> list[str]:
-                return [
-                    text
-                    for item in handoff.get(key) or []
-                    if (text := str(item).strip())
-                ]
-
-            placement_modes = handoff_values("placement_modes")
-            context.update(
-                {
-                    "source": _label_source_display(handoff.get("label_source")),
-                    "placement_method": (
-                        placement_modes[0] if placement_modes else "manual"
-                    ),
-                    "placement_label": _placement_mode_display(placement_modes),
-                    "recommended_events": handoff_values("default_epoch_events")
-                    if ready
-                    else [],
-                    "has_import_hint": True,
-                    "epoch_handoff": handoff,
-                    "handoff_ready": ready,
-                    "handoff_blockers": blockers,
-                }
-            )
-
-        suggestions = dict(assistant_suggestions or {})
-        target_event = str(suggestions.get("target_event") or "").strip()
-        if target_event:
-            context["recommended_events"] = [target_event]
-        with suppress(KeyError, TypeError, ValueError):
-            context["suggested_t_min"] = float(suggestions["t_min"])
-        with suppress(KeyError, TypeError, ValueError):
-            context["suggested_t_max"] = float(suggestions["t_max"])
-        if suggestions:
-            context["assistant_suggestions"] = suggestions
-        return context
-
-    def _applied_event_catalog_evidence(self) -> list[dict[str, object]]:
-        """Project the applied backend catalog for visible downstream evidence.
-
-        ``epoch_handoff`` is detached from the ApplicationService publication;
-        the table only exposes an immutable semantic projection, never mutable
-        application state.  Per-recording duplicates are merged by event value
-        so a reviewed BIDS value remains one auditable choice with all source
-        recordings retained.
-        """
-        handoff = self.epoch_context.get("epoch_handoff")
-        if not isinstance(handoff, dict):
-            return []
-        catalog = handoff.get("event_catalog")
-        if not isinstance(catalog, list):
-            return []
-        grouped: dict[str, dict[str, object]] = {}
-        sources: dict[str, dict[str, None]] = {}
-        for row in catalog:
-            if not isinstance(row, dict):
-                return []
-            event_value = str(row.get("raw_value") or "").strip()
-            event_role = str(row.get("role") or "").strip()
-            keep_event = row.get("keep_event")
-            use_as_class = row.get("use_as_class")
-            class_name = str(row.get("class_name") or "").strip()
-            source = str(row.get("target_file") or row.get("carrier") or "").strip()
-            if (
-                not event_value
-                or not event_role
-                or not isinstance(keep_event, bool)
-                or not isinstance(use_as_class, bool)
-                or (use_as_class and not class_name)
-                or not source
-            ):
-                return []
-            current = {
-                "event_value": event_value,
-                "event_role": event_role,
-                "keep_event": keep_event,
-                "use_as_class": use_as_class,
-                "class_name": class_name,
-            }
-            # A value can only collapse to one row when all recordings agree.
-            if grouped.setdefault(event_value, current) != current:
-                return []
-            sources.setdefault(event_value, {})[source] = None
-        return [
-            {**grouped[key], "sources": list(sources[key])}
-            for key in sorted(grouped, key=str.casefold)
-        ]
-
     def _refresh_confirmation_requirement(self, events: list[str]) -> None:
         previous = self.confirmation_requirement or {}
         requirement = (
@@ -919,11 +685,6 @@ class EpochingDialog(BaseDialog):
         ):
             return "Import choices are available for this EEG epoch setup."
         return ""
-
-    @staticmethod
-    def _event_item_sort_key(item: dict) -> tuple[int, int | str]:
-        text = str(item.get("name") or "").strip()
-        return event_code_sort_key(text)
 
     @staticmethod
     def _dialog_style() -> str:

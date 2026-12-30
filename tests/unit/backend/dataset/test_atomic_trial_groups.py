@@ -5,6 +5,7 @@ import time
 import numpy as np
 import pytest
 
+from tests.unit.backend.dataset.allocation_fixtures import allocation_epochs
 from tests.unit.backend.recording_fixtures import recording_epochs
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
@@ -32,9 +33,8 @@ def _atomic_epochs() -> Epochs:
     )
 
 
-def _assert_groups_are_atomic(
-    epoch_data: Epochs, split_masks: list[np.ndarray]
-) -> None:
+def _assert_groups_are_atomic(epoch_data: Epochs, dataset: Dataset) -> None:
+    split_masks = [dataset.train_mask, dataset.val_mask, dataset.test_mask]
     group_ids = epoch_data.get_trial_group_list()
     for group_id in np.unique(group_ids):
         group_mask = group_ids == group_id
@@ -82,31 +82,9 @@ def test_trial_kfold_rejects_one_fold_before_any_split_is_materialized():
 
 def _multi_subject_kfold_epochs(subject_count: int = 2) -> Epochs:
     """A real Epochs container with seven atomic groups per subject."""
-    epoch_data = Epochs([])
-    group_sizes = [2, 1, 1, 1, 1, 1, 1]
-    subjects: list[int] = []
-    groups: list[int] = []
-    labels: list[int] = []
-    group_id = 0
-    for subject in range(subject_count):
-        for size in group_sizes:
-            subjects.extend([subject] * size)
-            groups.extend([group_id] * size)
-            labels.extend([group_id % 2] * size)
-            group_id += 1
-    count = len(subjects)
-    epoch_data.data = np.zeros((count, 1, 8), dtype=np.float32)
-    epoch_data.subject = np.asarray(subjects)
-    epoch_data.session = np.zeros(count, dtype=int)
-    epoch_data.label = np.asarray(labels)
-    epoch_data.idx = np.arange(count)
-    epoch_data.trial_group = np.asarray(groups)
-    epoch_data.subject_map = {
-        subject: f"S{subject + 1:02d}" for subject in range(subject_count)
-    }
-    epoch_data.session_map = {0: "ses-1"}
-    epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    return epoch_data
+    sizes = np.tile([2, 1, 1, 1, 1, 1, 1], subject_count)
+    groups = np.repeat(np.arange(len(sizes)), sizes)
+    return allocation_epochs(groups % 2, groups, subjects=groups // 7)
 
 
 @pytest.mark.parametrize("training_type", [TrainingType.FULL, TrainingType.IND])
@@ -242,16 +220,7 @@ def test_individual_subject_kfold_is_rejected_by_the_public_config_contract() ->
 
 @pytest.mark.parametrize("fold_count", [2, 3, 5, 7])
 def test_subject_kfold_generates_exact_folds_for_full_scope(fold_count: int) -> None:
-    epoch_data = Epochs([])
-    epoch_data.data = np.zeros((7, 1, 8), dtype=np.float32)
-    epoch_data.subject = np.arange(7, dtype=int)
-    epoch_data.session = np.zeros(7, dtype=int)
-    epoch_data.label = np.asarray([0, 1, 0, 1, 0, 1, 0])
-    epoch_data.idx = np.arange(7)
-    epoch_data.trial_group = np.arange(7)
-    epoch_data.subject_map = {index: f"S{index:02d}" for index in range(7)}
-    epoch_data.session_map = {0: "ses-0"}
-    epoch_data.label_map = {0: "class-a", 1: "class-b"}
+    epoch_data = allocation_epochs(np.arange(7) % 2, subjects=np.arange(7))
     config = _kfold(TrainingType.FULL, SplitByType.SUBJECT, fold_count)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -269,7 +238,7 @@ def test_generator_joint_high_trial_ratios_reject_oversized_targets():
 
 
 def test_joint_ratio_allocation_rejects_oversized_targets_even_with_multilabel_train():
-    epoch_data = _four_atomic_group_epochs([0, 1, 0, 1, 0, 1])
+    epoch_data = allocation_epochs([0, 1, 0, 1, 0, 1])
     epoch_data.trial_group = np.repeat(np.arange(3), 2)
     config = _trial_ratios(validation="0.8", test="0.8")
 
@@ -308,18 +277,8 @@ def test_generator_split_masks_and_materialization_digest_are_deterministic():
 
 def _many_balanced_atomic_trial_epochs() -> Epochs:
     """Build the Zhou2020-scale trial scope without loading EEG payloads."""
-    group_count = 1719
-    epoch_data = Epochs([])
-    epoch_data.data = np.zeros((group_count, 1, 8), dtype=np.float32)
-    epoch_data.subject = np.zeros(group_count, dtype=int)
-    epoch_data.session = np.arange(group_count, dtype=int) % 7
-    epoch_data.label = np.arange(group_count, dtype=int) % 4
-    epoch_data.idx = np.arange(group_count)
-    epoch_data.trial_group = np.arange(group_count)
-    epoch_data.subject_map = {0: "S01"}
-    epoch_data.session_map = {session: f"ses-{session}" for session in range(7)}
-    epoch_data.label_map = {label: f"class-{label}" for label in range(4)}
-    return epoch_data
+    trials = np.arange(1719)
+    return allocation_epochs(trials % 4, sessions=trials % 7)
 
 
 @pytest.mark.parametrize(
@@ -403,44 +362,7 @@ def test_generator_mixed_units_keep_required_partitions_nonempty(test_type, val_
         assert not test_sessions & set(epoch_data.session[dataset.val_mask & scope])
         assert (dataset.val_mask & scope).any()
         assert (dataset.train_mask & scope).any()
-    _assert_groups_are_atomic(
-        epoch_data, [dataset.train_mask, dataset.val_mask, dataset.test_mask]
-    )
-
-
-def _four_atomic_group_epochs(labels: list[int]) -> Epochs:
-    epoch_data = Epochs([])
-    count = len(labels)
-    epoch_data.data = np.zeros((count, 1, 8), dtype=np.float32)
-    epoch_data.subject = np.zeros(count, dtype=int)
-    epoch_data.session = np.zeros(count, dtype=int)
-    epoch_data.label = np.asarray(labels)
-    epoch_data.idx = np.arange(count)
-    epoch_data.trial_group = np.arange(count)
-    epoch_data.subject_map = {0: "S01"}
-    epoch_data.session_map = {0: "ses-0"}
-    epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    return epoch_data
-
-
-def _grouped_epochs(
-    labels: list[int], trial_groups: list[int], sessions: list[int]
-) -> Epochs:
-    """Build a minimal real Epochs carrier for allocation counterexamples."""
-    epoch_data = Epochs([])
-    count = len(labels)
-    epoch_data.data = np.zeros((count, 1, 8), dtype=np.float32)
-    epoch_data.subject = np.zeros(count, dtype=int)
-    epoch_data.session = np.asarray(sessions)
-    epoch_data.label = np.asarray(labels)
-    epoch_data.idx = np.arange(count)
-    epoch_data.trial_group = np.asarray(trial_groups)
-    epoch_data.subject_map = {0: "S01"}
-    epoch_data.session_map = {
-        session: f"ses-{session}" for session in sorted(set(sessions))
-    }
-    epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    return epoch_data
+    _assert_groups_are_atomic(epoch_data, dataset)
 
 
 @pytest.mark.parametrize(
@@ -452,7 +374,7 @@ def test_mixed_non_cv_trial_test_and_session_validation_is_rejected(
 ):
     # Greedy test group 0 leaves only session 1 for validation and no train.
     # Group 1 test + session 0 validation leaves atomic group 2 (both classes).
-    epoch_data = _grouped_epochs(
+    epoch_data = allocation_epochs(
         labels=[0, 0, 0, 1],
         trial_groups=[0, 1, 2, 2],
         sessions=[0, 1, 1, 1],
@@ -468,21 +390,16 @@ def test_mixed_non_cv_trial_test_and_session_validation_is_rejected(
         DatasetGenerator(epoch_data, config).generate()
 
 
-def test_class_aware_kfold_rebalances_a_layout_that_round_robin_would_break():
-    epoch_data = _four_atomic_group_epochs([1, 0, 1, 0])
-    config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
-
-    datasets = DatasetGenerator(epoch_data, config).generate()
-
-    assert len(datasets) == 2
-    assert all(
-        set(epoch_data.label[item.train_mask].tolist()) == {0, 1} for item in datasets
-    )
-
-
-def test_class_aware_kfold_repairs_a_greedy_three_group_counterexample():
-    epoch_data = _four_atomic_group_epochs([0, 1, 0, 1])
-    epoch_data.trial_group = np.asarray([0, 1, 2, 2])
+@pytest.mark.parametrize(
+    "labels,groups",
+    [
+        pytest.param([1, 0, 1, 0], [0, 1, 2, 3], id="round-robin-breaks-coverage"),
+        pytest.param([0, 1, 0, 1], [0, 1, 2, 2], id="three-groups-need-repair"),
+    ],
+)
+def test_class_aware_kfold_keeps_classes_in_train(labels, groups):
+    epoch_data = allocation_epochs(labels)
+    epoch_data.trial_group = np.asarray(groups)
     config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -494,7 +411,7 @@ def test_class_aware_kfold_repairs_a_greedy_three_group_counterexample():
 
 
 def test_class_aware_kfold_blocks_when_no_atomic_assignment_can_keep_train_classes():
-    epoch_data = _four_atomic_group_epochs([0, 0, 0, 1])
+    epoch_data = allocation_epochs([0, 0, 0, 1])
     config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 2)
 
     with pytest.raises(ValueError, match="Training split is missing"):
@@ -502,7 +419,7 @@ def test_class_aware_kfold_blocks_when_no_atomic_assignment_can_keep_train_class
 
 
 def test_cv_ratio_validation_rejects_infeasible_original_scope_target():
-    epoch_data = _four_atomic_group_epochs([0, 1] * 4)
+    epoch_data = allocation_epochs([0, 1] * 4)
     epoch_data.trial_group = np.repeat(np.arange(4), 2)
     config = _kfold(
         TrainingType.FULL,
@@ -519,7 +436,7 @@ def test_cv_kfold_swaps_fixed_capacity_test_groups_for_validation_feasibility():
     # The greedy fixed-capacity layout [0, 2] / [1, 3] keeps test complements
     # class-complete but leaves no one-group validation that preserves train in
     # its second fold.  [0, 1] / [2, 3] is an equally sized feasible layout.
-    epoch_data = _grouped_epochs(
+    epoch_data = allocation_epochs(
         labels=[0, 0, 1, 1, 0, 1],
         trial_groups=[0, 1, 1, 2, 3, 3],
         sessions=[0, 0, 0, 0, 0, 0],
@@ -546,17 +463,8 @@ def test_cv_kfold_swaps_fixed_capacity_test_groups_for_validation_feasibility():
 
 
 def test_large_kfold_materializes_exact_disjoint_coverage_with_train_classes():
-    epoch_data = Epochs([])
     count = 200
-    epoch_data.data = np.zeros((count, 1, 8), dtype=np.float32)
-    epoch_data.subject = np.zeros(count, dtype=int)
-    epoch_data.session = np.zeros(count, dtype=int)
-    epoch_data.label = np.arange(count, dtype=int) % 2
-    epoch_data.idx = np.arange(count)
-    epoch_data.trial_group = np.arange(count)
-    epoch_data.subject_map = {0: "S01"}
-    epoch_data.session_map = {0: "ses-0"}
-    epoch_data.label_map = {0: "class-a", 1: "class-b"}
+    epoch_data = allocation_epochs(np.arange(count) % 2)
     config = _kfold(TrainingType.FULL, SplitByType.TRIAL, 100)
 
     datasets = DatasetGenerator(epoch_data, config).generate()
@@ -608,10 +516,7 @@ def test_trial_test_and_validation_ratios_use_the_same_original_group_scope():
     assert dataset.get_test_len() == 2
     assert dataset.get_val_len() == 1
     assert dataset.get_train_len() == 2
-    _assert_groups_are_atomic(
-        epoch_data,
-        [dataset.train_mask, dataset.val_mask, dataset.test_mask],
-    )
+    _assert_groups_are_atomic(epoch_data, dataset)
 
 
 def test_non_cv_ratio_without_validation_rejects_target_that_removes_train_classes():
@@ -677,54 +582,20 @@ def test_cv_validation_number_selects_exactly_one_unit_group_per_fold(
 
 def _cv_subject_validation_epochs(session_count: int) -> Epochs:
     """Return real epoch metadata with every subject represented in each session."""
-    epoch_data = Epochs([])
-    subjects: list[int] = []
-    sessions: list[int] = []
-    labels: list[int] = []
-    for subject in range(4):
-        for session in range(session_count):
-            subjects.append(subject)
-            sessions.append(session)
-            labels.append((subject + session) % 2)
-    count = len(subjects)
-    epoch_data.data = np.zeros((count, 1, 8), dtype=np.float32)
-    epoch_data.subject = np.asarray(subjects)
-    epoch_data.session = np.asarray(sessions)
-    epoch_data.label = np.asarray(labels)
-    epoch_data.idx = np.arange(count)
-    epoch_data.trial_group = np.arange(count)
-    epoch_data.subject_map = {subject: f"S{subject + 1:02d}" for subject in range(4)}
-    epoch_data.session_map = {
-        session: f"ses-{session}" for session in range(session_count)
-    }
-    epoch_data.label_map = {0: "class-a", 1: "class-b"}
-    return epoch_data
-
-
-@pytest.mark.parametrize("fold_count", [2, 3])
-def test_cv_trial_kfold_with_number_subject_validation_is_rejected(
-    fold_count: int,
-) -> None:
-    epoch_data = _cv_subject_validation_epochs(session_count=3)
-    config = _kfold(
-        TrainingType.FULL,
-        SplitByType.TRIAL,
-        fold_count,
-        validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
+    subjects = np.repeat(np.arange(4), session_count)
+    sessions = np.tile(np.arange(session_count), 4)
+    return allocation_epochs(
+        (subjects + sessions) % 2, sessions=sessions, subjects=subjects
     )
 
-    with pytest.raises(ValueError):
-        DatasetGenerator(epoch_data, config).generate()
-
 
 @pytest.mark.parametrize("fold_count", [2, 3])
-def test_cv_session_kfold_with_number_subject_validation_is_rejected(
-    fold_count: int,
-) -> None:
+@pytest.mark.parametrize("split_by", [SplitByType.TRIAL, SplitByType.SESSION])
+def test_cv_kfold_with_number_subject_validation_is_rejected(fold_count, split_by):
     epoch_data = _cv_subject_validation_epochs(session_count=3)
     config = _kfold(
         TrainingType.FULL,
-        SplitByType.SESSION,
+        split_by,
         fold_count,
         validation=DataSplitter(ValSplitByType.SUBJECT, "1", SplitUnit.NUMBER),
     )
@@ -749,10 +620,7 @@ def test_dataset_generator_keeps_atomic_groups_across_kfold_test_val_and_train()
     assert len(datasets) == 3
     assert audit_dataset_splits(datasets, protocol="trial-wise").ok is True
     for dataset in datasets:
-        _assert_groups_are_atomic(
-            epoch_data,
-            [dataset.train_mask, dataset.val_mask, dataset.test_mask],
-        )
+        _assert_groups_are_atomic(epoch_data, dataset)
 
 
 def test_class_coverage_audit_does_not_break_atomic_group_to_repair_train_split():

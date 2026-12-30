@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from scripts.validation.data_import_capture_contract import REVIEW_ITEMS
 from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from XBrainLab.ui.dialogs.dataset import DataInterpretationPreviewDialog
 
@@ -26,8 +27,13 @@ def write_synthetic_raw_fif(source_dir: Path, event_rows: tuple[str, ...]) -> Pa
     """Write the two deterministic EEG recordings into this capture's new directory."""
     source_dir.mkdir()
     source_path = source_dir / "sub-01_task-mi_run-1_raw.fif"
-    _write_raw_file(source_path, seed=17)
-    _write_raw_file(source_dir / "sub-01_task-mi_run-2_raw.fif", seed=23)
+    for path, seed in (
+        (source_path, 17),
+        (source_dir / "sub-01_task-mi_run-2_raw.fif", 23),
+    ):
+        write_training_ready_raw_fif(
+            path, seed=seed, duration=6, onsets=(1, 2, 3, 4, 5, 5.5)
+        )
     (source_dir / "events.tsv").write_text(
         "onset\tduration\ttrial_type\n" + "\n".join(event_rows) + "\n",
         encoding="utf-8",
@@ -48,12 +54,6 @@ def write_synthetic_raw_fif(source_dir: Path, event_rows: tuple[str, ...]) -> Pa
         encoding="utf-8",
     )
     return source_path
-
-
-def _write_raw_file(path: Path, *, seed: int) -> None:
-    write_training_ready_raw_fif(
-        path, seed=seed, duration=6, onsets=(1, 2, 3, 4, 5, 5.5)
-    )
 
 
 def _view_geometry(
@@ -152,7 +152,7 @@ def tree_rows(tree: QTreeWidget) -> list[list[str]]:
 
 def review_summary_rows(dialog: DataInterpretationPreviewDialog) -> list[list[str]]:
     """Read the six item, status and summary labels from the displayed review."""
-    layout = dialog._review_import_rows_layout
+    layout = dialog.review.review_grid
     rows = []
     for row in range(layout.rowCount()):
         first = layout.itemAtPosition(row, 0)
@@ -174,14 +174,7 @@ def review_summary_rows(dialog: DataInterpretationPreviewDialog) -> list[list[st
                 )
             values.append(label.text())
         rows.append(values)
-    if [row[0] for row in rows] != [
-        "EEG data",
-        "Metadata",
-        "Label source",
-        "Label placement",
-        "Resource check",
-        "Recipe",
-    ]:
+    if tuple(row[0] for row in rows) != REVIEW_ITEMS:
         raise RuntimeError("The import review must display all six status rows.")
     return rows
 
@@ -202,18 +195,18 @@ def tree_state(tree: QTreeWidget) -> dict[str, Any]:
 def pairing_rows(dialog: DataInterpretationPreviewDialog) -> list[list[str]]:
     """Return the EEG-to-label rows that are actually visible to the user."""
     return [
-        [key, selector.currentText(), dialog._eeg_label_status_widgets[key].text()]
-        for key, selector in dialog._eeg_label_widgets.items()
+        [key, selector.currentText(), dialog.match.pairing.badges[key].text()]
+        for key, selector in dialog.match.pairing.selectors.items()
     ]
 
 
 def pairing_rows_state(dialog: DataInterpretationPreviewDialog) -> dict[str, Any]:
     """Capture geometry and values from the visible file-pairing controls."""
-    widget = dialog.label_pairing_rows_widget
+    widget = dialog.match.pairing.rows
     overflowing_controls: set[str] = set()
     for eeg_file, control in [
-        *dialog._eeg_label_widgets.items(),
-        *dialog._eeg_label_status_widgets.items(),
+        *dialog.match.pairing.selectors.items(),
+        *dialog.match.pairing.badges.items(),
     ]:
         top_left = control.mapTo(widget, QPoint(0, 0))
         if top_left.x() < 0 or top_left.x() + control.width() > widget.width():
@@ -250,14 +243,15 @@ def _select_trial_type_role(tree: QTreeWidget) -> None:
 
 def apply_review_choices(dialog: DataInterpretationPreviewDialog) -> None:
     """Apply the review choices used by the Data Interpretation replay."""
+    show_dialog_step(dialog, "Review Metadata")
     metadata_item = dialog.file_tree.topLevelItem(0)
-    if metadata_item is not None:
+    if metadata_item is not None and dialog.file_tree.isVisibleTo(dialog):
         metadata_item.setText(1, "S01")
         metadata_item.setText(2, "session-01")
         metadata_item.setText(3, "motor-imagery")
 
     show_dialog_step(dialog, "Match Labels")
-    selectors = dialog._eeg_label_widgets
+    selectors = dialog.match.pairing.selectors
     if selectors:
         pairing_selector = selectors.get("sub-01_task-mi_run-2_raw.fif")
         if pairing_selector is None:
@@ -274,37 +268,55 @@ def apply_review_choices(dialog: DataInterpretationPreviewDialog) -> None:
         )
         if index < 0:
             raise RuntimeError("Missing walkthrough label file events.tsv.")
-        pairing_selector.setCurrentIndex(index)
+        if pairing_selector.isVisibleTo(dialog) and pairing_selector.isEnabled():
+            pairing_selector.setCurrentIndex(index)
 
     for selector, value in (
-        (dialog.rule_label_field_combo, "trial_type"),
-        (dialog.rule_use_as_combo, "class cue labels"),
+        (dialog.match.placement.rule_label_field_combo, "trial_type"),
+        (dialog.match.placement.rule_use_as_combo, "class cue labels"),
     ):
+        if not selector.isVisibleTo(dialog) or not selector.isEnabled():
+            continue
         index = selector.findData(value)
         if index >= 0:
             selector.setCurrentIndex(index)
 
-    value_editor = dialog.event_value_editor
-    if value_editor is not None and value_editor.has_rows():
-        class_names = {"left": "Left hand", "right": "Right hand"}
-        unresolved = value_editor.unresolved_values()
-        unexpected = [value for value in unresolved if value not in class_names]
-        if unexpected:
-            raise RuntimeError(
-                "Walkthrough fixture exposed unexpected unresolved label value(s): "
-                + ", ".join(unexpected)
-            )
+    _resolve_event_values(dialog)
+    if dialog.match.internal.event_tree.isVisibleTo(dialog):
+        _select_trial_type_role(dialog.match.internal.event_tree)
+
+
+def _resolve_event_values(dialog: DataInterpretationPreviewDialog) -> None:
+    editor = dialog.match.event_value_editor
+    unresolved = editor.unresolved_values()
+    if not unresolved:
+        return
+    class_names = {"left": "Left hand", "right": "Right hand"}
+    unexpected = [value for value in unresolved if value not in class_names]
+    if unexpected:
+        raise RuntimeError(
+            "Walkthrough fixture exposed unexpected unresolved label value(s): "
+            + ", ".join(unexpected)
+        )
+    toggle = dialog.match.match_advanced_toggle
+    if not editor.isVisibleTo(dialog) or not editor.isEnabled():
+        raise RuntimeError("Walkthrough event decisions are unavailable.")
+    restore = not toggle.isChecked()
+    if restore:
+        if not toggle.isVisibleTo(dialog) or not toggle.isEnabled():
+            raise RuntimeError("Walkthrough event roles are unavailable.")
+        toggle.click()
+    try:
         for raw_value in unresolved:
-            value_editor.set_value_decision(
+            editor.set_value_decision(
                 raw_value,
                 role="stimulus",
                 use="class",
                 class_name=class_names[raw_value],
             )
-
-    if dialog.event_tree.isVisibleTo(dialog):
-        _select_trial_type_role(dialog.event_tree)
-    dialog._refresh_pairing_status()
+    finally:
+        if restore:
+            toggle.click()
 
 
 def show_dialog_step(dialog: DataInterpretationPreviewDialog, step_title: str) -> None:
@@ -329,7 +341,7 @@ def wizard_tables(dialog: DataInterpretationPreviewDialog) -> dict[str, Any]:
         return {
             "metadata": metadata,
             "file_pairing": pairing,
-            "events": tree_state(dialog.event_tree),
+            "events": tree_state(dialog.match.internal.event_tree),
         }
     finally:
         show_dialog_step(dialog, current_step)

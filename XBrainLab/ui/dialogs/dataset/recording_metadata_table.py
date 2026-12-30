@@ -3,7 +3,12 @@
 from typing import Any
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QAbstractItemView, QTreeWidget, QTreeWidgetItem
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QStyledItemDelegate,
+    QTreeWidget,
+    QTreeWidgetItem,
+)
 
 from XBrainLab.backend.load_data.metadata import RECORDING_ENTITIES
 from XBrainLab.backend.load_data.path_identity import (
@@ -13,12 +18,20 @@ from XBrainLab.backend.load_data.path_identity import (
 )
 
 
+class _FileColumnDelegate(QStyledItemDelegate):
+    """Qt edit flags apply to the entire row. Only metadata has an editor."""
+
+    def createEditor(self, parent, option, index):  # noqa: N802
+        return None
+
+
 class RecordingMetadataTable(QTreeWidget):
     """Keep edits attached to recording identities when filenames are identical."""
 
-    def __init__(self, preview: Any, files: list[str], overrides: Any):
+    def __init__(self, preview: Any, files: list[str], overrides: Any) -> None:
         super().__init__()
         self.setHeaderLabels(["File", *(field.title() for field in RECORDING_ENTITIES)])
+        self.setItemDelegateForColumn(0, _FileColumnDelegate(self))
         self.setMinimumHeight(160)
         self.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked

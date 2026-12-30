@@ -30,7 +30,7 @@ from XBrainLab.ui.application_capabilities import (
 )
 from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.components.modal_presentation import AlertSeverity
-from XBrainLab.ui.dialogs.preprocess import RereferenceDialog
+from XBrainLab.ui.dialogs.preprocess import FilteringDialog, RereferenceDialog
 from XBrainLab.ui.panels.preprocess.data_query import (
     PreprocessRenderDataUnavailableError,
 )
@@ -92,12 +92,8 @@ def _study_panel(qtbot, study):
 
 @pytest.fixture
 def service_panel(qtbot):
-    with (
-        closing(get_application_service(Study())) as service,
-        closing(PreprocessPanel(publication_port=service)) as panel,
-    ):
-        qtbot.addWidget(panel)
-        yield panel, service
+    with _study_panel(qtbot, Study()) as hosted:
+        yield hosted
 
 
 def test_preprocess_render_uses_same_generation_as_sidebar(service_panel):
@@ -114,13 +110,14 @@ def test_preprocess_render_uses_same_generation_as_sidebar(service_panel):
 def test_preprocess_panel_renders_only_application_query_publication(
     panel, render_query
 ) -> None:
-    panel.plotter.plot_sample_data = MagicMock()
+    rendered = []
+    panel.plotter.plot_sample_data = rendered.append
     publication = _render_publication()
 
     render_query.return_value = publication
     panel.update_panel()
 
-    panel.plotter.plot_sample_data.assert_called_once_with(publication)
+    assert rendered == [publication]
     assert panel.preview_widget.chan_combo.count() == 2
 
 
@@ -330,13 +327,14 @@ def _choose_reference(qtbot, monkeypatch, sidebar, service, choice):
 def test_preprocess_panel_cancels_pending_plot_for_locked_publication(
     panel, render_query
 ) -> None:
-    panel.plotter.plot_sample_data = MagicMock()
+    rendered = []
+    panel.plotter.plot_sample_data = rendered.append
     publication = _locked_publication()
     panel.preview_widget.plot_timer.start(1000)
     render_query.return_value = publication
     panel.update_panel()
     assert not panel.preview_widget.plot_timer.isActive()
-    panel.plotter.plot_sample_data.assert_not_called()
+    assert not rendered
 
 
 def test_signal_preview_distinguishes_empty_raw_locked_and_unavailable(
@@ -426,34 +424,37 @@ def test_history_renders_notch_values_without_container_brackets(
     assert item is not None and item.text() == expected
 
 
-def test_filtering_dialog_uses_lowest_published_sampling_rate(panel) -> None:
-    with (
-        patch(
-            "XBrainLab.ui.panels.preprocess.data_query.execute_application_command",
-            return_value=SimpleNamespace(
-                failed=False,
-                diagnostics={
-                    "preprocessed_rows": [
-                        {"sampling_frequency": 512.0},
-                        {"sampling_frequency": 128.0},
-                    ],
-                    "raw_rows": [],
-                },
-            ),
-        ) as query,
-        patch(
-            "XBrainLab.ui.panels.preprocess.sidebar.get_command_review_context",
-            return_value=SimpleNamespace(
-                publication_generation=3, capability=SimpleNamespace(enabled=True)
-            ),
-        ),
-        patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
-    ):
-        dialog.return_value.exec.return_value = False
-        panel.sidebar.open_filtering()
-    assert dialog.call_args.kwargs["sampling_rate_hz"] == 128.0
-    assert query.call_args.args[0] is panel
-    assert query.call_args.kwargs["expected_publication_generation"] == 3
+def test_filtering_dialog_uses_lowest_published_sampling_rate(qtbot) -> None:
+    study = Study()
+    study.set_loaded_data_list(
+        [
+            Raw(
+                f"recording-{rate}.fif",
+                mne.io.RawArray(
+                    np.zeros((1, rate)),
+                    mne.create_info(["Cz"], rate, "eeg"),
+                    verbose="ERROR",
+                ),
+            )
+            for rate in (512, 128)
+        ]
+    )
+    with _study_panel(qtbot, study) as (panel, service):
+        generation = service.get_view_publication().generation
+        observed = []
+
+        def review(dialog):
+            observed.append(dialog.sampling_rate_hz)
+            dialog.h_freq_spin.setValue(64.0)
+            assert not dialog.ok_button.isEnabled()
+            dialog.h_freq_spin.setValue(63.0)
+            assert dialog.ok_button.isEnabled()
+            return 0
+
+        with patch.object(FilteringDialog, "exec", review):
+            panel.sidebar.open_filtering()
+        assert observed == [128.0]
+        assert service.get_view_publication().generation == generation
 
 
 def test_preprocess_async_schedule_failure_never_uses_sync_command(
@@ -461,22 +462,21 @@ def test_preprocess_async_schedule_failure_never_uses_sync_command(
 ) -> None:
     panel, service = loaded_panel
     generation = service.get_view_publication().generation
+    before = service.study.preprocessed_data_list[0]
     with (
         patch("XBrainLab.ui.panels.preprocess.sidebar.FilteringDialog") as dialog,
         patch(
             "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command_async",
             return_value=False,
         ) as submit,
-        patch(
-            "XBrainLab.ui.panels.preprocess.sidebar.execute_application_command"
-        ) as sync_command,
     ):
         dialog.return_value.exec.return_value = True
-        dialog.return_value.get_result.return_value = (1.0, 40.0, [50.0])
+        dialog.return_value.get_result.return_value = (1.0, 40.0, None)
         panel.sidebar.open_filtering()
     submit.assert_called_once()
     assert submit.call_args.kwargs["expected_publication_generation"] == generation
-    sync_command.assert_not_called()
+    assert service.study.preprocessed_data_list[0] is before
+    assert service.get_view_publication().generation == generation
     [alert] = modal_alerts
     assert alert[1] is AlertSeverity.WARNING
     assert alert[3] == CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE

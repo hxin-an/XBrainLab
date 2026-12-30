@@ -1,7 +1,8 @@
 """Sidebar widget for the training panel with configuration and execution controls."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from PyQt6.QtCore import QEvent, QTimer
@@ -13,7 +14,6 @@ from PyQt6.QtWidgets import (
 from XBrainLab.backend.application import (
     ApplicationError,
     ClearTrainingHistoryCommand,
-    CommandCapability,
     CommandName,
     ConfigureTrainingCommand,
     DiscardTrainingPreparationCommand,
@@ -22,12 +22,13 @@ from XBrainLab.backend.application import (
     StopTrainingCommand,
     TrainCommand,
 )
+from XBrainLab.backend.application.dataset_split_preview import (
+    DatasetSplitContextPublication,
+    DatasetSplitContextRequest,
+)
 from XBrainLab.backend.application.resource_guard import (
     RISK_BLOCKING,
-    RISK_SAFE,
     RISK_UNKNOWN,
-    RISK_WARNING,
-    ResourceChecker,
     TrainingResourcePreviewRequest,
     TrainingResourcePreviewResult,
 )
@@ -35,6 +36,8 @@ from XBrainLab.backend.application.resource_preflight import (
     ResourcePreflightContractError,
     ResourcePreflightView,
 )
+from XBrainLab.backend.application.results import CommandResult
+from XBrainLab.backend.application.state import has_validation_samples
 from XBrainLab.backend.application.training_recommendation import (
     TrainingRecommendation,
 )
@@ -45,18 +48,17 @@ from XBrainLab.backend.application.training_submission import (
     model_configuration,
     training_configuration,
 )
+from XBrainLab.backend.application.view_publication import ApplicationViewPublication
 from XBrainLab.backend.splitting.specification import DatasetSplitSpecification
 from XBrainLab.backend.training.option import class_map_fingerprint
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-    DatasetSplitDialogBinding,
     blocked_reason,
     execute_application_command,
     execute_application_command_async,
     get_application_view_publication,
     get_command_review_context,
-    get_dataset_split_dialog_binding,
     is_stale_publication_result,
     published_capability,
 )
@@ -68,7 +70,6 @@ from XBrainLab.ui.components.info_panel import (
 from XBrainLab.ui.components.modal_presentation import (
     AlertSeverity,
     ask_confirmation,
-    show_alert,
     show_error,
     show_warning,
 )
@@ -76,17 +77,14 @@ from XBrainLab.ui.components.user_error_presentation import (
     UnexpectedErrorContext,
     present_unexpected_error,
 )
-
-# Dialog imports will be local to avoid circular deps if needed,
-# or top level if no circular dep.
-# TrainingPanel imports Sidebar. Sidebar imports Dialogs.
-# Dialogs don't import Panel/Sidebar.
 from XBrainLab.ui.dialogs.dataset import DataSplittingDialog
 from XBrainLab.ui.dialogs.training import ModelSelectionDialog, TrainingSettingDialog
 from XBrainLab.ui.interaction_outcome import InteractionOutcome
 from XBrainLab.ui.owned_operation_presenter import OwnedOperationPresenter
 from XBrainLab.ui.status import show_status_message
 from XBrainLab.ui.styles.stylesheets import Stylesheets
+
+from .resource_message import training_resource_message
 
 _TRAINING_SETTING_SUGGESTION_KEYS = frozenset(
     {
@@ -110,23 +108,7 @@ class _TrainingResourcePreviewTask:
 
 
 class TrainingSidebar(PanelSidebar):
-    """Sidebar for ``TrainingPanel`` providing configuration and execution controls.
-
-    Hosts data-splitting, model-selection, training-setting dialogs,
-    and start/stop/clear buttons.  Validates readiness before enabling
-    the start button.
-
-    Attributes:
-        panel: The parent ``TrainingPanel`` reference.
-        info_panel: ``AggregateInfoPanel`` displaying summary statistics.
-        btn_split: Button for dataset splitting configuration.
-        btn_model: Button for model selection.
-        btn_setting: Button for training hyperparameter settings.
-        btn_start: Button to start training (enabled when ready).
-        btn_stop: Button to stop an in-progress training run.
-        btn_clear: Button to clear training history.
-
-    """
+    """Collect configuration drafts and dispatch reviewed training commands."""
 
     def __init__(self, panel, parent=None):
         super().__init__(panel)
@@ -164,12 +146,8 @@ class TrainingSidebar(PanelSidebar):
         self._shutdown_training_resource_previews()
         super().closeEvent(event)
 
-    def _panel_port(self, name: str):
-        panel_state = getattr(self.panel, "__dict__", {})
-        return panel_state.get(name) if isinstance(panel_state, dict) else None
-
-    def _application_publication(self):
-        publication_port = self._panel_port("_publication_port")
+    def _application_publication(self) -> ApplicationViewPublication | None:
+        publication_port = self.panel._publication_port
         if publication_port is None:
             return None
         return get_application_view_publication(
@@ -178,7 +156,7 @@ class TrainingSidebar(PanelSidebar):
         )
 
     def _command_review_context(self, command_name: CommandName | str):
-        publication_port = self._panel_port("_publication_port")
+        publication_port = self.panel._publication_port
         if publication_port is None:
             return None
         return get_command_review_context(
@@ -188,7 +166,7 @@ class TrainingSidebar(PanelSidebar):
         )
 
     def _execute_action(self, command, **kwargs):
-        action_port = self._panel_port("_action_port")
+        action_port = self.panel._action_port
         if action_port is None:
             return None
         return execute_application_command(
@@ -199,7 +177,7 @@ class TrainingSidebar(PanelSidebar):
         )
 
     def _execute_action_async(self, command, **kwargs) -> bool:
-        action_port = self._panel_port("_action_port")
+        action_port = self.panel._action_port
         if action_port is None:
             return False
         return execute_application_command_async(
@@ -314,7 +292,7 @@ class TrainingSidebar(PanelSidebar):
 
     @staticmethod
     def _resource_preflight_from_command_result(
-        result: Any,
+        result: CommandResult,
     ) -> ResourcePreflightView | None:
         """Read the sole typed UI view from backend-owned diagnostics."""
         diagnostics = getattr(result, "diagnostics", {}) or {}
@@ -333,97 +311,6 @@ class TrainingSidebar(PanelSidebar):
             cancel_text="Cancel",
         ):
             self.training_setting()
-
-    def _training_resource_dialog_message(
-        self,
-        result: ResourcePreflightView,
-    ) -> str:
-        model_name = result.model_name or "Unknown"
-        batch_size = result.batch_size
-        gpu_name = result.vram.gpu_name
-        risk_level = result.risk_level
-        risk_label = self._training_resource_risk_label(risk_level)
-        message_title = str(
-            next(iter(result.issues or result.warnings or result.unknowns), "")
-            or result.message
-            or result.vram.message
-            or "Training resource check"
-        )
-        message_title = message_title.splitlines()[0]
-
-        lines = [
-            message_title,
-            "",
-            f"Model: {model_name}",
-            f"Batch size: {batch_size if batch_size is not None else 'Unknown'}",
-        ]
-        if gpu_name:
-            lines.append(f"GPU: {gpu_name}")
-        lines.extend(
-            [
-                f"Risk level: {risk_label}",
-                "",
-                "RAM",
-                "Estimated RAM required: "
-                f"{ResourceChecker.format_memory_size(result.dataset_ram.required_memory_bytes)}",
-                "Available RAM: "
-                f"{ResourceChecker.format_memory_size(result.dataset_ram.available_memory_bytes)}",
-                "RAM risk level: "
-                f"{self._training_resource_risk_label(result.dataset_ram.risk_level)}",
-                "",
-                "GPU memory",
-                "Estimated VRAM required: "
-                f"{ResourceChecker.format_memory_size(result.vram.required_memory_bytes)}",
-                "Available VRAM: "
-                f"{ResourceChecker.format_memory_size(result.vram.available_memory_bytes)}",
-                "VRAM risk level: "
-                f"{self._training_resource_risk_label(result.vram.risk_level)}",
-            ]
-        )
-        reasons = self._training_resource_unknown_reasons(result)
-        if reasons:
-            lines.extend(["", "Why the estimate is unknown:"])
-            lines.extend(f"- {reason}" for reason in reasons)
-        suggestions = list(result.suggestions)
-        suggestions.extend(result.dataset_ram.suggestions)
-        suggestions.extend(result.vram.suggestions)
-        unique_suggestions = list(dict.fromkeys(str(item) for item in suggestions))
-        if unique_suggestions:
-            lines.extend(["", "Suggestions:"])
-            lines.extend(f"- {suggestion}" for suggestion in unique_suggestions)
-        return "\n".join(lines)
-
-    @staticmethod
-    def _training_resource_risk_label(risk_level: Any) -> str:
-        return {
-            RISK_BLOCKING: "Too large",
-            RISK_WARNING: "Warning",
-            RISK_UNKNOWN: "Unknown",
-            RISK_SAFE: "Safe",
-        }.get(str(risk_level), "Unknown")
-
-    @staticmethod
-    def _training_resource_unknown_reasons(
-        result: ResourcePreflightView,
-    ) -> list[str]:
-        reasons: list[str] = []
-        if result.dataset_ram.risk_level == RISK_UNKNOWN:
-            reasons.append("Available system RAM could not be read.")
-
-        reason = result.vram.reason or result.reason
-        if reason == "application_preflight_unavailable":
-            reasons.append(
-                "The current ApplicationService configuration could not be read "
-                "after one retry."
-            )
-        elif reason == "missing_training_option":
-            reasons.append("Training settings have not been saved.")
-        elif result.vram.risk_level == RISK_UNKNOWN:
-            if result.vram.gpu_index is not None:
-                reasons.append("GPU memory could not be read for the selected device.")
-            else:
-                reasons.append("CUDA did not report available GPU memory.")
-        return list(dict.fromkeys(reasons))
 
     def _show_status(self, message: str) -> None:
         panel_status = getattr(self.panel, "show_status_message", None)
@@ -463,50 +350,25 @@ class TrainingSidebar(PanelSidebar):
         Saves the reviewed specification; datasets are built when training starts.
         """
         publication = self._application_publication()
-        generate_capability = published_capability(
+        capability = published_capability(
             publication, CommandName.CONFIGURE_DATASET_SPLIT
         )
-        if self._data_splitting_blocked(generate_capability):
+        if publication is None or capability is None or not capability.enabled:
+            message = (
+                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE
+                if capability is None
+                else blocked_reason(
+                    capability, "Create EEG epochs before generating training datasets."
+                )
+            )
+            show_warning(self, "Data Splitting Blocked", message)
             return InteractionOutcome.blocked("Data splitting is not available.")
 
-        saved_specification, requires_reconfigure = self._saved_split_specification(
-            publication,
-        )
-        dialog_binding = self._data_splitting_dialog_context(
-            expected_publication_generation=(
-                publication.generation if publication is not None else None
-            ),
-            initial_specification=saved_specification,
-        )
-        if dialog_binding is None:
+        win = self._split_dialog(publication, suggested_values)
+        if win is None:
             return InteractionOutcome.blocked(
                 "EEG epochs are unavailable for data splitting."
             )
-        if saved_specification is not None and not self._saved_split_is_available(
-            saved_specification,
-        ):
-            saved_specification = None
-            requires_reconfigure = True
-        if requires_reconfigure:
-            dialog_binding = replace(dialog_binding, initial_specification=None)
-            show_warning(
-                self,
-                "Reconfigure Data Splitting",
-                (
-                    "The saved split configuration is no longer supported. "
-                    "Choose a new split configuration."
-                ),
-            )
-
-        win = DataSplittingDialog(
-            self,
-            split_context=dialog_binding.split_context,
-            publication_generation=dialog_binding.publication_generation,
-            preview_provider=dialog_binding.preview_provider,
-            preview_canceller=dialog_binding.preview_canceller,
-            initial_values=dict(suggested_values or {}),
-            initial_specification=dialog_binding.initial_specification,
-        )
         if not win.exec():
             return InteractionOutcome.cancelled("Data splitting was cancelled.")
 
@@ -521,39 +383,12 @@ class TrainingSidebar(PanelSidebar):
             preview_receipt=preview_receipt,
         )
 
-        def _handle_generate_result(result) -> InteractionOutcome:
-            if is_stale_publication_result(result):
-                self._show_message_box(
-                    AlertSeverity.WARNING,
-                    "Review Data Splitting Again",
-                    result.message,
-                )
-                return InteractionOutcome.blocked(result.message)
-            if result.failed:
-                self._show_message_box(
-                    AlertSeverity.CRITICAL,
-                    "Data Splitting Failed",
-                    result.message,
-                )
-                return self._interaction_failure_outcome(result)
-            self._show_status("Data splitting configuration saved")
-            return InteractionOutcome.completed(result.message)
-
-        def _handle_generate_error(error: tuple) -> None:
-            present_unexpected_error(
-                self,
-                UnexpectedErrorContext.TRAINING_DATA_SPLITTING,
-                error_info=error,
-            )
-
         if self._execute_action_async(
             command,
-            on_result=_handle_generate_result,
-            on_error=_handle_generate_error,
+            on_result=self._split_saved,
+            on_error=self._split_failed,
             busy_target=self,
-            expected_publication_generation=(
-                publication.generation if publication is not None else None
-            ),
+            expected_publication_generation=publication.generation,
         ):
             return InteractionOutcome.accepted("Data splitting settings will be saved.")
 
@@ -564,128 +399,85 @@ class TrainingSidebar(PanelSidebar):
         )
         return InteractionOutcome.blocked(CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE)
 
-    def _show_message_box(
-        self,
-        severity: AlertSeverity,
-        title: str,
-        text: str,
-    ) -> None:
-        show_alert(self, severity=severity, title=title, message=text)
+    def _split_saved(self, result) -> InteractionOutcome:
+        if is_stale_publication_result(result):
+            show_warning(self, "Review Data Splitting Again", result.message)
+            return InteractionOutcome.blocked(result.message)
+        if result.failed:
+            show_error(self, "Data Splitting Failed", result.message)
+            return self._interaction_failure_outcome(result)
+        self._show_status("Data splitting configuration saved")
+        return InteractionOutcome.completed(result.message)
 
-    def _data_splitting_blocked(
-        self,
-        generate_capability: CommandCapability | None,
-    ) -> bool:
-        if generate_capability is None:
-            show_warning(
-                self,
-                "Data Splitting Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return True
-        if generate_capability.enabled:
-            return False
-
-        show_warning(
+    def _split_failed(self, error: tuple) -> None:
+        present_unexpected_error(
             self,
-            "Data Splitting Blocked",
-            blocked_reason(
-                generate_capability,
-                "Create EEG epochs before generating training datasets.",
-            ),
+            UnexpectedErrorContext.TRAINING_DATA_SPLITTING,
+            error_info=error,
         )
-        return True
 
-    def _data_splitting_dialog_context(
+    def _split_dialog(
         self,
-        *,
-        expected_publication_generation: int | None = None,
-        initial_specification: DatasetSplitSpecification | None = None,
-    ) -> DatasetSplitDialogBinding | None:
-        if expected_publication_generation is None:
-            show_warning(
-                self,
-                "Data Splitting Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
+        publication: ApplicationViewPublication,
+        suggestions: dict[str, str] | None,
+    ) -> DataSplittingDialog | None:
+        """Use the same generation for the reviewed state, context and preview."""
+        query = self.panel._query_port
+        if query is None:
             return None
+        request = DatasetSplitContextRequest(publication.generation)
         try:
-            query_port = self._panel_port("_query_port")
-            if query_port is None:
-                return None
-            binding_kwargs: dict[str, Any] = {
-                "publication_generation": expected_publication_generation,
-            }
-            if initial_specification is not None:
-                binding_kwargs["initial_specification"] = initial_specification
-            binding = get_dataset_split_dialog_binding(
-                self,
-                runtime=query_port,
-                **binding_kwargs,
-            )
+            result = query.get_dataset_split_context(request)
         except ApplicationError as exc:
-            diagnostics = getattr(exc, "diagnostics", {}) or {}
-            stale_context = "requested_generation" in diagnostics and any(
-                key in diagnostics
+            stale = "requested_generation" in exc.diagnostics and any(
+                key in exc.diagnostics
                 for key in (
                     "current_generation",
                     "before_generation",
                     "after_generation",
                 )
             )
-            show_warning(
-                self,
-                (
-                    "Review Data Splitting Again"
-                    if stale_context
-                    else "Data Splitting Blocked"
-                ),
-                str(exc),
-            )
+            title = "Review Data Splitting Again" if stale else "Data Splitting Blocked"
+            show_warning(self, title, str(exc))
             return None
         except (TypeError, ValueError):
-            show_warning(
-                self,
-                "Data Splitting Blocked",
-                CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-            )
-            return None
-        if binding is None or not binding.split_context.epoch_available:
+            result = None
+        if not (
+            isinstance(result, DatasetSplitContextPublication)
+            and result.request == request
+            and result.generation == publication.generation
+            and result.context.epoch_available
+        ):
             show_warning(
                 self,
                 "Data Splitting Blocked",
                 CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
             )
             return None
-        return binding
 
-    @staticmethod
-    def _saved_split_specification(
-        publication: Any,
-    ) -> tuple[DatasetSplitSpecification | None, bool]:
-        state = getattr(publication, "state", None)
-        dataset = getattr(state, "dataset", None)
-        raw_specification = getattr(dataset, "split_specification", None)
-        if not isinstance(raw_specification, dict) or not raw_specification:
-            return None, False
-        try:
-            return DatasetSplitSpecification.from_payload(raw_specification), False
-        except (TypeError, ValueError):
-            return None, True
-
-    @staticmethod
-    def _saved_split_is_available(
-        specification: DatasetSplitSpecification,
-    ) -> bool:
-        try:
-            # Reuse the command spine's admission rule before projecting a
-            # persisted payload back into controls.  Context membership alone
-            # cannot detect malformed legacy payloads such as two validation
-            # rules or an invalid enabled amount.
-            specification.to_config()
-        except (TypeError, ValueError):
-            return False
-        return True
+        saved = publication.state.dataset.split_specification
+        specification = None
+        if isinstance(saved, dict) and saved:
+            try:
+                parsed = DatasetSplitSpecification.from_payload(saved)
+                parsed.to_config()
+                specification = parsed
+            except (TypeError, ValueError):
+                show_warning(
+                    self,
+                    "Reconfigure Data Splitting",
+                    "The saved split configuration is no longer supported. "
+                    "Choose a new split configuration.",
+                )
+        return DataSplittingDialog(
+            self,
+            split_context=result.context,
+            publication_generation=publication.generation,
+            preview_provider=query.get_dataset_split_preview,
+            preview_canceller=query.cancel_dataset_split_preview,
+            initial_values=suggestions,
+            initial_specification=specification,
+        )
 
     def select_model(
         self,
@@ -733,7 +525,13 @@ class TrainingSidebar(PanelSidebar):
         generation = self._configuration_generation(target)
         if isinstance(generation, InteractionOutcome):
             return generation
-        if not isinstance(suggested_values, dict):
+        if isinstance(suggested_values, dict):
+            suggested_values = {
+                key: value
+                for key, value in suggested_values.items()
+                if key in _TRAINING_SETTING_SUGGESTION_KEYS and isinstance(value, str)
+            } or None
+        else:
             suggested_values = None
         initial_option = self._training_setting_initial_option(
             suggested_values, expected_publication_generation=generation
@@ -766,7 +564,7 @@ class TrainingSidebar(PanelSidebar):
         self,
         suggested_model: str | None,
     ) -> Any | InteractionOutcome:
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         dialog_kwargs: dict[str, Any] = {
             "initial_model_name": suggested_model
             if isinstance(suggested_model, str)
@@ -797,28 +595,28 @@ class TrainingSidebar(PanelSidebar):
         model: ConfigureTrainingCommand | None = None,
     ) -> ConfigureTrainingCommand | InteractionOutcome:
         """Use the same model for preview, recommendations and final submission."""
-        context: dict[str, Any] = {
-            "expected_publication_generation": expected_publication_generation,
-            "prospective_model_name": model.model_name if model else None,
-            "prospective_model_params": dict(model.model_params) if model else None,
-        }
-        recommendation = self._training_setting_recommendation(**context)
+
+        def recommend(device: str | None = None) -> TrainingRecommendation | None:
+            return self._training_setting_recommendation(
+                expected_publication_generation=expected_publication_generation,
+                model=model,
+                prospective_device=device,
+            )
+
+        recommendation = recommend()
         resource_preview_request = self._training_resource_preview_request(
             initial_option,
             recommendation=recommendation,
             proposed_values=suggested_values,
-            **context,
+            expected_publication_generation=expected_publication_generation,
+            model=model,
         )
         win = TrainingSettingDialog(
             self,
             initial_option=initial_option,
             recommendation=recommendation,
             proposed_values=suggested_values,
-            device_recommendation_provider=(
-                lambda device: self._training_setting_recommendation(
-                    prospective_device=device, **context
-                )
-            ),
+            device_recommendation_provider=recommend,
             resource_preview_request=resource_preview_request,
             resource_preview_dispatcher=(
                 self._dispatch_training_resource_preview
@@ -847,42 +645,20 @@ class TrainingSidebar(PanelSidebar):
         *,
         expected_publication_generation: int | None = None,
     ) -> dict[str, Any] | InteractionOutcome:
-        snapshot = (
-            self._training_option_snapshot(
-                expected_publication_generation=expected_publication_generation,
-            )
-            if expected_publication_generation is not None
-            else self._training_option_snapshot()
+        snapshot = self._training_option_snapshot(
+            expected_publication_generation=expected_publication_generation,
         )
         if isinstance(snapshot, InteractionOutcome):
             return snapshot
-        initial_option: dict[str, Any] = dict(snapshot)
-        publication = get_application_view_publication(self)
-        dataset_state = getattr(getattr(publication, "state", None), "dataset", None)
-        materialized = getattr(dataset_state, "split_materialized", None) is True
-        preview_saved = getattr(dataset_state, "split_spec_saved", None) is True
-        split_authoritative = materialized or preview_saved
-        split_summary = (
-            getattr(
-                dataset_state,
-                "active_split_summary" if materialized else "split_preview_summary",
-                {},
+        initial_option = snapshot
+        publication = self._application_publication()
+        state = getattr(publication, "state", None)
+        dataset = getattr(state, "dataset", None)
+        if dataset is not None:
+            initial_option["validation_samples_available"] = has_validation_samples(
+                dataset
             )
-            if split_authoritative
-            else {}
-        )
-        validation_count = (
-            split_summary.get("val_count" if materialized else "validation_count")
-            if isinstance(split_summary, dict)
-            else None
-        )
-        if type(validation_count) is int and validation_count >= 0:
-            initial_option["validation_samples_available"] = validation_count > 0
-            initial_option["validation_sample_count"] = validation_count
-        elif dataset_state is not None:
-            initial_option["validation_samples_available"] = False
-            initial_option["validation_sample_count"] = 0
-        epoch = getattr(getattr(publication, "state", None), "epoch", None)
+        epoch = getattr(state, "epoch", None)
         event_ids = getattr(epoch, "event_ids", None)
         if isinstance(event_ids, dict):
             class_map = {
@@ -896,45 +672,32 @@ class TrainingSidebar(PanelSidebar):
                     class_map
                 )
         if suggested_values:
-            initial_option.update(
-                {
-                    key: suggested_values[key]
-                    for key in _TRAINING_SETTING_SUGGESTION_KEYS
-                    if key in suggested_values
-                    and isinstance(suggested_values[key], str)
-                }
-            )
+            initial_option.update(suggested_values)
         return initial_option
 
     def _training_setting_recommendation(
         self,
         *,
         expected_publication_generation: int | None,
-        prospective_model_name: str | None = None,
-        prospective_model_params: dict[str, Any] | None = None,
+        model: ConfigureTrainingCommand | None = None,
         prospective_device: str | None = None,
     ) -> TrainingRecommendation | None:
         """Query the backend starting point only at the dialog-open boundary."""
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         if query_port is None:
-            return None
-        getter = getattr(query_port, "get_training_recommendation", None)
-        if not callable(getter):
             return None
         try:
             query_args: dict[str, Any] = {
                 "expected_publication_generation": (expected_publication_generation),
             }
-            if prospective_model_name is not None:
+            if model is not None and model.model_name is not None:
                 query_args.update(
-                    prospective_model_name=prospective_model_name,
-                    prospective_model_params=dict(prospective_model_params or {}),
+                    prospective_model_name=model.model_name,
+                    prospective_model_params=dict(model.model_params),
                 )
             if prospective_device is not None:
                 query_args["prospective_device"] = prospective_device
-            recommendation = getter(
-                **query_args,
-            )
+            recommendation = query_port.get_training_recommendation(**query_args)
         except ApplicationError as exc:
             logger.info("Training recommendation unavailable: %s", exc)
             return None
@@ -950,8 +713,7 @@ class TrainingSidebar(PanelSidebar):
         recommendation: TrainingRecommendation | None,
         proposed_values: dict[str, str] | None,
         expected_publication_generation: int | None,
-        prospective_model_name: str | None = None,
-        prospective_model_params: dict[str, Any] | None = None,
+        model: ConfigureTrainingCommand | None = None,
     ) -> TrainingResourcePreviewRequest | None:
         """Bind visible draft fields to one detached publication input shape."""
         publication = self._application_publication()
@@ -990,17 +752,14 @@ class TrainingSidebar(PanelSidebar):
         if batch_size <= 0:
             return None
 
-        model_name = prospective_model_name or training.model_name
-        model_params = (
-            dict(prospective_model_params or {})
-            if prospective_model_name is not None
-            else dict(training.model_params or {})
+        selected = (
+            model if model is not None and model.model_name is not None else training
         )
         return TrainingResourcePreviewRequest(
             request_generation=0,
             publication_generation=expected_publication_generation,
-            model_name=model_name,
-            model_params=model_params,
+            model_name=selected.model_name or training.model_name,
+            model_params=dict(selected.model_params or {}),
             device=str(device_value),
             batch_size=batch_size,
             optimizer=str(optimizer_value),
@@ -1012,21 +771,13 @@ class TrainingSidebar(PanelSidebar):
         callback: Callable[[TrainingResourcePreviewResult], object],
     ) -> bool:
         """Coalesce draft previews while one backend query is in flight."""
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         if query_port is None or self._training_resource_preview_shutdown_requested:
             return False
 
-        # Supersede the prior draft even if submitting this one fails.
-        self._training_resource_preview_timer.stop()
-        self._training_resource_preview_active_task = None
-        self._training_resource_preview_token += 1
-        token = self._training_resource_preview_token
-        submit = getattr(query_port, "begin_training_resource_preview", None)
-        if not callable(submit):
-            logger.info("Training resource preview query is unavailable.")
-            return False
+        token = self._invalidate_training_preview()
         try:
-            ticket = submit(request)
+            ticket = query_port.begin_training_resource_preview(request)
         except Exception as exc:
             logger.info("Training resource preview could not start: %s", exc)
             return False
@@ -1041,14 +792,19 @@ class TrainingSidebar(PanelSidebar):
         self._training_resource_preview_timer.start()
         return True
 
+    def _invalidate_training_preview(self) -> int:
+        """Supersede a draft before resubmission, including a failed submission."""
+        self._training_resource_preview_timer.stop()
+        self._training_resource_preview_active_task = None
+        self._training_resource_preview_token += 1
+        return self._training_resource_preview_token
+
     def _poll_training_resource_preview(self) -> None:
         """Deliver only the latest backend ticket on the GUI thread."""
         task = self._training_resource_preview_active_task
         if task is None or not task.ticket.done:
             return
-        self._training_resource_preview_timer.stop()
-        self._training_resource_preview_active_task = None
-        token = self._training_resource_preview_token
+        token = self._invalidate_training_preview()
         try:
             result = task.ticket.result(timeout=0.0)
         except Exception as exc:
@@ -1062,35 +818,22 @@ class TrainingSidebar(PanelSidebar):
         except RuntimeError:
             logger.info("Training resource preview receiver is no longer available.")
 
-    def _shutdown_training_resource_previews(self, *_args: Any) -> None:
-        """Fence backend previews and invalidate callback delivery during close."""
+    def pause_training_resource_previews(self) -> None:
+        """Stop delivery before the desktop fences all backend work."""
+        self._training_resource_preview_shutdown_requested = True
+        self._invalidate_training_preview()
+
+    def resume_training_resource_previews(self) -> None:
+        """The desktop released the application fence and can accept new drafts."""
+        self._training_resource_preview_shutdown_requested = False
+
+    def _shutdown_training_resource_previews(self) -> None:
+        """A standalone panel has no desktop fence to cancel queued work."""
         if self._training_resource_preview_shutdown_requested:
             return
-        self._training_resource_preview_shutdown_requested = True
-        self._training_resource_preview_token += 1
-        self._training_resource_preview_timer.stop()
-        self._training_resource_preview_active_task = None
-        query_port = self._panel_port("_query_port")
-        begin_shutdown = getattr(
-            query_port,
-            "begin_training_resource_preview_shutdown",
-            None,
-        )
-        if callable(begin_shutdown):
-            begin_shutdown()
-
-    def _cancel_training_resource_preview_shutdown(self) -> None:
-        """Reopen backend preview admission after a cancelled close attempt."""
-        if not self._training_resource_preview_shutdown_requested:
-            return
-        query_port = self._panel_port("_query_port")
-        cancel_shutdown = getattr(
-            query_port,
-            "cancel_training_resource_preview_shutdown",
-            None,
-        )
-        if callable(cancel_shutdown) and cancel_shutdown():
-            self._training_resource_preview_shutdown_requested = False
+        self.pause_training_resource_previews()
+        if self.panel._query_port is not None:
+            self.panel._query_port.begin_training_resource_preview_shutdown()
 
     def _configuration_blocker(
         self, result, title: str, *, submission_error: str | None = None
@@ -1147,7 +890,7 @@ class TrainingSidebar(PanelSidebar):
         *,
         expected_publication_generation: int | None = None,
     ) -> dict | InteractionOutcome:
-        query_port = self._panel_port("_query_port")
+        query_port = self.panel._query_port
         if query_port is None:
             result = None
         else:
@@ -1197,7 +940,6 @@ class TrainingSidebar(PanelSidebar):
     def _dispatch_start_training(
         self,
         *,
-        resource_preflight_confirmed: bool = False,
         resource_preflight_token: str | None = None,
         unknown_retried: bool = False,
         expected_publication_generation: int | None = None,
@@ -1205,16 +947,9 @@ class TrainingSidebar(PanelSidebar):
         """Dispatch one backend-owned training attempt outside the GUI thread."""
         command = TrainCommand(
             confirmed=True,
-            resource_preflight_confirmed=resource_preflight_confirmed,
+            resource_preflight_confirmed=resource_preflight_token is not None,
             resource_preflight_token=resource_preflight_token,
         )
-
-        def _handle_result(result) -> None:
-            self._handle_start_training_result(
-                result,
-                unknown_retried=unknown_retried,
-                expected_publication_generation=(expected_publication_generation),
-            )
 
         def _handle_error(error: tuple) -> None:
             self._show_status("Training could not start · Check settings")
@@ -1226,19 +961,19 @@ class TrainingSidebar(PanelSidebar):
 
         self._show_status("Preparing data split")
 
-        def operation_callback(operation_id: str) -> None:
-            self._training_operation_presenter.bind(
-                operation_id,
-                stage="Preparing training",
-            )
-
         started = self._execute_action_async(
             command,
-            on_result=_handle_result,
+            on_result=partial(
+                self._handle_start_training_result,
+                unknown_retried=unknown_retried,
+                expected_publication_generation=expected_publication_generation,
+            ),
             on_error=_handle_error,
             busy_target=self,
             expected_publication_generation=expected_publication_generation,
-            on_operation_started=operation_callback,
+            on_operation_started=partial(
+                self._training_operation_presenter.bind, stage="Preparing training"
+            ),
         )
         if started:
             return True
@@ -1251,7 +986,7 @@ class TrainingSidebar(PanelSidebar):
 
     def _handle_start_training_result(
         self,
-        result: Any,
+        result: CommandResult,
         *,
         unknown_retried: bool,
         expected_publication_generation: int | None = None,
@@ -1272,72 +1007,20 @@ class TrainingSidebar(PanelSidebar):
             return
 
         preflight = self._resource_preflight_from_command_result(result)
-        risk_level = preflight.risk_level if preflight is not None else None
-        confirmation_required = result.error_type is ErrorType.CONFIRMATION_REQUIRED
-
-        if confirmation_required and preflight is not None:
-            if risk_level == RISK_UNKNOWN and not unknown_retried:
-                self._show_status("Rechecking training resources...")
-                self._dispatch_start_training(
-                    unknown_retried=True,
-                    expected_publication_generation=(expected_publication_generation),
-                )
-                return
-            if ask_confirmation(
-                self,
-                severity=AlertSeverity.WARNING,
-                title="Training Resource Check",
-                message=(
-                    self._training_resource_dialog_message(preflight)
-                    + "\n\nContinue starting training?"
-                ),
-                confirm_text="Continue",
-                cancel_text="Cancel",
-            ):
-                challenge = preflight.challenge
-                if challenge is None:
-                    self._show_status("Training could not start · Recheck resources")
-                    show_error(
-                        self,
-                        "Training Resource Check",
-                        "XBrainLab could not verify this resource warning. "
-                        "Run the training check again before continuing.",
-                    )
-                    return
-                self._dispatch_start_training(
-                    resource_preflight_confirmed=True,
-                    resource_preflight_token=challenge.challenge_id,
-                    unknown_retried=True,
-                    expected_publication_generation=(expected_publication_generation),
-                )
-            else:
-                discard = self._execute_action(
-                    DiscardTrainingPreparationCommand(
-                        resource_preflight_token=(
-                            preflight.challenge.challenge_id
-                            if preflight.challenge is not None
-                            else None
-                        ),
-                    ),
-                    **(
-                        {
-                            "expected_publication_generation": (
-                                expected_publication_generation
-                            )
-                        }
-                        if expected_publication_generation is not None
-                        else {}
-                    ),
-                )
-                if discard is not None and not discard.failed:
-                    self._show_status("Training start cancelled")
-                else:
-                    self._show_status("Training cancellation could not be verified")
+        if (
+            result.error_type is ErrorType.CONFIRMATION_REQUIRED
+            and preflight is not None
+        ):
+            self._review_training_resource_warning(
+                preflight,
+                expected_publication_generation,
+                unknown_retried=unknown_retried,
+            )
             return
 
-        if risk_level == RISK_BLOCKING and preflight is not None:
+        if preflight is not None and preflight.risk_level == RISK_BLOCKING:
             self._show_training_resource_blocking_dialog(
-                self._training_resource_dialog_message(preflight),
+                training_resource_message(preflight),
             )
             self._show_status("Training blocked · Adjust settings")
             return
@@ -1349,16 +1032,63 @@ class TrainingSidebar(PanelSidebar):
             f"Failed to start training: {result.message}",
         )
 
+    def _review_training_resource_warning(
+        self,
+        preflight: ResourcePreflightView,
+        generation: int | None,
+        *,
+        unknown_retried: bool,
+    ) -> None:
+        """Recheck, confirm or discard only the preparation the user reviewed."""
+        retry = partial(
+            self._dispatch_start_training,
+            expected_publication_generation=generation,
+            unknown_retried=True,
+        )
+        if preflight.risk_level == RISK_UNKNOWN and not unknown_retried:
+            self._show_status("Rechecking training resources...")
+            retry()
+            return
+
+        token = preflight.challenge.challenge_id if preflight.challenge else None
+        if not ask_confirmation(
+            self,
+            severity=AlertSeverity.WARNING,
+            title="Training Resource Check",
+            message=training_resource_message(preflight)
+            + "\n\nContinue starting training?",
+            confirm_text="Continue",
+            cancel_text="Cancel",
+        ):
+            discard = self._execute_action(
+                DiscardTrainingPreparationCommand(resource_preflight_token=token),
+                expected_publication_generation=generation,
+            )
+            self._show_status(
+                "Training start cancelled"
+                if discard is not None and not discard.failed
+                else "Training cancellation could not be verified"
+            )
+            return
+        if token is None:
+            self._show_status("Training could not start · Recheck resources")
+            show_error(
+                self,
+                "Training Resource Check",
+                "XBrainLab could not verify this resource warning. "
+                "Run the training check again before continuing.",
+            )
+            return
+        retry(resource_preflight_token=token)
+
     def _training_start_ack_is_current(self) -> bool:
         """Reject a command acknowledgement superseded by typed terminal truth."""
         publication = self._application_publication()
-        if publication is None:
-            return False
-        if not bool(getattr(publication, "usable", False)):
-            return False
-        training = getattr(getattr(publication, "state", None), "training", None)
-        outcome = getattr(training, "terminal_outcome", None)
-        return outcome is not None and not bool(getattr(outcome, "is_terminal", True))
+        return (
+            publication is not None
+            and publication.usable
+            and not publication.state.training.terminal_outcome.is_terminal
+        )
 
     def stop_training(self):
         """Request ApplicationService to stop the current training run."""
@@ -1407,18 +1137,11 @@ class TrainingSidebar(PanelSidebar):
         """
         try:
             publication = self._application_publication()
-            if publication is None:
-                show_warning(
-                    self,
-                    "Clear History Blocked",
-                    CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
-                )
-                return
             clear_capability = published_capability(
                 publication,
                 CommandName.CLEAR_TRAINING_HISTORY,
             )
-            if clear_capability is None:
+            if publication is None or clear_capability is None:
                 show_warning(
                     self,
                     "Clear History Blocked",

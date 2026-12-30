@@ -15,7 +15,9 @@ from PyQt6.QtWidgets import QMainWindow
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.qt_settings import application_settings
 from XBrainLab.ui.window_placement import (
+    ScreenGeometry,
     bounded_window_position,
+    centered_rect_on_available,
     choose_screen_for_rect,
     default_window_size_for_available,
     frame_extents_for,
@@ -185,27 +187,17 @@ class WindowGeometryLifecycle(QObject):
         return default_window_size_for_available(
             self._policy.default_size,
             self._policy.minimum_size,
-            self.available_screen_geometry(screen),
+            self.screen_geometry(screen).available,
             edge_margin=self._policy.edge_margin,
             top_drag_margin=self._policy.top_drag_margin,
             bottom_margin=self._policy.bottom_margin,
         )
 
-    def available_screen_geometry(self, screen: QScreen | None = None) -> QRect:
-        """Return available geometry for the selected or current screen."""
-        target_screen = screen or self.target_screen()
+    def screen_geometry(self, screen: QScreen | None = None) -> ScreenGeometry:
+        """Read the usable and full rectangles from the same target screen."""
         return screen_geometry_for(
-            target_screen,
-            self._policy.default_size,
-        ).available
-
-    def full_screen_geometry(self, screen: QScreen | None = None) -> QRect:
-        """Return full geometry for frame-aware placement."""
-        target_screen = screen or self.target_screen()
-        return screen_geometry_for(
-            target_screen,
-            self._policy.default_size,
-        ).full
+            screen or self.target_screen(), self._policy.default_size
+        )
 
     def target_screen(self) -> QScreen | None:
         """Choose a screen from current geometry, startup hint, cursor, or primary."""
@@ -228,11 +220,11 @@ class WindowGeometryLifecycle(QObject):
         if window.isMaximized():
             return True
 
-        target_screen = screen or self.target_screen()
+        bounds = self.screen_geometry(screen)
         return is_window_geometry_usable(
             window.geometry(),
-            available_geometry=self.available_screen_geometry(target_screen),
-            screen_geometry=self.full_screen_geometry(target_screen),
+            available_geometry=bounds.available,
+            screen_geometry=bounds.full,
             frame_geometry=window.frameGeometry(),
             min_size=self._policy.minimum_size,
             edge_margin=self._policy.edge_margin,
@@ -282,22 +274,18 @@ class WindowGeometryLifecycle(QObject):
         window = self._window_if_alive()
         if window is None:
             return
-        target_screen = screen or self.target_screen()
-        available = self.available_screen_geometry(target_screen)
-        full = self.full_screen_geometry(target_screen)
-        width = min(window.width(), available.width())
-        height = min(window.height(), available.height())
-        x = available.left() + max((available.width() - width) // 2, 0)
-        y = available.top() + max((available.height() - height) // 2, 0)
+        bounds = self.screen_geometry(screen)
+        rect = centered_rect_on_available(window.size(), bounds.available)
         x, y = self.bounded_position(
-            available,
-            width,
-            height,
-            x,
-            y,
-            screen_geometry=full,
+            bounds.available,
+            rect.width(),
+            rect.height(),
+            rect.x(),
+            rect.y(),
+            screen_geometry=bounds.full,
         )
-        window.setGeometry(QRect(x, y, width, height))
+        rect.moveTo(x, y)
+        window.setGeometry(rect)
 
     @staticmethod
     def _window_rect_for_screen_choice(window: QMainWindow) -> QRect | None:

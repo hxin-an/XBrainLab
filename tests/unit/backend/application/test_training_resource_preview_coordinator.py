@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from threading import Event, Thread
+from dataclasses import dataclass, field, replace
+from threading import Event
 from time import monotonic
 
 import pytest
@@ -143,31 +143,77 @@ def test_close_cancels_active_and_pending_owned_preview_then_retry_succeeds() ->
     assert held.calls == [1, 3]
 
 
+@pytest.mark.parametrize("failure", ["construct", "start"])
 def test_worker_start_failure_terminalizes_owned_preview(
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
     registry = OwnedWorkRegistry()
     operation_ids: list[str] = []
 
-    class UnstartableThread(Thread):
-        def start(self) -> None:
+    class UnstartableThread:
+        def __init__(self, **_kwargs):
             operation_ids.extend(op.operation_id for op in registry.active_snapshots())
+            if failure == "construct":
+                raise RuntimeError("thread unavailable")
+
+        def start(self):
             raise RuntimeError("thread unavailable")
 
-    monkeypatch.setattr(preview_coordinator_module, "Thread", UnstartableThread)
     coordinator = TrainingResourcePreviewCoordinator(
         estimate=lambda request, _context: _result(request),
         generation_is_current=lambda _generation: True,
         registry=registry,
     )
-
-    with pytest.raises(RuntimeError, match="thread unavailable"):
-        coordinator.submit(_request(1), _context())
+    with monkeypatch.context() as patch:
+        patch.setattr(preview_coordinator_module, "Thread", UnstartableThread)
+        with pytest.raises(RuntimeError, match="thread unavailable"):
+            coordinator.submit(_request(1), _context())
 
     assert len(operation_ids) == 1
     assert registry.snapshot(operation_ids[0]).phase is OwnedWorkPhase.FAILED
     assert registry.active_snapshots() == ()
     _assert_idle(coordinator)
+    retry = coordinator.submit(_request(1), _context())
+    assert retry.result(timeout=2.0).request_generation == 1
+    assert coordinator.close(timeout=2.0)
+
+
+@pytest.mark.parametrize("claimed", [False, True], ids=["pending", "running"])
+def test_interrupted_preview_admission_releases_operation_and_allows_retry(
+    monkeypatch: pytest.MonkeyPatch, claimed: bool
+) -> None:
+    registry = OwnedWorkRegistry()
+    coordinator = TrainingResourcePreviewCoordinator(
+        estimate=lambda request, _context: _result(request),
+        generation_is_current=lambda _generation: True,
+        registry=registry,
+    )
+    claim = registry.claim_start
+
+    def interrupt(operation_id, **kwargs):
+        if claimed:
+            claim(operation_id, **kwargs)
+        raise KeyboardInterrupt("preview admission interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "claim_start", interrupt)
+        ticket = coordinator.submit(_request(1), _context())
+        with pytest.raises(KeyboardInterrupt, match="preview admission interrupted"):
+            ticket.result(timeout=2.0)
+        assert ticket.done
+        assert coordinator.wait_for_idle(timeout=2.0)
+    failed = registry.snapshot(ticket.operation_id)
+    assert failed.phase is OwnedWorkPhase.FAILED
+    assert failed.message == "Training resource preview failed."
+    assert registry.wait_for_idle(timeout=0.0)
+
+    retry = coordinator.submit(_request(1), _context())
+    assert retry.operation_id != ticket.operation_id
+    assert retry.result(timeout=2.0).request_generation == 1
+    assert coordinator.close(timeout=2.0)
+    assert registry.snapshot(retry.operation_id).phase is OwnedWorkPhase.COMPLETED
+    assert registry.wait_for_idle(timeout=0.0)
 
 
 @pytest.fixture
@@ -250,6 +296,30 @@ def test_close_fences_new_work_and_joins_owned_non_daemon_worker(active_preview)
     retried = coordinator.submit(_request(2), _context())
     assert retried.result(timeout=2.0).request_generation == 2
     assert coordinator.close(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"request_generation": 2},
+        {"publication_generation": 8},
+        {"requested_batch_size": 32, "suggested_batch_size": 32},
+    ],
+)
+def test_preview_cannot_issue_a_receipt_for_a_different_draft(change):
+    registry = OwnedWorkRegistry()
+    coordinator = TrainingResourcePreviewCoordinator(
+        estimate=lambda request, _: replace(_result(request), **change),
+        generation_is_current=lambda generation: generation == 7,
+        registry=registry,
+    )
+    try:
+        ticket = coordinator.submit(_request(1), _context())
+        with pytest.raises(PreconditionError, match="Training context changed"):
+            ticket.result(timeout=2)
+        assert registry.snapshot(ticket.operation_id).phase is OwnedWorkPhase.FAILED
+    finally:
+        assert coordinator.close()
 
 
 def test_worker_exits_after_queue_becomes_idle() -> None:

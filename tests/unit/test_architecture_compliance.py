@@ -109,6 +109,16 @@ from tests.architecture_compliance import _check_file, check_architecture
         ),
         ("llm/core/new.py", "import openai as provider", "local model"),
         ("llm/core/new.py", "key = os.getenv('OPENAI_API_KEY')", "local-only runtime"),
+        (
+            "backend/utils/diagnostic_text.py",
+            "pattern = '(?:HF_TOKEN|OPENAI_API_KEY)'\nkey = os.getenv('OPENAI_API_KEY')",
+            "local-only runtime",
+        ),
+        (
+            "backend/utils/public_diagnostics.py",
+            "key = os.environ['OPENAI_API_KEY']",
+            "local-only runtime",
+        ),
         ("ui/panels/new.py", "def broken(:", "invalid syntax"),
     ],
 )

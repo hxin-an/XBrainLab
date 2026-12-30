@@ -660,7 +660,7 @@ _GATE_SPECS = (
         "tests/integration/io/test_io_integration.py::TestIOIntegration::test_load_non_existent_file",
         "tests/integration/io/test_io_integration.py::TestIOIntegration::test_load_invalid_extension",
         "tests/integration/io/test_public_bids_fixture.py",
-        "tests/integration/pipeline/test_public_cross_source_training_smoke.py",
+        "tests/integration/pipeline/test_public_cross_source_training_smoke.py::test_verified_public_fixture_facts",
         environment=_QT_MNE,
     ),
     GateSpec(

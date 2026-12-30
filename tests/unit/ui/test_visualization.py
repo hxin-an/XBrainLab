@@ -12,11 +12,14 @@ import pytest
 import pyvistaqt
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
-from PyQt6.QtWidgets import QLabel, QPushButton
+from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
 
+from tests.unit.ui.panel_support import forbid_calls
 from tests.unit.ui.visualization.render_view_spy import (
     HeadPlotter,
+    NativeInteractor,
     RecordingInteractor,
+    displayed_message,
     load_test_meshes,
     method_coverage,
     single_channel_publication,
@@ -71,90 +74,54 @@ def _three_channel_render_data(method, values):
 
 
 class TestSaliency3DEngine:
-    def test_engine_is_qt_thread_agnostic_for_background_preparation(self):
-        """Heavy 3-D preparation must not return a thread-bound Qt object."""
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
+    def test_unloaded_engine_is_thread_agnostic_and_has_no_data(self):
+        with patch.object(Saliency3DEngine, "_load_models"):
             engine = Saliency3DEngine()
-
         assert not isinstance(engine, QObject)
+        assert engine.mesh_scale_scalar == 0.8
+        assert engine.head_mesh is None
+        assert engine.brain_mesh is None
+        assert engine.update_scalars(0) is None
 
-    def test_creates(self):
-        """Engine creates with default scale and begins async model loading."""
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            engine = Saliency3DEngine(mesh_scale_scalar=0.8)
-            assert engine.mesh_scale_scalar == 0.8
-            assert engine.head_mesh is None
-            assert engine.brain_mesh is None
+    def test_missing_3d_models_do_not_start_network_download(
+        self, tmp_path, monkeypatch
+    ):
+        from XBrainLab.backend.utils.logger import logger
 
-    def test_update_scalars_returns_none_when_no_data(self):
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            engine = Saliency3DEngine()
-            result = engine.update_scalars(0)
-            assert result is None
-
-    def test_missing_3d_models_do_not_start_network_download(self, tmp_path):
-        with (
-            patch(
+        warnings = []
+        monkeypatch.setattr(logger, "warning", lambda *args: warnings.append(args))
+        with monkeypatch.context() as m, forbid_calls(Saliency3DEngine, "_init_meshes"):
+            m.setattr(
                 "XBrainLab.backend.visualization.saliency_3d_engine.os.path.dirname",
-                return_value=str(tmp_path),
-            ),
-            patch.object(Saliency3DEngine, "_init_meshes") as init_meshes,
-            patch(
-                "XBrainLab.backend.visualization.saliency_3d_engine.logger",
-            ) as logger,
-        ):
+                lambda *_: str(tmp_path),
+            )
             engine = Saliency3DEngine()
 
         assert "not installed" in engine.model_error
-        logger.warning.assert_called_once()
-        init_meshes.assert_not_called()
+        assert len(warnings) == 1
 
-    def test_resolves_original_event_code_to_gradient_class_index(self):
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            eval_record = MagicMock()
-            eval_record.gradient = {
-                0: np.zeros((2, 4, 16)),
-                1: np.ones((2, 4, 16)),
-            }
-            epoch_data = MagicMock()
-            epoch_data.event_id = {"769": 769, "770": 770}
-
-            key = Saliency3DEngine._resolve_saliency_label_key(
-                eval_record.gradient,
-                epoch_data,
-                "769",
-            )
-
-        assert key == 0
-
-    def test_translated_channel_position_accepts_tuple_and_list(self):
-        with patch(
-            "XBrainLab.backend.visualization.saliency_3d_engine.Saliency3DEngine._load_models"
-        ):
-            translated = Saliency3DEngine._translated_channel_position(
-                (0.1, 0.2, 0.3),
-                [-0.01, 0.02, 0.03],
-            )
-
-        assert np.allclose(translated, np.array([0.09, 0.22, 0.33]))
-
-    def test_process_data_maps_tuple_montage_positions_without_type_error(self):
+    def test_original_event_codes_select_the_right_class_on_translated_mesh(self):
         with patch.object(Saliency3DEngine, "_load_models", load_test_meshes):
             engine = Saliency3DEngine()
-            data = _three_channel_render_data("Gradient", np.ones((2, 3, 5)))
-            channel_count = engine.process_data(data, "769")
-
-        assert channel_count == 3
-        assert engine.pos_on_3d is not None
-        assert engine.pos_on_3d.shape == (3, 3)
+        values = np.ones((2, 3, 5))
+        data = replace(
+            _three_channel_render_data("Gradient", values),
+            saliency_by_class={0: values, 1: values * 2},
+            class_map=((769, "769"), (770, "770")),
+            event_ids={"769": 769, "770": 770},
+        )
+        assert engine.process_data(data, "769") == 3
+        np.testing.assert_allclose(engine.saliency, 1)
+        assert engine.head_mesh is not None
+        z = engine.head_mesh.bounds[5] - 0.10024 + 0.007
+        expected = [
+            (-0.0004, 0.00917, z),
+            (0.0096, 0.02917, z + 0.03),
+            (0.0196, 0.03917, z + 0.04),
+        ]
+        np.testing.assert_allclose(engine.pos_on_3d, expected)
+        assert engine.process_data(data, "770") == 3
+        np.testing.assert_allclose(engine.saliency, 2)
 
     def test_process_data_uses_selected_method_and_absolute_value(self):
         with patch.object(Saliency3DEngine, "_load_models", load_test_meshes):
@@ -284,10 +251,9 @@ class TestSaliencyMapWidget:
         widget.set_saliency_coverage(method_coverage(left=True, right=False))
         publication = single_channel_publication(class_names=("left", "right"))
 
-        with patch.object(widget, "_render_figure_async") as render:
+        with forbid_calls(widget, "_render_figure_async"):
             widget.update_plot(publication, False)
 
-        render.assert_not_called()
         assert "missing for: right" in widget.error_label.text()
         assert "Recompute saliency" in widget.error_label.text()
 
@@ -506,33 +472,30 @@ def _head_scene(plotter):
 
 
 class TestSaliency3DPlotWidget:
-    def test_prepared_scene_uses_owned_plotter_and_sidebar_toggles(self, qtbot):
+    def test_prepared_scene_uses_owned_plotter_and_sidebar_toggles(self, widget):
         engine = SimpleNamespace(
             cmap_name="coolwarm",
             pos_on_3d=None,
             head_scaled=object(),
             update_scalars=lambda _index: None,
         )
+        import pyvista as pv
+
         plotter = MagicMock()
         with (
-            patch.object(Saliency3D, "prepare_engine") as prepare,
-            patch("pyvista.Plotter") as new_plotter,
+            forbid_calls(Saliency3D, "prepare_engine"),
+            forbid_calls(pv, "Plotter"),
         ):
             scene = Saliency3D(
                 plotter=plotter,
                 prepared_engine=cast(Any, engine),
                 prepared_channel_count=0,
             )
-        prepare.assert_not_called()
-        new_plotter.assert_not_called()
         assert scene.engine is engine
         assert scene.plotter is plotter
         plotter.clear.assert_called_once_with()
 
-        widget = Saliency3DPlotWidget(parent=None)
-        qtbot.addWidget(widget)
         widget._saliency_scene = scene
-        import pyvista as pv
 
         electrode = pv.Actor()
         scene.channelActor = [electrode]
@@ -548,32 +511,22 @@ class TestSaliency3DPlotWidget:
         assert scene.headActor is not None
         assert plotter.add_mesh.call_count == 2
 
-    def test_creates(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            w = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(w)
-            assert isinstance(w, Saliency3DPlotWidget)
-
-    def test_render_data_does_not_replace_application_coverage(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            widget = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(widget)
-            with patch.object(widget, "_start_3d_engine_worker") as start_engine:
-                widget.update_plot(single_channel_publication(), False)
-
-            start_engine.assert_not_called()
-            visible_messages = [
-                label.text()
-                for label in widget.findChildren(QLabel)
-                if not label.isHidden() and label.text()
-            ]
-            assert any("has not been published" in text for text in visible_messages)
-
-    def test_show_error_replaces_status_message(self, qtbot):
-        from PyQt6.QtWidgets import QSizePolicy
-
+    @pytest.fixture
+    def widget(self, qtbot):
         widget = Saliency3DPlotWidget(parent=None)
         qtbot.addWidget(widget)
+        assert isinstance(widget, Saliency3DPlotWidget)
+        return widget
+
+    def test_render_data_does_not_replace_application_coverage(self, widget):
+        with forbid_calls(widget, "_start_3d_engine_worker"):
+            widget.update_plot(single_channel_publication(), False)
+
+        assert "has not been published" in displayed_message(widget)
+
+    def test_show_error_replaces_status_message(self, widget):
+        from PyQt6.QtWidgets import QSizePolicy
+
         widget.show_message("Preparing scene")
         labels = widget.plot_container.findChildren(QLabel)
         assert [label.text() for label in labels] == ["Preparing scene"]
@@ -587,33 +540,13 @@ class TestSaliency3DPlotWidget:
         assert [label.text() for label in labels] == ["Error: Scene unavailable"]
         assert labels[0].isVisibleTo(widget)
 
-    def test_finalize_twice_releases_children_and_closes_plotter_once(self, qtbot):
+    def test_finalize_twice_releases_children_and_closes_plotter_once(self, widget):
         from PyQt6.QtCore import QCoreApplication, QEvent
-        from PyQt6.QtWidgets import QWidget
 
-        class CleanupPlotter(QWidget):
-            def __init__(self):
-                super().__init__()
-                self.close_count = 0
-                self._closed = False
-                self._RenderWindow = object()
-                self.iren = object()
-
-            def close(self):
-                self.close_count += 1
-                self._closed = True
-                self._RenderWindow = None
-                self.iren = None
-                return super().close()
-
-        widget = Saliency3DPlotWidget(parent=None)
-        qtbot.addWidget(widget)
         label = QLabel("temporary")
-        plotter = CleanupPlotter()
         widget.plot_layout.addWidget(label)
-        widget.plot_layout.addWidget(plotter)
-        widget.plotter_widget = plotter
-        widget._saliency_scene = MagicMock()
+        plotter = NativeInteractor(widget)
+        widget._saliency_scene = Saliency3D.__new__(Saliency3D)
         widget.scene_controls.show()
         assert widget.scene_ready
 
@@ -629,155 +562,111 @@ class TestSaliency3DPlotWidget:
 
         assert widget.finalize_native_render_resources()
 
-        assert plotter.close_count == 1
+        assert plotter.close_calls == 1
         assert widget.plot_layout.count() == 0
 
-    def test_3d_scene_actions_are_owned_by_the_sidebar(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            widget = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(widget)
-            widget.resize(900, 600)
-            widget.show()
+    def test_3d_scene_actions_are_owned_by_the_sidebar(self, widget):
+        widget.resize(900, 600)
+        widget.show()
 
         assert not hasattr(widget, "scene_overlay")
         assert widget.scene_controls.findChildren(QPushButton) == []
         assert widget.time_slider.parentWidget() is widget.scene_controls
 
-    def test_terminal_publication_starts_one_3d_scene_update(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            widget = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(widget)
-            publication = single_channel_publication()
-            widget.set_saliency_coverage(method_coverage())
-            with (
-                patch.object(
-                    widget,
-                    "_interactive_3d_runtime_available",
-                    return_value=(True, ""),
-                ),
-                patch.object(widget, "_start_3d_engine_worker") as start_worker,
-            ):
-                phases = []
-                widget.render_terminal.connect(lambda *args: phases.append(args))
-                widget.update_plot(publication, absolute=False)
-                generation = widget.active_render_generation
-                widget.update_plot(publication, absolute=False)
-                assert widget.active_render_generation == generation
-                assert not phases
+    @pytest.fixture
+    def started_class_keys(self, widget, monkeypatch):
+        selected = []
 
-        start_worker.assert_called_once()
+        def start(_data, event, **options):
+            selected.append(event)
+
+        monkeypatch.setattr(
+            widget, "_interactive_3d_runtime_available", lambda: (True, "")
+        )
+        monkeypatch.setattr(widget, "_start_3d_engine_worker", start)
+        return selected
+
+    def test_terminal_publication_starts_one_3d_scene_update(
+        self, widget, started_class_keys
+    ):
+        publication = single_channel_publication()
+        widget.set_saliency_coverage(method_coverage())
+        phases = []
+        widget.render_terminal.connect(lambda *args: phases.append(args))
+        widget.update_plot(publication, absolute=False)
+        generation = widget.active_render_generation
+        widget.update_plot(publication, absolute=False)
+        assert widget.active_render_generation == generation
+        assert not phases
+        assert started_class_keys == [0]
 
     def test_3d_pending_canonical_key_survives_first_duplicate_name_sync(
-        self,
-        qtbot,
+        self, widget, started_class_keys
     ):
-        with patch("pyvistaqt.QtInteractor"):
-            widget = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(widget)
-            classes = [
-                SaliencyClassCoverageSnapshot(
-                    class_index=0,
-                    display_name="motor",
-                    store_key="left-run",
-                    available=True,
-                ),
-                SaliencyClassCoverageSnapshot(
-                    class_index=1,
-                    display_name="motor",
-                    store_key="right-run",
-                    available=True,
-                ),
-            ]
+        keys = ("left-run", "right-run")
+        classes = [
+            SaliencyClassCoverageSnapshot(
+                class_index=i,
+                display_name="motor",
+                store_key=key,
+                available=True,
+            )
+            for i, key in enumerate(keys)
+        ]
 
-            widget.select_class_key("right-run")
-            widget.set_saliency_coverage(
-                SaliencyMethodCoverageSnapshot(
-                    method="Gradient", available=True, complete=True, classes=classes
-                )
+        widget.select_class_key("right-run")
+        widget.set_saliency_coverage(
+            SaliencyMethodCoverageSnapshot(
+                method="Gradient", available=True, complete=True, classes=classes
             )
-            publication = single_channel_publication(
-                class_names=("motor", "motor"),
-                class_keys=("left-run", "right-run"),
-            )
-            with (
-                patch.object(
-                    widget, "_interactive_3d_runtime_available", return_value=(True, "")
-                ),
-                patch.object(widget, "_start_3d_engine_worker") as start_engine,
-            ):
-                widget.update_plot(publication, False)
-            assert start_engine.call_args.args[1] == "right-run"
+        )
+        publication = single_channel_publication(
+            class_names=("motor", "motor"),
+            class_keys=keys,
+        )
+        widget.update_plot(publication, False)
+        assert started_class_keys == ["right-run"]
 
     def test_update_plot_blocks_offscreen_before_qtinteractor(self, qtbot, monkeypatch):
         monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-        with patch("pyvistaqt.QtInteractor") as interactor:
-            from PyQt6.QtWidgets import QLabel
-
+        with forbid_calls(pyvistaqt, "QtInteractor"):
             w = Saliency3DPlotWidget(parent=None)
             qtbot.addWidget(w)
             w.set_saliency_coverage(method_coverage())
 
             w.update_plot(single_channel_publication(), False)
 
-            interactor.assert_not_called()
-            visible_labels = [
-                label.text()
-                for label in w.findChildren(QLabel)
-                if not label.isHidden() and label.text()
-            ]
-            assert any(
-                "interactive OpenGL desktop session" in text for text in visible_labels
-            )
+            assert "interactive OpenGL desktop session" in displayed_message(w)
 
-    @pytest.fixture
-    def class_selector(self, qtbot):
-        with (
-            patch("pyvistaqt.QtInteractor"),
-            patch.object(
-                Saliency3DPlotWidget,
-                "_interactive_3d_runtime_available",
-                return_value=(True, ""),
-            ),
-        ):
-            widget = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(widget)
-            with patch.object(widget, "_start_3d_engine_worker") as start:
-                yield (
-                    widget,
-                    start,
-                    single_channel_publication(class_names=("left", "right")),
-                )
-
-    def test_3d_class_selector_restarts_render_for_selected_class(self, class_selector):
-        widget, start, publication = class_selector
+    def test_3d_class_selector_restarts_render_for_selected_class(
+        self, widget, started_class_keys
+    ):
+        publication = single_channel_publication(class_names=("left", "right"))
         widget.set_saliency_coverage(method_coverage(left=True, right=True))
         widget.update_plot(publication, False)
         widget.select_class_key(1)
         widget.update_plot(publication, False)
-        assert [call.args[1] for call in start.call_args_list] == [0, 1]
+        assert started_class_keys == [0, 1]
 
     @pytest.mark.parametrize("requested_key", [None, 1, "missing"])
     def test_3d_shared_selection_falls_back_to_available_class(
-        self, class_selector, requested_key
+        self, widget, started_class_keys, requested_key
     ):
-        widget, start, publication = class_selector
+        publication = single_channel_publication(class_names=("left", "right"))
         widget.set_saliency_coverage(method_coverage(left=True, right=False))
         if requested_key is not None:
             widget.select_class_key(requested_key)
         widget.update_plot(publication, False)
-        start.assert_called_once()
-        assert start.call_args.args[1] == 0
+        assert started_class_keys == [0]
 
         widget.set_saliency_coverage(method_coverage(left=True, right=True))
         widget.select_class_key(1)
-        start.reset_mock()
         widget.update_plot(publication, False)
-        start.assert_called_once()
-        assert start.call_args.args[1] == 1
+        assert started_class_keys == [0, 1]
 
     @pytest.mark.parametrize("probe_ok", [False, True], ids=["blocked", "ready"])
     def test_wayland_probe_gates_scene_and_toggle_reuses_interactor(
-        self, qtbot, monkeypatch, probe_ok, local_saliency_meshes
+        self, widget, qtbot, monkeypatch, probe_ok, local_saliency_meshes, tmp_path
     ):
         import sys
 
@@ -798,15 +687,17 @@ class TestSaliency3DPlotWidget:
             staticmethod(lambda: "wayland"),
         )
 
-        probes = []
-
-        def probe(*_args, **kwargs):
-            probes.append(kwargs["env"]["QT_QPA_PLATFORM"])
-            return SimpleNamespace(
-                returncode=0 if probe_ok else 1,
-                stdout="plotter_created=True" if probe_ok else "",
-                stderr="" if probe_ok else "BadWindow",
-            )
+        # Run the actual child process, replacing only the native GL call.
+        probes = tmp_path / "platforms.txt"
+        code = f"""
+import os, sys
+with open({str(probes)!r}, "a", encoding="utf-8") as log:
+    print(os.environ["QT_QPA_PLATFORM"], file=log)
+if not {probe_ok}:
+    sys.exit("BadWindow")
+print("plotter_created=True")
+"""
+        monkeypatch.setattr(plot_3d_view, "_INTERACTIVE_3D_PROBE_CODE", code)
 
         interactors = []
 
@@ -815,10 +706,7 @@ class TestSaliency3DPlotWidget:
             interactors.append(plotter)
             return plotter
 
-        monkeypatch.setattr(plot_3d_view, "subprocess", SimpleNamespace(run=probe))
         monkeypatch.setattr(pyvistaqt, "QtInteractor", create_interactor)
-        widget = plot_3d_view.Saliency3DPlotWidget(parent=None)
-        qtbot.addWidget(widget)
         widget.set_saliency_coverage(method_coverage())
         widget.show()
 
@@ -852,7 +740,7 @@ class TestSaliency3DPlotWidget:
                 ),
                 timeout=3000,
             )
-            assert probes == ["wayland"]
+            assert probes.read_text(encoding="utf-8").splitlines() == ["wayland"]
             assert not interactors
             assert not widget.scene_ready
             return
@@ -865,148 +753,92 @@ class TestSaliency3DPlotWidget:
 
         widget.update_plot(publication, True)
         qtbot.waitUntil(assert_visible_scene, timeout=3000)
-        assert probes == ["wayland"]
+        assert probes.read_text(encoding="utf-8").splitlines() == ["wayland"]
         assert interactors == [interactor]
         assert widget.plotter_widget is interactor
         _, absolute = interactor.frames
         np.testing.assert_allclose(absolute, [2.0] * 3)
 
-    def test_do_3d_plot_reports_scene_failure_without_raw_details(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            from PyQt6.QtWidgets import QLabel, QWidget
+    def test_do_3d_plot_reports_scene_failure_without_raw_details(self, widget):
+        class FailedSaliency:
+            def __init__(self, *_args, **_kwargs):
+                raise RuntimeError("private scene preparation detail")
 
-            class FailedSaliency:
-                def __init__(self, *_args, **_kwargs):
-                    raise RuntimeError("private scene preparation detail")
+        plotter = NativeInteractor(widget)
 
-            class CleanupPlotter(QWidget):
-                def __init__(self):
-                    super().__init__()
-                    self._closed = False
-                    self._RenderWindow = object()
-                    self.iren = object()
-
-                def close(self):
-                    self._closed = True
-                    self._RenderWindow = None
-                    self.iren = None
-                    return super().close()
-
-            w = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(w)
-            cast(Any, w).plotter_widget = CleanupPlotter()
-
-            with patch(
-                "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.Saliency3D",
-                FailedSaliency,
-            ):
-                w._do_3d_plot_if_alive(
-                    w.active_render_generation,
-                    w.plotter_widget,
-                    prepared_engine=object(),
-                    prepared_channel_count=1,
-                )
-
-            visible_labels = [
-                label.text()
-                for label in w.findChildren(QLabel)
-                if not label.isHidden() and label.text()
-            ]
-            assert any(
-                "Saliency could not be rendered" in text for text in visible_labels
-            )
-            assert all(
-                "private scene preparation detail" not in text
-                for text in visible_labels
+        with patch.object(plot_3d_view, "Saliency3D", FailedSaliency):
+            widget._do_3d_plot_if_alive(
+                widget.active_render_generation,
+                widget.plotter_widget,
+                prepared_engine=object(),
+                prepared_channel_count=1,
             )
 
-    def test_exact_3d_plot_ignores_deleted_widget(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            from PyQt6.QtWidgets import QWidget
+        assert plotter.close_calls == 1
+        visible_labels = [
+            label.text()
+            for label in widget.findChildren(QLabel)
+            if not label.isHidden() and label.text()
+        ]
+        assert any("Saliency could not be rendered" in text for text in visible_labels)
+        assert all(
+            "private scene preparation detail" not in text for text in visible_labels
+        )
 
-            w = Saliency3DPlotWidget(parent=None)
-            plotter = QWidget()
-            cast(Any, w).plotter_widget = plotter
-            cast(Any, w)._engine_request_id = 1
-            w.deleteLater()
-            qtbot.waitUntil(lambda: sip.isdeleted(w), timeout=1000)
-
-            with patch(
-                "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.Saliency3D",
-                side_effect=AssertionError("deleted widgets must not render"),
-            ):
-                w._do_3d_plot_if_alive(
-                    1,
-                    plotter,
-                    prepared_engine=object(),
-                    prepared_channel_count=1,
-                )
-
-    def test_superseded_3d_request_cannot_render_into_newer_plotter(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            from PyQt6.QtWidgets import QWidget
-
-            widget = Saliency3DPlotWidget(parent=None)
+    @pytest.mark.parametrize("deleted", [True, False], ids=["deleted", "superseded"])
+    def test_retired_request_cannot_install_a_scene(self, qtbot, deleted):
+        widget = Saliency3DPlotWidget(parent=None)
+        old = QWidget()
+        if deleted:
+            cast(Any, widget).plotter_widget = old
+            cast(Any, widget)._engine_request_id = 1
+            widget.deleteLater()
+            qtbot.waitUntil(lambda: sip.isdeleted(widget), timeout=1000)
+        else:
             qtbot.addWidget(widget)
-            old_plotter = QWidget()
-            newer_plotter = QWidget()
+            newer = QWidget()
             cast(Any, widget)._engine_request_id = 2
-            cast(Any, widget).plotter_widget = newer_plotter
-            widget.plot_layout.addWidget(newer_plotter)
+            cast(Any, widget).plotter_widget = newer
+            widget.plot_layout.addWidget(newer)
 
-            with patch(
-                "XBrainLab.ui.panels.visualization.saliency_views."
-                "plot_3d_view.Saliency3D"
-            ) as renderer:
-                widget._do_3d_plot_if_alive(
-                    1,
-                    old_plotter,
-                    prepared_engine=object(),
-                    prepared_channel_count=1,
-                )
-
-            renderer.assert_not_called()
-            assert widget.plotter_widget is newer_plotter
-            assert widget.plot_layout.indexOf(newer_plotter) >= 0
-
-    def test_do_3d_plot_passes_exact_prepared_engine_to_scene(self, qtbot):
-        with patch("pyvistaqt.QtInteractor"):
-            from PyQt6.QtWidgets import QWidget
-
-            captured_kwargs = {}
-            engine = SimpleNamespace(
-                time_axis_seconds=np.array([-0.2, 0.0]),
-                time_range_seconds=(-0.2, 0.0),
-                initial_time_seconds=-0.2,
+        with forbid_calls(plot_3d_view, "Saliency3D"):
+            widget._do_3d_plot_if_alive(
+                1, old, prepared_engine=object(), prepared_channel_count=1
             )
+        if not deleted:
+            assert widget.plotter_widget is newer
+            assert widget.plot_layout.indexOf(newer) >= 0
 
-            class SuccessfulSaliency:
-                def __init__(self, *_args, **kwargs):
-                    captured_kwargs.update(kwargs)
-                    self.engine = kwargs["prepared_engine"]
+    def test_do_3d_plot_passes_exact_prepared_engine_to_scene(self, widget):
+        captured_kwargs = {}
+        engine = SimpleNamespace(
+            time_axis_seconds=np.array([-0.2, 0.0]),
+            time_range_seconds=(-0.2, 0.0),
+            initial_time_seconds=-0.2,
+        )
 
-                def get_3d_head_plot(self):
-                    return None
+        class SuccessfulSaliency:
+            def __init__(self, *_args, **kwargs):
+                captured_kwargs.update(kwargs)
+                self.engine = kwargs["prepared_engine"]
 
-            w = Saliency3DPlotWidget(parent=None)
-            qtbot.addWidget(w)
-            cast(Any, w).plotter_widget = QWidget()
+            def get_3d_head_plot(self):
+                return None
 
-            with patch(
-                "XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view.Saliency3D",
-                SuccessfulSaliency,
-            ):
-                w._do_3d_plot_if_alive(
-                    w.active_render_generation,
-                    w.plotter_widget,
-                    prepared_engine=engine,
-                    prepared_channel_count=2,
-                )
+        cast(Any, widget).plotter_widget = QWidget()
+
+        with patch.object(plot_3d_view, "Saliency3D", SuccessfulSaliency):
+            widget._do_3d_plot_if_alive(
+                widget.active_render_generation,
+                widget.plotter_widget,
+                prepared_engine=engine,
+                prepared_channel_count=2,
+            )
 
         assert captured_kwargs["prepared_engine"] is engine
         assert captured_kwargs["prepared_channel_count"] == 2
-        assert captured_kwargs["plotter"] is w.plotter_widget
-        assert w.scene_controls.isHidden() is False
+        assert captured_kwargs["plotter"] is widget.plotter_widget
+        assert widget.scene_controls.isHidden() is False
 
     def test_3d_head_plot_keeps_full_pixel_stable_xyz_widget_across_repeated_builds(
         self,
@@ -1092,8 +924,6 @@ class TestSaliency3DPlotWidget:
         assert saliency.plotter.render_calls == 4
 
     def test_3d_widget_coalesces_orientation_refresh_after_resize(self, qtbot):
-        from PyQt6.QtWidgets import QWidget
-
         class SceneStub:
             def __init__(self):
                 self.refresh_count = 0

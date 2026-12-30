@@ -19,6 +19,7 @@ from typing import BinaryIO
 from XBrainLab.backend.utils.filesystem_identity import dependency_links
 
 from .bids_dataset_index import current_bids_dataset_index_for_path
+from .path_identity import match_dependency_path
 
 MAT_FILE_HEADER_BYTES = 128
 MAT_COMPRESSED_HEADER_BUDGET_BYTES = 1_048_576
@@ -59,10 +60,8 @@ _NUMERIC_DTYPES: dict[int, tuple[str, int, str]] = {
     _MI_INT64: ("int64", 8, "q"),
     _MI_UINT64: ("uint64", 8, "Q"),
 }
-_TOP_LEVEL_FIELDS = frozenset(
-    {"EEG", "data", "datfile", "nbchan", "pnts", "trials", "srate"}
-)
 _STRUCT_FIELDS = frozenset({"data", "datfile", "nbchan", "pnts", "trials", "srate"})
+_TOP_LEVEL_FIELDS = _STRUCT_FIELDS | {"EEG"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,16 +95,6 @@ class _Tag:
     inline_data: bytes | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _MatrixValue:
-    name: str
-    kind: str
-    shape: tuple[int, ...]
-    dtype: str | None = None
-    scalar: float | None = None
-    text: str | None = None
-
-
 @dataclass(slots=True)
 class _HeaderAccumulator:
     source_shape: tuple[int, ...] | None = None
@@ -119,23 +108,33 @@ class _HeaderAccumulator:
 
     @property
     def external_shape(self) -> tuple[int, int, int] | None:
-        channels = self.channels
-        time_samples = self.time_samples
-        trials = self.trials
-        if (
-            isinstance(channels, int)
-            and channels > 0
-            and isinstance(time_samples, int)
-            and time_samples > 0
-            and isinstance(trials, int)
-            and trials > 0
-        ):
-            return channels, time_samples, trials
-        return None
+        # store_scalar accepts only positive integral dimensions.
+        if self.channels is None or self.time_samples is None or self.trials is None:
+            return None
+        return self.channels, self.time_samples, self.trials
 
-    @property
-    def external_shape_complete(self) -> bool:
-        return self.external_shape is not None
+    def store_scalar(self, name: str, value: float) -> None:
+        if name == "srate":
+            if math.isfinite(value) and value > 0:
+                self.sampling_rate_hz = value
+            return
+        normalized = _positive_integral_scalar(value)
+        if name == "nbchan":
+            self.channels = normalized
+        elif name == "pnts":
+            self.time_samples = normalized
+        elif name == "trials":
+            self.trials = normalized
+
+    def store_reference(self, name: str, value: str) -> None:
+        # MNE joins EEG.data literally, including leading spaces.
+        text = value.strip("\x00")
+        if not text:
+            return
+        if name == "data":
+            self.data_reference = text
+        elif name == "datfile":
+            self.datfile_reference = text
 
 
 class _MatHeaderError(RuntimeError):
@@ -154,6 +153,7 @@ class _FileReader:
     def __init__(self, handle: BinaryIO) -> None:
         self.handle = handle
         self.bytes_read = 0
+        self.decoded_header_bytes = 0
 
     def tell(self) -> int:
         return int(self.handle.tell())
@@ -171,9 +171,6 @@ class _FileReader:
         if size < 0:
             raise _MatHeaderError("Negative MAT skip size.")
         self.handle.seek(size, os.SEEK_CUR)
-
-    def seek(self, position: int) -> None:
-        self.handle.seek(position, os.SEEK_SET)
 
     def require_payload_extent(self, size: int) -> None:
         """Verify a declared payload exists without reading its sample bytes."""
@@ -284,8 +281,8 @@ def inspect_eeglab_set_header(path: str | Path) -> EeglabSetHeaderInspection:
     set_path = Path(path).expanduser()
     try:
         with set_path.open("rb") as handle:
-            file_reader = _FileReader(handle)
-            header = file_reader.read(MAT_FILE_HEADER_BYTES)
+            reader = _FileReader(handle)
+            header = reader.read(MAT_FILE_HEADER_BYTES)
             if header.startswith(b"MATLAB 7.3 MAT-file"):
                 return EeglabSetHeaderInspection(
                     path=str(set_path),
@@ -297,122 +294,66 @@ def inspect_eeglab_set_header(path: str | Path) -> EeglabSetHeaderInspection:
                         "MAT v5 header inspector."
                     ),
                     mat_format="mat_v7.3",
-                    header_bytes_read=file_reader.bytes_read,
+                    header_bytes_read=reader.bytes_read,
                 )
-            endian = _mat_v5_endian(header)
-            accumulator = _HeaderAccumulator()
-            compressed_header = False
-            decoded_header_bytes = 0
-            remaining_embedded_metadata_elements = (
-                MAT_UNCOMPRESSED_METADATA_ELEMENTS_LIMIT
-            )
-            while True:
-                outer_start = file_reader.tell()
-                if outer_start >= set_path.stat().st_size:
-                    break
-                tag = _read_tag(file_reader, endian)
-                if tag.inline_data is not None:
-                    raise _MatHeaderUnsupportedError(
-                        "Top-level small MATLAB elements are unsupported."
-                    )
-                payload_start = file_reader.tell()
-                payload_end = payload_start + tag.nbytes
-                if tag.type_code == _MI_COMPRESSED:
-                    compressed_header = True
-                    compressed_reader = _ZlibReader(
-                        handle,
-                        compressed_bytes=tag.nbytes,
-                    )
-                    inner_tag = _read_tag(compressed_reader, endian)
-                    _require_matrix_tag(inner_tag)
-                    value = _parse_matrix(
-                        compressed_reader,
-                        inner_tag.nbytes,
-                        endian=endian,
-                        accumulator=accumulator,
-                        top_level=True,
-                    )
-                    decoded_header_bytes = max(
-                        decoded_header_bytes,
-                        compressed_reader.tell(),
-                    )
-                    file_reader.seek(payload_end + _padding(tag.nbytes))
-                elif tag.type_code == _MI_MATRIX:
-                    value = _parse_matrix(
-                        file_reader,
-                        tag.nbytes,
-                        endian=endian,
-                        accumulator=accumulator,
-                        top_level=True,
-                    )
-                    file_reader.seek(payload_end + _padding(tag.nbytes))
-                else:
-                    file_reader.seek(payload_end + _padding(tag.nbytes))
-                    continue
-
-                had_source_shape = accumulator.source_shape is not None
-                _apply_matrix_value(accumulator, value)
-                inspection = _inspection_if_complete(
-                    set_path,
-                    accumulator,
-                    compressed_header=compressed_header,
-                    header_bytes_read=file_reader.bytes_read,
-                    decoded_header_bytes=decoded_header_bytes,
-                )
-                if inspection is None:
-                    continue
-                needs_embedded_sampling_rate = (
-                    not compressed_header
-                    and accumulator.source_shape is not None
-                    and accumulator.sampling_rate_hz is None
-                )
-                if not needs_embedded_sampling_rate:
-                    return inspection
-                if not had_source_shape:
-                    continue
-                remaining_embedded_metadata_elements -= 1
-                if remaining_embedded_metadata_elements <= 0:
-                    return inspection
-
-            inspection = _inspection_if_complete(
-                set_path,
-                accumulator,
-                compressed_header=compressed_header,
-                header_bytes_read=file_reader.bytes_read,
-                decoded_header_bytes=decoded_header_bytes,
-                final=True,
-            )
-            if inspection is not None:
-                return inspection
-            return EeglabSetHeaderInspection(
-                path=str(set_path),
-                bound_known=False,
-                storage_mode="unknown",
-                reason_code="eeglab_data_header_missing",
-                reason="EEGLAB data storage metadata was not found in the MAT header.",
-                compressed_header=compressed_header,
-                header_bytes_read=file_reader.bytes_read,
-                decoded_header_bytes=decoded_header_bytes,
-            )
+            metadata = _read_signal_metadata(set_path, reader, _mat_v5_endian(header))
+            return _inspect_signal(set_path, metadata, reader)
     except _MatHeaderError as exc:
-        return EeglabSetHeaderInspection(
-            path=str(set_path),
-            bound_known=False,
-            storage_mode="unknown",
-            reason_code=exc.reason_code,
-            reason=str(exc),
-        )
+        code, reason = exc.reason_code, str(exc)
     except (OSError, OverflowError, ValueError, struct.error, zlib.error) as exc:
-        return EeglabSetHeaderInspection(
-            path=str(set_path),
-            bound_known=False,
-            storage_mode="unknown",
-            reason_code="eeglab_header_unavailable",
-            reason=(
-                "EEGLAB MAT header could not be inspected safely: "
-                f"{type(exc).__name__}."
-            ),
+        code = "eeglab_header_unavailable"
+        reason = (
+            f"EEGLAB MAT header could not be inspected safely: {type(exc).__name__}."
         )
+    return EeglabSetHeaderInspection(
+        path=str(set_path),
+        bound_known=False,
+        storage_mode="unknown",
+        reason_code=code,
+        reason=reason,
+    )
+
+
+def _read_signal_metadata(
+    path: Path, reader: _FileReader, endian: str
+) -> _HeaderAccumulator:
+    metadata = _HeaderAccumulator()
+    remaining = MAT_UNCOMPRESSED_METADATA_ELEMENTS_LIMIT
+    while reader.tell() < path.stat().st_size:
+        tag = _read_tag(reader, endian)
+        if tag.inline_data is not None:
+            raise _MatHeaderUnsupportedError(
+                "Top-level small MATLAB elements are unsupported."
+            )
+        next_offset = reader.tell() + tag.nbytes + _padding(tag.nbytes)
+        had_data = metadata.source_shape is not None
+        if tag.type_code == _MI_COMPRESSED:
+            decoded = _ZlibReader(reader.handle, compressed_bytes=tag.nbytes)
+            inner = _read_tag(decoded, endian)
+            _require_matrix_tag(inner)
+            is_struct = _parse_matrix(decoded, inner.nbytes, endian, metadata)
+            reader.decoded_header_bytes = max(
+                reader.decoded_header_bytes, decoded.tell()
+            )
+        elif tag.type_code == _MI_MATRIX:
+            is_struct = _parse_matrix(reader, tag.nbytes, endian, metadata)
+        else:
+            reader.handle.seek(next_offset)
+            continue
+        reader.handle.seek(next_offset)
+
+        if metadata.source_shape is not None:
+            if reader.decoded_header_bytes or metadata.sampling_rate_hz is not None:
+                break
+            # A struct's nested data is known when its outer tag completes.
+            # A top-level data array itself does not spend the continuation budget.
+            if had_data or is_struct:
+                remaining -= 1
+                if remaining <= 0:
+                    break
+        elif metadata.data_reference and metadata.external_shape is not None:
+            break
+    return metadata
 
 
 def eeglab_external_data_dependency(path: str | Path) -> str | None:
@@ -442,12 +383,12 @@ def eeglab_dependency_links(
 def _parse_matrix(
     reader: _FileReader | _ZlibReader,
     matrix_bytes: int,
-    *,
     endian: str,
     accumulator: _HeaderAccumulator,
-    top_level: bool,
+    *,
     field_name: str | None = None,
-) -> _MatrixValue:
+) -> bool:
+    """Consume one matrix header, reporting whether it contained an EEG struct."""
     matrix_end = reader.tell() + matrix_bytes
     flags = _read_small_element(reader, endian, maximum=16)
     if len(flags) < 4:
@@ -457,60 +398,65 @@ def _parse_matrix(
     dimensions = _read_dimensions(reader, endian)
     encoded_name = _decode_name(_read_small_element(reader, endian, maximum=1_024))
     name = field_name or encoded_name
-
-    if top_level and encoded_name not in _TOP_LEVEL_FIELDS:
-        return _MatrixValue(name=name, kind="ignored", shape=dimensions)
+    if field_name is None and encoded_name not in _TOP_LEVEL_FIELDS:
+        return False
     if class_id == _MX_STRUCT:
         if encoded_name != "EEG":
-            return _MatrixValue(name=name, kind="ignored", shape=dimensions)
-        return _parse_eeg_struct(
+            return False
+        _parse_eeg_struct(
             reader,
             matrix_end=matrix_end,
             dimensions=dimensions,
             endian=endian,
             accumulator=accumulator,
         )
+        return True
     if array_flags & _MAT_ARRAY_FLAG_COMPLEX:
         raise _MatHeaderUnsupportedError(
             f"Complex MATLAB array {name or 'data'} cannot be bounded safely."
         )
-
-    data_tag = _read_tag(reader, endian)
+    tag = _read_tag(reader, endian)
     if class_id == _MX_CHAR:
-        text = _read_char_payload(reader, data_tag, endian=endian)
+        text = _read_char_payload(reader, tag, endian=endian)
         _skip_to(reader, matrix_end)
-        return _MatrixValue(name=name, kind="text", shape=dimensions, text=text)
-    if data_tag.type_code not in _NUMERIC_DTYPES:
+        accumulator.store_reference(name, text)
+    else:
+        _parse_numeric(reader, tag, endian, accumulator, name, dimensions)
+        if name != "data" or isinstance(reader, _FileReader):
+            _skip_to(reader, matrix_end)
+    return False
+
+
+def _parse_numeric(
+    reader: _FileReader | _ZlibReader,
+    tag: _Tag,
+    endian: str,
+    accumulator: _HeaderAccumulator,
+    name: str,
+    dimensions: tuple[int, ...],
+) -> None:
+    if tag.type_code not in _NUMERIC_DTYPES:
         raise _MatHeaderUnsupportedError(
-            f"Unsupported MATLAB data type {data_tag.type_code} for {name or 'data'}."
+            f"Unsupported MATLAB data type {tag.type_code} for {name or 'data'}."
         )
-    dtype, dtype_bytes, _format = _NUMERIC_DTYPES[data_tag.type_code]
-    expected_bytes = _element_count(dimensions) * dtype_bytes
-    if expected_bytes != data_tag.nbytes:
+    dtype, dtype_bytes, format_code = _NUMERIC_DTYPES[tag.type_code]
+    expected_bytes = math.prod(dimensions) * dtype_bytes
+    if expected_bytes != tag.nbytes:
         raise _MatHeaderError(
             f"MATLAB numeric shape does not match payload bytes for {name or 'data'}."
         )
-    reader.require_payload_extent(data_tag.nbytes)
+    reader.require_payload_extent(tag.nbytes)
     if name == "data":
-        if isinstance(reader, _FileReader):
-            _skip_to(reader, matrix_end)
-        return _MatrixValue(
-            name=name,
-            kind="numeric_data",
-            shape=dimensions,
-            dtype=dtype,
-        )
+        accumulator.source_shape = dimensions
+        accumulator.source_dtype = dtype
+        return
     if expected_bytes > 8:
         raise _MatHeaderUnsupportedError(f"EEGLAB scalar field {name} is not scalar.")
-    payload = _read_payload(reader, data_tag, maximum=8)
-    scalar = _numeric_scalar(payload, data_tag.type_code, endian=endian)
-    _skip_to(reader, matrix_end)
-    return _MatrixValue(
-        name=name,
-        kind="scalar",
-        shape=dimensions,
-        dtype=dtype,
-        scalar=scalar,
+    payload = _read_payload(reader, tag, maximum=8)
+    if len(payload) != dtype_bytes:
+        raise _MatHeaderError("MATLAB scalar payload size is invalid.")
+    accumulator.store_scalar(
+        name, float(struct.unpack(f"{endian}{format_code}", payload)[0])
     )
 
 
@@ -521,8 +467,8 @@ def _parse_eeg_struct(
     dimensions: tuple[int, ...],
     endian: str,
     accumulator: _HeaderAccumulator,
-) -> _MatrixValue:
-    if _element_count(dimensions) != 1:
+) -> None:
+    if math.prod(dimensions) != 1:
         raise _MatHeaderUnsupportedError(
             "Only scalar EEGLAB EEG structs are supported."
         )
@@ -550,83 +496,41 @@ def _parse_eeg_struct(
                 f"EEGLAB struct field {field_name} is not a MATLAB matrix."
             )
         if field_name not in _STRUCT_FIELDS:
-            _skip_payload(reader, field_tag)
+            reader.skip(field_tag.nbytes + _padding(field_tag.nbytes))
             continue
-        value = _parse_matrix(
-            reader,
-            field_tag.nbytes,
-            endian=endian,
-            accumulator=accumulator,
-            top_level=False,
-            field_name=field_name,
+        _parse_matrix(
+            reader, field_tag.nbytes, endian, accumulator, field_name=field_name
         )
-        _apply_matrix_value(accumulator, value)
         if (
             isinstance(reader, _ZlibReader) and accumulator.source_shape is not None
-        ) or (accumulator.data_reference and accumulator.external_shape_complete):
-            return _MatrixValue(name="EEG", kind="complete", shape=dimensions)
+        ) or (accumulator.data_reference and accumulator.external_shape is not None):
+            return
     _skip_to(reader, matrix_end)
-    return _MatrixValue(name="EEG", kind="struct", shape=dimensions)
 
 
-def _apply_matrix_value(
-    accumulator: _HeaderAccumulator,
-    value: _MatrixValue,
-) -> None:
-    if value.kind == "numeric_data":
-        accumulator.source_shape = value.shape
-        accumulator.source_dtype = value.dtype
-        return
-    if value.kind == "text":
-        # MNE joins EEG.data literally, including leading spaces.
-        text = str(value.text or "").strip("\x00")
-        if value.name == "data" and text:
-            accumulator.data_reference = text
-        elif value.name == "datfile" and text:
-            accumulator.datfile_reference = text
-        return
-    if value.kind != "scalar" or value.scalar is None:
-        return
-    if value.name == "srate":
-        if math.isfinite(value.scalar) and value.scalar > 0:
-            accumulator.sampling_rate_hz = float(value.scalar)
-        return
-    normalized = _positive_integral_scalar(value.scalar)
-    if value.name == "nbchan":
-        accumulator.channels = normalized
-    elif value.name == "pnts":
-        accumulator.time_samples = normalized
-    elif value.name == "trials":
-        accumulator.trials = normalized
-
-
-def _inspection_if_complete(
-    set_path: Path,
-    accumulator: _HeaderAccumulator,
-    *,
-    compressed_header: bool,
-    header_bytes_read: int,
-    decoded_header_bytes: int,
-    final: bool = False,
-) -> EeglabSetHeaderInspection | None:
-    if accumulator.source_shape is not None:
-        shape = accumulator.source_shape
+def _inspect_signal(
+    set_path: Path, metadata: _HeaderAccumulator, reader: _FileReader
+) -> EeglabSetHeaderInspection:
+    result = EeglabSetHeaderInspection(
+        path=str(set_path),
+        bound_known=False,
+        storage_mode="unknown",
+        reason_code="eeglab_data_header_missing",
+        reason="EEGLAB data storage metadata was not found in the MAT header.",
+        compressed_header=reader.decoded_header_bytes > 0,
+        header_bytes_read=reader.bytes_read,
+        decoded_header_bytes=reader.decoded_header_bytes,
+    )
+    shape = metadata.source_shape
+    if shape is not None:
         if not shape or any(dimension <= 0 for dimension in shape):
-            return EeglabSetHeaderInspection(
-                path=str(set_path),
-                bound_known=False,
-                storage_mode="unknown",
+            return replace(
+                result,
                 reason_code="eeglab_embedded_shape_invalid",
                 reason="Embedded EEGLAB signal shape is missing or invalid.",
-                compressed_header=compressed_header,
-                header_bytes_read=header_bytes_read,
-                decoded_header_bytes=decoded_header_bytes,
             )
-        channels = shape[0] if shape else None
-        time_samples = shape[1] if len(shape) >= 2 else None
-        trials = math.prod(shape[2:]) if len(shape) >= 3 else 1
-        return EeglabSetHeaderInspection(
-            path=str(set_path),
+        return replace(
+            result,
             bound_known=True,
             storage_mode="embedded",
             reason_code="eeglab_embedded_header_bounded",
@@ -634,94 +538,86 @@ def _inspection_if_complete(
                 "Embedded EEGLAB signal shape and dtype were read from MAT metadata."
             ),
             source_shape=shape,
-            source_dtype=accumulator.source_dtype,
-            channels=channels,
-            time_samples=time_samples,
-            trials=trials,
-            sampling_rate_hz=accumulator.sampling_rate_hz,
-            compressed_header=compressed_header,
-            header_bytes_read=header_bytes_read,
-            decoded_header_bytes=decoded_header_bytes,
+            source_dtype=metadata.source_dtype,
+            channels=shape[0],
+            time_samples=shape[1] if len(shape) >= 2 else None,
+            trials=math.prod(shape[2:]),
+            sampling_rate_hz=metadata.sampling_rate_hz,
         )
 
     # datfile is metadata. Only use it when the header has no EEG.data.
-    reference = accumulator.data_reference
-    if final and not reference:
-        reference = accumulator.datfile_reference
-    if reference and (accumulator.external_shape_complete or final):
-        external_path, path_reason = _resolve_external_reference(set_path, reference)
-        external_shape = accumulator.external_shape
-        # Keep the same shape, sampling and read-budget evidence on failure.
-        inspection = EeglabSetHeaderInspection(
-            path=str(set_path),
-            bound_known=False,
-            storage_mode="external",
-            reason_code="eeglab_external_reference_unsafe",
-            reason=path_reason,
-            source_shape=external_shape,
-            source_dtype=EEGLAB_EXTERNAL_DTYPE,
-            data_reference=reference,
-            external_data_file=str(external_path)
-            if external_path is not None
-            else None,
-            channels=accumulator.channels,
-            time_samples=accumulator.time_samples,
-            trials=accumulator.trials,
-            sampling_rate_hz=accumulator.sampling_rate_hz,
-            compressed_header=compressed_header,
-            header_bytes_read=header_bytes_read,
-            decoded_header_bytes=decoded_header_bytes,
-        )
-        if external_path is None:
-            return inspection
-        try:
-            external_bytes = int(external_path.stat().st_size)
-        except OSError:
-            external_bytes = -1
-        if external_bytes < 0:
-            return replace(
-                inspection,
-                reason_code="eeglab_external_data_unavailable",
-                reason="The external EEGLAB data file could not be inspected.",
-            )
-        inspection = replace(inspection, external_data_file_bytes=external_bytes)
-        if external_shape is not None:
-            expected_bytes = (
-                _element_count(external_shape) * EEGLAB_EXTERNAL_DTYPE_BYTES
-            )
-            if external_bytes != expected_bytes:
-                return replace(
-                    inspection,
-                    reason_code="eeglab_external_shape_size_mismatch",
-                    reason=(
-                        "The referenced EEGLAB data file size does not match the "
-                        "nbchan/pnts/trials header shape."
-                    ),
-                )
-        elif external_bytes % EEGLAB_EXTERNAL_DTYPE_BYTES:
-            # Partial dimensions cannot be used for a misaligned payload.
-            return replace(
-                inspection,
-                channels=None,
-                time_samples=None,
-                trials=None,
-                sampling_rate_hz=None,
-                reason_code="eeglab_external_size_invalid",
-                reason=(
-                    "The referenced EEGLAB data file size is not aligned to "
-                    "float32 samples."
-                ),
-            )
+    reference = metadata.data_reference or metadata.datfile_reference
+    if not reference:
+        return result
+    external_path, path_reason = _resolve_external_reference(set_path, reference)
+    external = replace(
+        result,
+        storage_mode="external",
+        reason_code="eeglab_external_reference_unsafe",
+        reason=path_reason,
+        source_shape=metadata.external_shape,
+        source_dtype=EEGLAB_EXTERNAL_DTYPE,
+        data_reference=reference,
+        external_data_file=str(external_path) if external_path is not None else None,
+        channels=metadata.channels,
+        time_samples=metadata.time_samples,
+        trials=metadata.trials,
+        sampling_rate_hz=metadata.sampling_rate_hz,
+    )
+    if external_path is None:
+        return external
+    return _inspect_external_size(external, external_path)
+
+
+def _inspect_external_size(
+    inspection: EeglabSetHeaderInspection, external_path: Path
+) -> EeglabSetHeaderInspection:
+    external_shape = inspection.source_shape
+    try:
+        external_bytes = int(external_path.stat().st_size)
+    except OSError:
+        external_bytes = -1
+    if external_bytes < 0:
         return replace(
             inspection,
-            bound_known=True,
-            reason_code="eeglab_external_header_bounded",
+            reason_code="eeglab_external_data_unavailable",
+            reason="The external EEGLAB data file could not be inspected.",
+        )
+    inspection = replace(inspection, external_data_file_bytes=external_bytes)
+    if external_shape is not None:
+        expected_bytes = math.prod(external_shape) * EEGLAB_EXTERNAL_DTYPE_BYTES
+        if external_bytes != expected_bytes:
+            return replace(
+                inspection,
+                reason_code="eeglab_external_shape_size_mismatch",
+                reason=(
+                    "The referenced EEGLAB data file size does not match the "
+                    "nbchan/pnts/trials header shape."
+                ),
+            )
+    elif external_bytes % EEGLAB_EXTERNAL_DTYPE_BYTES:
+        # Partial dimensions cannot be used for a misaligned payload.
+        return replace(
+            inspection,
+            channels=None,
+            time_samples=None,
+            trials=None,
+            sampling_rate_hz=None,
+            reason_code="eeglab_external_size_invalid",
             reason=(
-                "External EEGLAB signal reference, dtype, and shape/size were "
-                "bounded from MAT metadata and the referenced data file."
+                "The referenced EEGLAB data file size is not aligned to "
+                "float32 samples."
             ),
         )
-    return None
+    return replace(
+        inspection,
+        bound_known=True,
+        reason_code="eeglab_external_header_bounded",
+        reason=(
+            "External EEGLAB signal reference, dtype, and shape/size were "
+            "bounded from MAT metadata and the referenced data file."
+        ),
+    )
 
 
 def _resolve_external_reference(
@@ -735,7 +631,7 @@ def _resolve_external_reference(
         return None, "The external EEGLAB data reference must be a relative path."
     if relative.suffix.casefold() != ".fdt":
         return None, "The external EEGLAB data reference is not an .fdt file."
-    if any(part in {"", ".", ".."} for part in relative.parts):
+    if not {"", ".", ".."}.isdisjoint(relative.parts):
         return None, "The external EEGLAB data reference contains an unsafe path."
 
     root = set_path.parent.resolve()
@@ -755,22 +651,17 @@ def _resolve_external_reference(
                 "dataset index.",
             )
         return Path(indexed), ""
-    current = root
-    for part in relative.parts:
-        try:
-            entries = list(current.iterdir())
-        except OSError:
-            return None, "The external EEGLAB data reference could not be resolved."
-        exact_matches = [child for child in entries if child.name == part]
-        if len(exact_matches) == 1:
-            current = exact_matches[0]
-            continue
-        matches = [
-            child for child in entries if child.name.casefold() == part.casefold()
-        ]
-        if len(matches) != 1:
-            return None, "The external EEGLAB data reference was not found uniquely."
-        current = matches[0]
+    return _resolve_local_fdt(root, relative)
+
+
+def _resolve_local_fdt(root: Path, relative: Path) -> tuple[Path | None, str]:
+    """Outside indexed recordings, allow nested files but reject leaf symlinks."""
+    try:
+        current = match_dependency_path(root, relative, use_native_lookup=False)
+    except OSError:
+        return None, "The external EEGLAB data reference could not be resolved."
+    if current is None:
+        return None, "The external EEGLAB data reference was not found uniquely."
     try:
         resolved = current.resolve(strict=True)
         resolved.relative_to(root)
@@ -841,11 +732,6 @@ def _read_payload(
     return payload
 
 
-def _skip_payload(reader: _FileReader | _ZlibReader, tag: _Tag) -> None:
-    if tag.inline_data is None:
-        reader.skip(tag.nbytes + _padding(tag.nbytes))
-
-
 def _read_dimensions(
     reader: _FileReader | _ZlibReader,
     endian: str,
@@ -879,23 +765,10 @@ def _read_char_payload(
     )
 
 
-def _numeric_scalar(payload: bytes, type_code: int, *, endian: str) -> float:
-    _name, width, format_code = _NUMERIC_DTYPES[type_code]
-    if len(payload) != width:
-        raise _MatHeaderError("MATLAB scalar payload size is invalid.")
-    return float(struct.unpack(f"{endian}{format_code}", payload)[0])
-
-
 def _positive_integral_scalar(value: float) -> int | None:
     if not math.isfinite(value) or value <= 0 or not value.is_integer():
         return None
     return int(value)
-
-
-def _element_count(shape: tuple[int, ...] | None) -> int:
-    if not shape:
-        return 0
-    return int(math.prod(shape))
 
 
 def _decode_name(payload: bytes) -> str:

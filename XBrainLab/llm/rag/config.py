@@ -7,7 +7,7 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
-from XBrainLab.llm.core.model_catalog import RAG_EMBEDDING_SPEC
+from XBrainLab.llm.core.model_catalog import RAG_EMBEDDING_SPEC, cache_io_path
 from XBrainLab.platform_paths import RAG_CACHE_DIR_ENV, UserPaths
 
 
@@ -136,7 +136,9 @@ class RAGConfig:
         cache_dir: str | Path | None = None,
     ) -> Path:
         """Return the only immutable embedding snapshot accepted at runtime."""
-        root = Path(cache_dir or cls.get_embedding_cache_path()).expanduser()
+        root = cache_io_path(
+            Path(cache_dir or cls.get_embedding_cache_path()).expanduser()
+        )
         repo_cache_name = f"models--{cls.EMBEDDING_MODEL.replace('/', '--')}"
         return (
             root.resolve(strict=False)
@@ -151,7 +153,9 @@ class RAGConfig:
         cache_dir: str | Path | None = None,
     ) -> bool:
         """Return true only for a complete pinned snapshot inside its cache."""
-        root = Path(cache_dir or cls.get_embedding_cache_path()).expanduser()
+        root = cache_io_path(
+            Path(cache_dir or cls.get_embedding_cache_path()).expanduser()
+        )
         snapshot = cls.embedding_snapshot_path(root)
         try:
             resolved_root = root.resolve(strict=True)

@@ -10,7 +10,7 @@ from qdrant_client.http import models as rest
 
 from tests.unit.llm.examples import tool_proposal as _proposal
 from XBrainLab.llm.rag.config import RAGConfig
-from XBrainLab.llm.rag.indexer import RAGIndexer, _DocumentLike
+from XBrainLab.llm.rag.indexer import RAGIndexer
 from XBrainLab.llm.rag.retriever import RAGRetriever
 
 from .support import DeterministicEmbeddings
@@ -111,7 +111,7 @@ def test_gold_set_indexes_only_current_proposals_with_grounded_inputs(
 
 def test_indexing_keeps_borrowed_client_available_to_its_owner(
     in_memory_indexer: RAGIndexer,
-    identity_docs: list[_DocumentLike],
+    identity_docs: list[Document],
 ) -> None:
     client = in_memory_indexer.client
     with patch.object(client, "close", wraps=client.close) as close:

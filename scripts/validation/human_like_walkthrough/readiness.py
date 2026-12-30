@@ -11,6 +11,8 @@ import numpy as np
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 from PIL.ImageFile import ImageFile
 
+from scripts.dev.evidence_io import same_json
+
 MAX_CHANGED_PIXEL_RATIO = 0.12
 
 
@@ -239,6 +241,40 @@ def frame_readiness_payload(
         ),
         "reference_regions": matches,
     }
+
+
+def frame_readiness_failure(frame: object, *, references: bool) -> str:
+    """Rebuild the frame summary from the saved measurements on both capture paths."""
+    if not isinstance(frame, dict):
+        return "frame readiness is missing"
+    required = frame.get("required_regions")
+    if (
+        not isinstance(required, list)
+        or not required
+        or not all(isinstance(name, str) and name.strip() for name in required)
+    ):
+        return "frame readiness has no required regions"
+    ratio = frame.get("max_changed_pixel_ratio")
+    if type(ratio) not in (float, int) or not 0 <= ratio <= MAX_CHANGED_PIXEL_RATIO:
+        return "frame readiness pixel ratio is out of bounds"
+
+    regions = frame.get("reference_regions")
+    if not isinstance(regions, list) or bool(regions) != references:
+        return "frame readiness reference evidence does not match the capture method"
+    if not all(isinstance(region, dict) for region in regions):
+        return "frame readiness reference regions are invalid"
+    try:
+        expected = frame_readiness_payload(
+            changed_pixel_ratio=ratio,
+            required_regions=required,
+            reference_matches=regions,
+        )
+    except (TypeError, ValueError, OverflowError):
+        return "frame readiness reference region metrics are invalid"
+    for key, value in expected.items():
+        if not same_json(frame.get(key), value):
+            return f"frame readiness summary disagrees with the measurements for {key}"
+    return ""
 
 
 def _tile_counts(mask: np.ndarray, size: int) -> np.ndarray:

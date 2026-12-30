@@ -451,6 +451,7 @@ class PanelSidebar(QWidget):
     def __init__(self, panel, parent=None):
         super().__init__(parent)
         self.panel = panel
+        self.application_runtime = getattr(panel, "application_runtime", None)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFixedWidth(260)
         self.setObjectName("RightPanel")

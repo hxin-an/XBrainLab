@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from XBrainLab.llm.core.model_catalog import local_model_spec
+from XBrainLab.llm.core.model_catalog import cache_io_path, local_model_spec
 
 
 def create_hf_cache(
@@ -17,7 +17,7 @@ def create_hf_cache(
     )
     spec = local_model_spec(repo_id)
     assert spec is not None
-    model_root = cache_dir / f"models--{repo_id.replace('/', '--')}"
+    model_root = cache_io_path(cache_dir) / f"models--{repo_id.replace('/', '--')}"
     snapshot_dir = model_root / "snapshots" / spec.revision
     blobs_dir = model_root / "blobs"
     snapshot_dir.mkdir(parents=True)

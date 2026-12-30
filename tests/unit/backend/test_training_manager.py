@@ -565,26 +565,9 @@ class TestTrain:
     ) -> None:
         cancellation_started = Event()
         release_cancellation = Event()
-        run_started = Event()
-        stop_after_run = Event()
-
+        plan = _RecoveryBlockingPlan()
         manager = TrainingManager()
-        manager.trainer = trainer = Trainer([])
-        run_trainer, stop_trainer = trainer.run, trainer.stop
-
-        def observe_run(*, interact):
-            assert interact is True
-            run_started.set()
-            run_trainer(interact=interact)
-
-        def observe_stop(*, wait_timeout):
-            assert wait_timeout == 0.0
-            if run_started.is_set():
-                stop_after_run.set()
-            return stop_trainer(wait_timeout=wait_timeout)
-
-        monkeypatch.setattr(trainer, "run", observe_run)
-        monkeypatch.setattr(trainer, "stop", observe_stop)
+        manager.trainer = trainer = Trainer([plan])
 
         def block_saliency_cleanup(*, wait: bool) -> None:
             assert wait is True
@@ -606,15 +589,20 @@ class TestTrain:
 
             def release_on_stop(*, timeout):
                 # Hold cleanup until the stop request has reached this admission.
-                assert not run_started.is_set()
+                assert (
+                    trainer.get_terminal_outcome().state
+                    is TrainingOutcomeState.NOT_STARTED
+                )
                 release_cancellation.set()
                 return wait_for_completion(timeout)
 
             monkeypatch.setattr(complete, "wait", release_on_stop)
             assert manager.stop_training(wait_timeout=1.0) is True
 
-        assert run_started.is_set()
-        assert stop_after_run.is_set()
+        outcome = trainer.get_terminal_outcome()
+        assert outcome.run is not None
+        assert outcome.state is TrainingOutcomeState.CANCELLED
+        assert plan.interrupt_requested.is_set()
 
 
 class TestStopTraining:
@@ -623,12 +611,13 @@ class TestStopTraining:
         with pytest.raises(ValueError, match="No valid trainer"):
             tm.stop_training()
 
-    def test_sets_interrupt(self):
-        tm = TrainingManager()
-        tm.trainer = trainer = Trainer([])
-        with patch.object(trainer, "stop", wraps=trainer.stop) as stop:
-            assert tm.stop_training(wait_timeout=0.25) is True
-        stop.assert_called_once_with(wait_timeout=0.25)
+    def test_idle_stop_preserves_an_unstarted_trainer(self):
+        manager = TrainingManager()
+        manager.trainer = trainer = Trainer([])
+        before = trainer.get_terminal_outcome()
+        assert manager.stop_training(wait_timeout=0.25) is True
+        assert trainer.get_terminal_outcome() == before
+        assert not trainer.interrupt
 
 
 class TestSaliencyParams:
@@ -663,15 +652,15 @@ class TestSaliencyParams:
         original = Trainer([holder])
         manager.trainer = original
         params = {"SmoothGrad": {"n_samples": 5}}
-        prepare = holder.prepare_saliency_update
+        compute = holder.compute_saliency_update
 
-        def pause(params):
-            prepared = prepare(params)
+        def pause(plan, **kwargs):
+            prepared = compute(plan, **kwargs)
             compute_started.set()
             assert release_compute.wait(timeout=2.0)
             return prepared
 
-        monkeypatch.setattr(holder, "prepare_saliency_update", pause)
+        monkeypatch.setattr(holder, "compute_saliency_update", pause)
 
         expected = (
             pytest.raises(StaleSaliencyUpdateError)
@@ -809,11 +798,11 @@ class TestCleanTrainer:
         assert tm.trainer is None
 
 
-def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
+def test_run_bound_stop_releases_manager_lock_before_waiting():
     manager = TrainingManager()
     assert not manager.has_trainer() and not manager.is_training()
 
-    class LockingPlan(_SlowCancellationPlan):
+    class LockingPlan(_RecoveryBlockingPlan):
         def train(self):
             super().train()
             with manager._training_pipeline_lock:
@@ -824,19 +813,11 @@ def test_run_bound_stop_releases_manager_lock_before_waiting(monkeypatch):
     manager.trainer = trainer
     assert manager.has_trainer() and not manager.is_training()
     started, finish = plan.started, plan.release
-    original_stop = trainer.stop
-
-    def stop(**kwargs):
-        result = original_stop(**kwargs)
-        finish.set()
-        return result
-
     manager.train(interact=True)
     try:
         assert started.wait(timeout=2)
         assert manager.is_training()
         reviewed = trainer.get_terminal_outcome().run
-        monkeypatch.setattr(trainer, "stop", stop)
         assert (
             manager.stop_training_if_present(wait_timeout=2, expected_run=reviewed)
             is True

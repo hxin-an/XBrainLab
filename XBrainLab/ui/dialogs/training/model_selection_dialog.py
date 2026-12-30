@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -41,6 +40,7 @@ from XBrainLab.ui.components.user_error_presentation import (
 )
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.core.worker import PythonThreadWorker
+from XBrainLab.ui.dialogs.common import dialog_scroll_area
 from XBrainLab.ui.styles.theme import Theme
 
 
@@ -131,17 +131,8 @@ class ModelSelectionDialog(BaseDialog):
         content_layout.setSpacing(12)
         content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
-        content_scroll = QScrollArea()
+        content_scroll = dialog_scroll_area("ModelSelectionContentScroll")
         self.content_scroll = content_scroll
-        content_scroll.setObjectName("ModelSelectionContentScroll")
-        content_scroll.setWidgetResizable(True)
-        content_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
-        )
-        content_scroll.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded,
-        )
-        content_scroll.setFrameShape(QFrame.Shape.NoFrame)
         content_scroll.setWidget(content)
 
         # Model setup

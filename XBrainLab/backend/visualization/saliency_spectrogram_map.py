@@ -15,6 +15,7 @@ from .base import Visualizer
 from .saliency_semantics import (
     SALIENCY_RED_BLUE_CMAP,
     attribution_colormap,
+    select_display_classes,
     style_attribution_colorbar,
 )
 
@@ -491,17 +492,12 @@ class SaliencySpectrogramMapViz(Visualizer):
         )
         self.spectrogram_diagnostics = prepared.diagnostics
         self.spectrogram_display_scale = dict(scale_details)
-        if display_mode not in {"all", "single"}:
-            raise ValueError("display_mode must be 'all' or 'single'")
-        plotted_classes = prepared.classes
-        if display_mode == "single":
-            plotted_classes = tuple(
-                item
-                for item in prepared.classes
-                if item.label_key == selected_label_key
-            )
-            if not plotted_classes:
-                raise ValueError("Selected saliency class is not available.")
+        plotted_classes = select_display_classes(
+            prepared.classes,
+            display_mode,
+            selected_label_key,
+            key=lambda item: item.label_key,
+        )
         visible_label_number = len(plotted_classes)
         rows = 1 if visible_label_number <= self.MIN_LABEL_NUMBER_FOR_MULTI_ROW else 2
         cols = int(np.ceil(visible_label_number / rows))

@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
-from PyQt6.QtWidgets import QWidget
 
+from tests.unit.ui.panel_support import forbid_calls
 from tests.unit.ui.publication_support import (
     PublicationPort,
     check_render_retry,
@@ -21,7 +20,6 @@ from XBrainLab.backend.application import (
 )
 from XBrainLab.backend.application.capabilities import build_capability_policy
 from XBrainLab.backend.application.results import ChangedState, CommandResult
-from XBrainLab.backend.study import Study
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     execute_application_command,
@@ -352,48 +350,25 @@ def test_training_state_render_uses_publication_while_progress_stays_transient(
     qtbot.waitUntil(lambda: renders == [port.publication.revision])
 
 
-def test_sync_product_command_result_does_not_refresh_workflow_panels(qtbot) -> None:
-    context = QWidget()
-    qtbot.addWidget(context)
-    updates = SimpleNamespace(dataset=0, preprocess=0, training=0, info=0)
-
-    class _Panel:
-        def __init__(self, name: str) -> None:
-            self._name = name
-
-        def mark_refresh_dirty(self) -> None:
-            pass
-
-        def update_panel(self) -> None:
-            setattr(updates, self._name, getattr(updates, self._name) + 1)
-
-    main_window = SimpleNamespace(
-        study=Study(),
-        stack=object(),
-        dataset_panel=_Panel("dataset"),
-        preprocess_panel=_Panel("preprocess"),
-        training_panel=_Panel("training"),
-        evaluation_panel=None,
-        visualization_panel=None,
-        info_service=SimpleNamespace(
-            render_publication=lambda _: setattr(updates, "info", updates.info + 1)
-        ),
+def test_sync_product_command_result_does_not_refresh_workflow_panels(
+    lazy_window, monkeypatch
+) -> None:
+    renderer = lazy_window._ensure_application_publication_renderer()
+    assert renderer is not None
+    dataset, preprocess, training = (
+        lazy_window._materialize_panel(i) for i in range(3)
     )
-    cast(Any, context).main_window = main_window
     result = CommandResult.success_result(
         command_name="query_state",
         message="State changed.",
         state=None,
         changed_state=ChangedState(raw_changed=True),
     )
-    runtime = MagicMock()
-    runtime.execute.return_value = result
-
-    observed = execute_application_command(
-        context,
-        QueryStateCommand(),
-        runtime=runtime,
-    )
-
-    assert observed is result
-    assert updates == SimpleNamespace(dataset=0, preprocess=0, training=0, info=0)
+    monkeypatch.setattr(renderer.service, "execute", lambda command: result)
+    with (
+        forbid_calls(dataset, "update_panel"),
+        forbid_calls(preprocess, "update_panel"),
+        forbid_calls(training, "update_panel"),
+        forbid_calls(lazy_window.info_service, "render_publication"),
+    ):
+        assert execute_application_command(dataset, QueryStateCommand()) is result

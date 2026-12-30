@@ -1,890 +1,41 @@
-"""Application boundary: interpretation preparation behavior."""
+"""Apply must load only the reviewed source bytes, paths and format dependencies."""
 
 from __future__ import annotations
 
 import os
-import time
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
-from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 
-from tests.split_data import materialized_dataset, split_epochs
 from tests.unit.backend.application.application_test_support import (
-    THREAD_WATCHDOG_SECONDS,
-    _paused_command,
-    _recording_service,
     _review_replacement,
-    _review_rest_recording,
-    _use_test_raw_factory,
-    assert_training_publication_restored,
+)
+from tests.unit.backend.application.interpretation_test_support import (
+    _pause_import_step,
+    _paused_import,
+    _service_with_previous_recording,
 )
 from tests.unit.backend.application.preprocess_test_support import (
-    _apply_reviewed_epoch_fixture,
     _minimal_raw,
     _write_reviewed_epoch_fixture,
 )
 from tests.unit.backend.load_data.interpretation_fixtures import (
     write_brainvision_fixture,
 )
-from tests.unit.backend.training.option_inputs import cpu_option_args
-from tests.unit.backend.training.plan_fixtures import FakeModel, prediction_record
 from XBrainLab.backend.application import (
-    APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
     ApplicationService,
-    ApplicationViewPublication,
     ApplyInterpretationCommand,
-    ChangedState,
     ErrorType,
-    NewSessionCommand,
-    PreviewInterpretationCommand,
-    ReviewInterpretationCommand,
-    SaveInterpretationRecipeCommand,
-    ScanSourceCommand,
-    UpdateMetadataCommand,
-    ValidateInterpretationCommand,
-    data_interpretation_service,
+    label_resource_admission,
 )
-from XBrainLab.backend.application.data_interpretation_apply import (
-    DataInterpretationApplyService,
-)
-from XBrainLab.backend.application.errors import ApplicationError
-from XBrainLab.backend.application.owned_work import (
-    OwnedWorkPhase,
-)
-from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.study import Study
-from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingOption
-from XBrainLab.backend.training.trainer import Trainer
-from XBrainLab.backend.training.training_plan import TrainingPlanHolder
-
-
-@contextmanager
-def _paused_import(service, command, started, release):
-    operation = service.begin_owned_operation(command)
-    with _paused_command(
-        service,
-        command,
-        operation,
-        started=started,
-        release=release,
-        name=command.name.value,
-    ) as results:
-        yield operation, results
-    assert len(results) == 1
-
-
-def _pause_import_step(
-    monkeypatch: pytest.MonkeyPatch,
-    target_name: str,
-    *,
-    owner=data_interpretation_service,
-):
-    started = Event()
-    release = Event()
-    original = getattr(owner, target_name)
-
-    def paused(*args, **kwargs):
-        if not release.is_set():
-            started.set()
-            assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(owner, target_name, paused)
-    return started, release
-
-
-@pytest.fixture(params=["scan", "review", "preview", "validate"])
-def discovery(request: pytest.FixtureRequest, tmp_path: Path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    command_kind = request.param
-    if command_kind in {"scan", "review"}:
-        (source / "subject01_run2.fif").write_bytes(b"second recording")
-        command = (
-            ScanSourceCommand(source_path=str(source))
-            if command_kind == "scan"
-            else ReviewInterpretationCommand(
-                source_path=str(source), choices={"skip_labels": True}
-            )
-        )
-        return service, command, "scan_source_path"
-    assert service.execute(ScanSourceCommand(source_path=str(source))).ok
-    preview_command = PreviewInterpretationCommand(choices={"skip_labels": True})
-    if command_kind == "preview":
-        return service, preview_command, "build_interpretation_candidate"
-    preview = service.execute(preview_command)
-    assert preview.ok
-    command = ValidateInterpretationCommand(
-        candidate_id=preview.diagnostics["candidate"]["candidate_id"]
-    )
-    target_name = "validate_interpretation_candidate"
-    return service, command, target_name
-
-
-def test_apply_interpretation_rolls_back_when_metadata_apply_raises(
-    tmp_path: Path,
-) -> None:
-    source_dir = tmp_path / "metadata_failure"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1.fif"
-    eeg_path.write_bytes(b"scan-only fixture")
-    study = Study()
-    manager = study.data_manager
-    old_raw = _minimal_raw(Path("/previous/active.fif"))
-    old_backup = _minimal_raw(Path("/tmp/sample.fif"))
-    old_preprocessed = _minimal_raw(Path("/tmp/sample.fif"))
-    manager.loaded_data_list = [old_raw]
-    manager.backup_loaded_data_list = [old_backup]
-    manager.preprocessed_data_list = [old_preprocessed]
-    service = ApplicationService(study)
-    _use_test_raw_factory(service, _minimal_raw(eeg_path))
-    _review_rest_recording(service, eeg_path, "subject01")
-    service.dataset.notify = MagicMock(side_effect=RuntimeError("notify failed"))
-
-    with patch.object(
-        DataInterpretationApplyService,
-        "apply_candidate_metadata_to_loaded_data",
-        side_effect=RuntimeError("metadata write failed"),
-    ):
-        result = service.execute(ApplyInterpretationCommand(confirmed=True))
-
-    assert result.failed is True
-    assert result.error_type == ErrorType.INTERNAL
-    assert "metadata write failed" in result.message
-    assert manager.loaded_data_list == [old_raw]
-    assert manager.backup_loaded_data_list == [old_backup]
-    assert manager.preprocessed_data_list == [old_preprocessed]
-    assert result.state.interpretation.has_applied_interpretation is False
 
 
 def _replacement_command(service, eeg):
     return ApplyInterpretationCommand(
         candidate_id=_review_replacement(service, eeg), confirmed=True
-    )
-
-
-def test_apply_retirement_failure_restores_pipeline_and_training_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source_dir = tmp_path / "apply-retirement-failure"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1.fif"
-    eeg_path.write_bytes(b"reviewed EEG identity")
-    previous_path = tmp_path / "previous.fif"
-    previous_path.write_bytes(b"previous reviewed EEG identity")
-    service, _ = _recording_service()
-    study = service.study
-    assert service.execute(ScanSourceCommand(source_path=str(previous_path))).ok
-    assert service.execute(
-        PreviewInterpretationCommand(choices={"skip_labels": True})
-    ).ok
-    assert service.execute(ValidateInterpretationCommand()).ok
-    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
-    assert applied.ok
-    recipe_path = tmp_path / "previous-recipe.json"
-    saved = service.execute(
-        SaveInterpretationRecipeCommand(recipe_path=str(recipe_path))
-    )
-    assert saved.ok
-    interpretation = service.interpretation
-    previous_recipe = interpretation.state.checkpoint_session_state().recipe.to_dict()
-    replay = interpretation.state.import_replay_source()
-    assert replay is not None
-    previous_interpretation_id = applied.state.interpretation.latest_interpretation_id
-    options = cpu_option_args(str(tmp_path / "history"), bs=2)
-    options.update(epoch=7, seed=7)
-    history_holder = TrainingPlanHolder(
-        ModelHolder(FakeModel, {}),
-        materialized_dataset(split_epochs(stride=4, samples=4)),
-        TrainingOption(**options),
-        {},
-    )
-    [record] = history_holder.get_plans()
-    record.epoch = 7
-    record.eval_record = prediction_record(
-        np.array([0, 1]), np.array([[0.8, 0.2], [0.1, 0.9]]), split="test"
-    )
-    assert record.is_finished()
-    trainer = Trainer([history_holder])
-    study.training_manager.trainer = trainer
-    service.get_state()
-    candidate_id = _review_replacement(service, eeg_path)
-    pipeline_before = service.pipeline_transaction.capture()
-    publication_before = service.get_view_publication()
-    assert publication_before.training_history
-    assert publication_before.training_history[0]["epoch"] == 7
-    # Bypass both trainer admission guards to exercise the prepared commit rollback.
-    monkeypatch.setattr(service, "_ensure_command_allowed", lambda *_args: None)
-    monkeypatch.setattr(
-        service.pipeline_transaction,
-        "begin_raw_replacement",
-        service.pipeline_transaction.begin_downstream_replacement,
-    )
-
-    def _mutate_training_then_fail(expected, *, publish) -> bool:
-        del expected
-        publish()
-        assert (
-            interpretation.state.resolve_applied_interpretation().interpretation_id
-            != previous_interpretation_id
-        )
-        trainer.clear_history()
-        study.training_manager.trainer = None
-        raise RuntimeError("apply trainer retirement failed after cleanup")
-
-    monkeypatch.setattr(
-        study.training_manager,
-        "commit_pipeline_replacement",
-        _mutate_training_then_fail,
-    )
-
-    result = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.INTERNAL
-    assert "apply trainer retirement failed after cleanup" in result.message
-    assert service.pipeline_transaction.capture() == pipeline_before
-    assert study.training_manager.trainer is trainer
-    assert trainer.get_training_plan_holders() == [history_holder]
-    assert result.state.interpretation.has_applied_interpretation is True
-    assert result.state.interpretation.latest_candidate_id == candidate_id
-    assert interpretation.state.import_replay_source() == replay
-    assert result.state.interpretation.latest_interpretation_id == (
-        previous_interpretation_id
-    )
-    assert result.state.interpretation.latest_recipe_id == (
-        saved.state.interpretation.latest_recipe_id
-    )
-    assert result.state.interpretation.recipe_path == str(recipe_path)
-    assert (
-        interpretation.state.checkpoint_session_state().recipe.to_dict()
-        == previous_recipe
-    )
-    assert_training_publication_restored(service, publication_before)
-
-
-@pytest.mark.parametrize("previously_applied", [False, True])
-def test_apply_stale_training_boundary_preserves_newer_training_truth(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    previously_applied: bool,
-    request: pytest.FixtureRequest,
-) -> None:
-    service = ApplicationService()
-    request.addfinalizer(service.close)
-    study = service.study
-    if previously_applied:
-        previous = tmp_path / "previous_raw.fif"
-        _write_reviewed_epoch_fixture(previous)
-        _apply_reviewed_epoch_fixture(service, previous)
-    eeg_path = tmp_path / "replacement_raw.fif"
-    _write_reviewed_epoch_fixture(eeg_path)
-    candidate_id = _review_replacement(service, eeg_path)
-    pipeline_before = service.pipeline_transaction.capture()
-    session = service.interpretation.state
-    review = session.snapshot()
-    replay = session.import_replay_source()
-    assert (replay is not None) == previously_applied
-    replacement_trainer = Trainer([])
-    owner = study.training_manager
-    commit = owner.commit_pipeline_replacement
-
-    def _replace_training_then_commit(expected, *, publish) -> bool:
-        owner.trainer = replacement_trainer
-        return commit(expected, publish=publish)
-
-    monkeypatch.setattr(
-        owner, "commit_pipeline_replacement", _replace_training_then_commit
-    )
-    result = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["code"] == "training_pipeline_boundary_changed"
-    assert result.diagnostics["state_preserved"] is True
-    assert service.pipeline_transaction.capture() == pipeline_before
-    assert owner.trainer is replacement_trainer
-    assert result.state.training.has_trainer is True
-    assert session.snapshot().latest_candidate_id == candidate_id
-    assert session.snapshot() == review
-    assert session.import_replay_source() == replay
-    assert result.state.interpretation == review
-
-
-def test_apply_base_exception_survives_best_effort_rollback_failure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _ApplyCommitSentinel(BaseException):
-        pass
-
-    source_dir = tmp_path / "apply-base-exception"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1.fif"
-    eeg_path.write_bytes(b"reviewed EEG identity")
-    study = Study()
-    previous_raw = _minimal_raw(tmp_path / "previous.fif")
-    study.set_loaded_data_list([previous_raw], force_update=True)
-    service = ApplicationService(study)
-    _use_test_raw_factory(service, _minimal_raw(eeg_path))
-    candidate_id = _review_replacement(service, eeg_path)
-    pipeline_before = service.pipeline_transaction.capture()
-    restore_training = MagicMock(
-        side_effect=RuntimeError("training rollback failed"),
-    )
-    monkeypatch.setattr(
-        study.training_manager,
-        "restore_startup_rollback_snapshot",
-        restore_training,
-    )
-    sentinel = _ApplyCommitSentinel()
-
-    def _publish_then_interrupt(expected, *, publish) -> bool:
-        del expected
-        publish()
-        raise sentinel
-
-    monkeypatch.setattr(
-        study.training_manager,
-        "commit_pipeline_replacement",
-        _publish_then_interrupt,
-    )
-
-    with pytest.raises(_ApplyCommitSentinel) as raised:
-        service.execute(
-            ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-        )
-
-    assert raised.value is sentinel
-    restore_training.assert_called_once()
-    assert service.pipeline_transaction.capture() == pipeline_before
-    assert service.get_state().interpretation.has_applied_interpretation is False
-
-
-def _service_with_previous_recording(tmp_path: Path):
-    old_path = tmp_path / "previous.fif"
-    old_path.write_bytes(b"previous EEG identity")
-    old_raw = _minimal_raw(old_path)
-    study = Study()
-    study.set_loaded_data_list([old_raw], force_update=True)
-    service = ApplicationService(study)
-    return service, old_raw
-
-
-def _review_two_recordings(
-    tmp_path: Path,
-) -> tuple[ApplicationService, ApplyInterpretationCommand, list[Path]]:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    recording_paths = [
-        source_dir / "subject01_run1.fif",
-        source_dir / "subject01_run2.fif",
-    ]
-    for path in recording_paths:
-        path.write_bytes(b"reviewed EEG identity")
-
-    service, _previous = _service_with_previous_recording(tmp_path)
-    candidate_id = _review_replacement(service, *recording_paths)
-    return (
-        service,
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True),
-        recording_paths,
-    )
-
-
-def _pause_second_recording(
-    service: ApplicationService,
-    command: ApplyInterpretationCommand,
-    *,
-    fail_load: bool = False,
-):
-    """Keep the real apply in flight, releasing its worker even on assertion failure."""
-    started = Event()
-    release = Event()
-    load_count = 0
-
-    def read_recording(path: str) -> Raw:
-        nonlocal load_count
-        load_count += 1
-        if load_count == 2:
-            started.set()
-            assert release.wait(timeout=THREAD_WATCHDOG_SECONDS)
-            if fail_load:
-                raise RuntimeError("detached loader failed")
-        return _minimal_raw(Path(path))
-
-    service.dataset._read_recording = read_recording
-    return _paused_import(service, command, started, release)
-
-
-def test_apply_interpretation_cancel_preserves_real_study_and_can_retry(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, command, recording_paths = _review_two_recordings(tmp_path)
-    study = service.study
-    old_raw = study.data_manager.loaded_data_list[0]
-    candidate_id = command.candidate_id
-    publications: list[ApplicationViewPublication] = []
-    service.subscribe(
-        APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT,
-        publications.append,
-    )
-
-    before_apply = service.get_view_publication()
-    assert service._last_error is None
-    with _pause_second_recording(service, command) as (operation, results):
-        progress_during_second_load = service.get_owned_operation(
-            operation.operation_id
-        )
-        command_lock_available = service._command_lock.acquire(blocking=False)
-        if command_lock_available:
-            service._command_lock.release()
-        started_at = time.monotonic()
-        cancelled = service.cancel_owned_operation(operation.operation_id)
-        cancel_elapsed = time.monotonic() - started_at
-    assert command_lock_available is True
-    assert operation.cancellable is True
-    assert cancelled is True
-    assert cancel_elapsed < 0.1
-    assert progress_during_second_load.stage == "Loading EEG recording 2 of 2"
-    assert progress_during_second_load.completed == 1
-    assert progress_during_second_load.total is None
-    assert progress_during_second_load.indeterminate is True
-
-    def assert_preserved(operation, results):
-        [cancelled_result] = results
-        assert cancelled_result.failed
-        assert cancelled_result.error_type is ErrorType.CANCELLED
-        assert cancelled_result.recoverable is True
-        assert cancelled_result.diagnostics["operation_cancelled"] is True
-        assert cancelled_result.diagnostics["state_preserved"] is True
-        assert cancelled_result.diagnostics["control_flow_outcome"] is True
-        assert cancelled_result.changed_state == ChangedState()
-        assert cancelled_result.state == before_apply.state
-        assert service._last_error is None
-        assert (
-            service.get_owned_operation(operation.operation_id).phase
-            is OwnedWorkPhase.CANCELLED
-        )
-        assert study.data_manager.loaded_data_list == [old_raw]
-        assert study.data_manager.preprocessed_data_list == [old_raw]
-        review = cancelled_result.state.interpretation
-        assert review.has_applied_interpretation is False
-        assert review.latest_candidate_id == candidate_id
-        assert review.validation_decision is not None
-        assert service.get_view_publication() == before_apply
-        assert all(
-            not publication.state.interpretation.has_applied_interpretation
-            for publication in publications
-        )
-
-    assert_preserved(operation, results)
-
-    interpretation = service.interpretation
-    original_label_verification = interpretation._ensure_label_apply_succeeded
-    ready_to_commit = Event()
-    release_commit_admission = Event()
-
-    def _block_before_commit(candidate, label_apply):
-        original_label_verification(candidate, label_apply)
-        ready_to_commit.set()
-        assert release_commit_admission.wait(timeout=THREAD_WATCHDOG_SECONDS)
-
-    monkeypatch.setattr(
-        interpretation,
-        "_ensure_label_apply_succeeded",
-        _block_before_commit,
-    )
-    with _paused_import(
-        service, command, ready_to_commit, release_commit_admission
-    ) as (commit_operation, commit_results):
-        assert study.data_manager.loaded_data_list == [old_raw]
-        assert service.cancel_owned_operation(commit_operation.operation_id) is True
-
-    assert_preserved(commit_operation, commit_results)
-
-    monkeypatch.setattr(
-        interpretation,
-        "_ensure_label_apply_succeeded",
-        original_label_verification,
-    )
-    retry_operation = service.begin_owned_operation(command)
-    retried = service.execute(
-        command,
-        operation_id=retry_operation.operation_id,
-    )
-
-    assert retried.ok
-    assert retried.state.interpretation.has_applied_interpretation is True
-    assert service.get_owned_operation(retry_operation.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
-    )
-    assert [raw.get_filepath() for raw in study.data_manager.loaded_data_list] == [
-        str(path) for path in recording_paths
-    ]
-
-
-def test_apply_interpretation_rejects_preparation_staled_by_concurrent_mutation(
-    tmp_path: Path,
-) -> None:
-    service, command, _paths = _review_two_recordings(tmp_path)
-    study = service.study
-    with _pause_second_recording(service, command) as (operation, results):
-        assert service._command_lock.acquire(blocking=False) is True
-        service._command_lock.release()
-        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        assert concurrent.ok
-        concurrent_raw = study.data_manager.loaded_data_list[0]
-        assert concurrent_raw.get_subject_name() == "S99"
-    stale = results[0]
-    assert stale.failed
-    assert stale.error_type is ErrorType.PRECONDITION
-    assert stale.recoverable is True
-    assert stale.diagnostics["stale_prepared_interpretation_apply"] is True
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
-    )
-    assert study.data_manager.loaded_data_list == [concurrent_raw]
-    assert concurrent_raw.get_subject_name() == "S99"
-    assert stale.state.interpretation.has_applied_interpretation is False
-
-
-@pytest.mark.parametrize("blocked_phase", ["resource_preflight", "label_admission"])
-def test_apply_resource_admission_runs_without_holding_command_lock(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    blocked_phase: str,
-) -> None:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1.fif"
-    eeg_path.write_bytes(b"reviewed EEG identity")
-    service, _ = _recording_service()
-    candidate_id = _review_replacement(service, eeg_path)
-    if blocked_phase == "resource_preflight":
-        monkeypatch.setattr(
-            data_interpretation_service, "available_ram_bytes", lambda: 0
-        )
-        admission_started, release_admission = _pause_import_step(
-            monkeypatch, "check_import_resource_preflight"
-        )
-    else:
-        admission_started, release_admission = _pause_import_step(
-            monkeypatch,
-            "_admitted_reviewed_label_resources",
-            owner=service.interpretation,
-        )
-    command = ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    with _paused_import(service, command, admission_started, release_admission) as (
-        _operation,
-        results,
-    ):
-        assert service._command_lock.acquire(blocking=False) is True
-        service._command_lock.release()
-
-    assert results[0].ok
-
-
-def test_apply_commit_rejects_same_value_interpretation_revision_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1.fif"
-    eeg_path.write_bytes(b"reviewed EEG identity")
-    service, old_raw = _service_with_previous_recording(tmp_path)
-    study = service.study
-    _use_test_raw_factory(service)
-    candidate_id = _review_replacement(service, eeg_path)
-    interpretation = service.interpretation
-    original_prepare = interpretation.prepare_apply_interpretation
-
-    def _mutate_same_value_after_prepare(plan):
-        prepared = original_prepare(plan)
-        decision = interpretation.state.resolve_validation_decision(candidate_id)
-        assert decision is not None
-        interpretation.state.record_validation(candidate_id, decision)
-        return prepared
-
-    monkeypatch.setattr(
-        interpretation,
-        "prepare_apply_interpretation",
-        _mutate_same_value_after_prepare,
-    )
-
-    result = service.execute(
-        ApplyInterpretationCommand(candidate_id=candidate_id, confirmed=True)
-    )
-
-    assert result.failed
-    assert result.error_type is ErrorType.PRECONDITION
-    assert result.diagnostics["stale_prepared_interpretation_apply"] is True
-    assert study.data_manager.loaded_data_list == [old_raw]
-    assert result.state.interpretation.has_applied_interpretation is False
-
-
-@pytest.mark.parametrize("failure_mode", ["cancel", "load_error"])
-def test_detached_apply_failure_preserves_concurrent_publication_truth(
-    tmp_path: Path,
-    failure_mode: str,
-) -> None:
-    service, command, _ = _review_two_recordings(tmp_path)
-    study = service.study
-    with _pause_second_recording(
-        service, command, fail_load=failure_mode == "load_error"
-    ) as (operation, results):
-        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        assert concurrent.ok
-        concurrent_publication = service.get_view_publication()
-        if failure_mode == "cancel":
-            assert service.cancel_owned_operation(operation.operation_id) is True
-
-    failed = results[0]
-    assert failed.failed
-    assert failed.error_type is (
-        ErrorType.CANCELLED if failure_mode == "cancel" else ErrorType.RUNTIME
-    )
-    assert failed.state == concurrent_publication.state
-    assert failed.changed_state == ChangedState()
-    assert failed.diagnostics["detached_prepare_failed_after_concurrent_change"]
-    assert failed.diagnostics["state_preserved"] is True
-    assert service.get_view_publication() == concurrent_publication
-    assert service._last_error is None
-    assert study.data_manager.loaded_data_list[0].get_subject_name() == "S99"
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED if failure_mode == "cancel" else OwnedWorkPhase.FAILED
-    )
-
-
-def test_import_discovery_heavy_prepare_cancel_preserves_and_can_retry(
-    discovery,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, command, target = discovery
-    before = service.get_view_publication()
-    scan_started, release_scan = _pause_import_step(monkeypatch, target)
-    with _paused_import(service, command, scan_started, release_scan) as (
-        operation,
-        results,
-    ):
-        command_lock_available = service._command_lock.acquire(blocking=False)
-        if command_lock_available:
-            service._command_lock.release()
-        started_at = time.monotonic()
-        cancelled = service.cancel_owned_operation(operation.operation_id)
-        cancel_elapsed = time.monotonic() - started_at
-
-    assert command_lock_available is True
-    assert cancelled is True
-    assert cancel_elapsed < 0.1
-    cancelled_result = results[0]
-    assert cancelled_result.failed
-    assert cancelled_result.error_type is ErrorType.CANCELLED
-    assert cancelled_result.changed_state == ChangedState()
-    assert cancelled_result.state == before.state
-    assert cancelled_result.diagnostics["state_preserved"] is True
-    assert service._last_error is None
-    assert service.get_view_publication() == before
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED
-    )
-    assert service.get_state().interpretation == before.state.interpretation
-
-    retry = service.begin_owned_operation(command)
-    retried = service.execute(command, operation_id=retry.operation_id)
-
-    assert retried.ok
-    assert service.get_owned_operation(retry.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
-    )
-    assert retried.state.interpretation.has_scan_result is True
-    if not isinstance(command, ScanSourceCommand):
-        assert retried.state.interpretation.has_candidate is True
-        assert retried.state.interpretation.has_validation_decision is not isinstance(
-            command, PreviewInterpretationCommand
-        )
-
-
-def test_import_discovery_rejects_prepare_staled_by_concurrent_session_reset(
-    discovery,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service, command, target = discovery
-    scan_started, release_scan = _pause_import_step(monkeypatch, target)
-    with _paused_import(service, command, scan_started, release_scan) as (
-        operation,
-        results,
-    ):
-        assert service._command_lock.acquire(blocking=False) is True
-        service._command_lock.release()
-        concurrent = service.execute(NewSessionCommand(confirmed=True))
-        assert concurrent.ok
-
-    stale = results[0]
-    assert stale.failed
-    assert stale.error_type is ErrorType.PRECONDITION
-    assert stale.diagnostics["stale_prepared_interpretation_discovery"] is True
-    assert stale.changed_state == ChangedState()
-    assert stale.state == concurrent.state
-    assert stale.state.interpretation.has_scan_result is False
-    assert stale.state.interpretation.has_candidate is False
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.FAILED
-    )
-
-
-def test_import_discovery_merges_unrelated_concurrent_metadata_publication(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    active_path = tmp_path / "active.fif"
-    active_path.write_bytes(b"active fixture")
-    study = Study()
-    study.set_loaded_data_list([_minimal_raw(active_path)], force_update=True)
-    service = ApplicationService(study)
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"scan fixture")
-    scan_started, release_scan = _pause_import_step(monkeypatch, "scan_source_path")
-    command = ScanSourceCommand(source_path=str(source))
-    with _paused_import(service, command, scan_started, release_scan) as (
-        operation,
-        results,
-    ):
-        concurrent = service.execute(UpdateMetadataCommand(index=0, subject="S99"))
-        assert concurrent.ok
-
-    merged = results[0]
-    assert merged.ok
-    assert merged.state.raw.metadata[0]["subject"] == "S99"
-    assert merged.state.interpretation.has_scan_result is True
-    assert study.data_manager.loaded_data_list[0].get_subject_name() == "S99"
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
-    )
-
-
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_interpretation_review_failure_after_concurrent_reset_keeps_current_truth(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    cancelled: bool,
-) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    processing_started = Event()
-    release_processing = Event()
-
-    original_scan = data_interpretation_service.scan_source_path
-
-    def _failing_scan(*args, **kwargs):
-        processing_started.set()
-        assert release_processing.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        original_scan(*args, **kwargs)
-        if cancelled:
-            # Leave exactly eight slots for the public failure and publication fields.
-            raise ApplicationError(
-                "Cancelled",
-                ErrorType.CANCELLED,
-                diagnostics={str(i): i for i in range(248)},
-            )
-        raise RuntimeError("detached review failed")
-
-    monkeypatch.setattr(
-        data_interpretation_service,
-        "scan_source_path",
-        _failing_scan,
-    )
-    command = ReviewInterpretationCommand(
-        source_path=str(source),
-        choices={"skip_labels": True},
-    )
-    with _paused_import(service, command, processing_started, release_processing) as (
-        operation,
-        results,
-    ):
-        concurrent = service.execute(NewSessionCommand(confirmed=True))
-        assert concurrent.ok
-        concurrent_publication = service.get_view_publication()
-
-    failed = results[0]
-    assert failed.failed
-    assert failed.error_type is (
-        ErrorType.CANCELLED if cancelled else ErrorType.INTERNAL
-    )
-    assert (
-        failed.to_public_dict()["diagnostics"]["publication_revision"]
-        == concurrent_publication.revision
-    )
-    assert failed.state == concurrent.state
-    assert failed.changed_state == ChangedState()
-    assert failed.diagnostics["detached_prepare_failed_after_concurrent_change"]
-    assert failed.diagnostics["state_preserved"] is True
-    assert service.get_view_publication() == concurrent_publication
-    assert service._last_error is None
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.CANCELLED if cancelled else OwnedWorkPhase.FAILED
-    )
-
-
-def test_validate_cancel_after_commit_admission_is_rejected_and_success_publishes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "subject01_run1.fif").write_bytes(b"review fixture")
-    service = ApplicationService(Study())
-    assert service.execute(ScanSourceCommand(source_path=str(source))).ok
-    preview = service.execute(
-        PreviewInterpretationCommand(choices={"skip_labels": True})
-    )
-    assert preview.ok
-    command = ValidateInterpretationCommand(
-        candidate_id=preview.diagnostics["candidate"]["candidate_id"]
-    )
-    interpretation = service.interpretation
-    original_publish = interpretation.state.publish_staged_session_state
-    commit_started = Event()
-    release_commit = Event()
-
-    def _blocking_publish(checkpoint) -> None:
-        commit_started.set()
-        assert release_commit.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        original_publish(checkpoint)
-
-    monkeypatch.setattr(
-        interpretation.state,
-        "publish_staged_session_state",
-        _blocking_publish,
-    )
-    with _paused_import(service, command, commit_started, release_commit) as (
-        operation,
-        results,
-    ):
-        assert service.cancel_owned_operation(operation.operation_id) is False
-
-    committed = results[0]
-    assert committed.ok
-    assert committed.state.interpretation.has_validation_decision is True
-    assert service.get_owned_operation(operation.operation_id).phase is (
-        OwnedWorkPhase.COMPLETED
     )
 
 
@@ -895,9 +46,9 @@ def test_validate_cancel_after_commit_admission_is_rejected_and_success_publishe
 def test_apply_preserves_review_diagnostics_for_a_truncated_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, truncate_after: str
 ) -> None:
-    eeg = tmp_path / "subject01_run1.fif"
-    eeg.write_bytes(b"reviewed EEG")
-    service, _ = _recording_service()
+    eeg = tmp_path / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(eeg)
+    service = ApplicationService()
     candidate_id = _review_replacement(service, eeg)
     owner = (
         service.dataset
@@ -930,7 +81,7 @@ def test_missing_parent_during_apply_preserves_review_diagnostics(
     _write_reviewed_epoch_fixture(eeg, channel_names=("C3",))
     service = ApplicationService(Study())
     command = _replacement_command(service, eeg)
-    admit = service.interpretation._admitted_reviewed_label_resources
+    admit = label_resource_admission.admit_reviewed_labels
 
     def move_after_admission(*args):
         result = admit(*args)
@@ -938,8 +89,8 @@ def test_missing_parent_during_apply_preserves_review_diagnostics(
         return result
 
     monkeypatch.setattr(
-        service.interpretation,
-        "_admitted_reviewed_label_resources",
+        label_resource_admission,
+        "admit_reviewed_labels",
         move_after_admission,
     )
     result = service.execute(command)
@@ -951,9 +102,9 @@ def test_missing_parent_during_apply_preserves_review_diagnostics(
 def test_apply_cannot_commit_without_final_content_verification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    eeg = tmp_path / "subject01_run1.fif"
-    eeg.write_bytes(b"reviewed EEG")
-    service, _ = _recording_service()
+    eeg = tmp_path / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(eeg)
+    service = ApplicationService()
     command = _replacement_command(service, eeg)
     with monkeypatch.context() as patcher:
         patcher.setattr(
@@ -1046,10 +197,8 @@ def test_apply_rejects_fif_restored_after_loading_different_channels(
     reviewed = eeg.read_bytes()
     assert len(unreviewed) == len(reviewed)
     _set_reproducible_mtime(eeg)
-    previous = _minimal_raw(tmp_path / "previous.fif")
-    study = Study()
-    study.set_loaded_data_list([previous], force_update=True)
-    service = ApplicationService(study)
+    service, previous = _service_with_previous_recording(tmp_path)
+    study = service.study
     command = _replacement_command(service, eeg)
     read = service.dataset._read_recording
     loaded_channels = []
@@ -1084,15 +233,14 @@ def test_apply_rejects_source_changed_after_its_final_hash(
 ) -> None:
     from XBrainLab.backend.load_data import content_identity
 
-    eeg = tmp_path / "subject01_run1.fif"
-    reviewed = b"reviewed EEG a"
-    eeg.write_bytes(reviewed)
+    eeg = tmp_path / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(eeg)
+    reviewed = eeg.read_bytes()
     _set_reproducible_mtime(eeg)
     previous = _minimal_raw(tmp_path / "previous.fif")
     study = Study()
     study.set_loaded_data_list([previous], force_update=True)
     service = ApplicationService(study)
-    _use_test_raw_factory(service)
     command = _replacement_command(service, eeg)
     original_hash = content_identity._stable_stream_sha256
     hashed = []
@@ -1106,7 +254,7 @@ def test_apply_rejects_source_changed_after_its_final_hash(
             else:
                 original = eeg.stat()
                 replacement = eeg if change == "rewrite" else eeg.with_suffix(".tmp")
-                replacement.write_bytes(b"reviewed EEG b")
+                replacement.write_bytes(reviewed[:-1] + bytes([reviewed[-1] ^ 1]))
                 os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
                 if change == "replace":
                     replacement.replace(eeg)
@@ -1138,63 +286,49 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
 ) -> None:
     from XBrainLab.backend.application.data_interpretation_apply_preparation import (
         SourceFileBoundary,
-        capture_source_file_boundaries,
+        guard_reviewed_sources,
     )
 
-    source_dir = tmp_path / "reviewed"
-    source_dir.mkdir()
-    eeg_path = source_dir / "subject01_run1.fif"
-    reviewed_bytes = b"reviewed EEG identity a"
-    rewritten_bytes = b"reviewed EEG identity b"
-    assert len(reviewed_bytes) == len(rewritten_bytes)
-    eeg_path.write_bytes(reviewed_bytes)
+    eeg_path = tmp_path / "subject01_run1_raw.fif"
+    _write_reviewed_epoch_fixture(eeg_path)
+    reviewed_bytes = eeg_path.read_bytes()
+    rewritten_bytes = reviewed_bytes[:-1] + bytes([reviewed_bytes[-1] ^ 1])
     _set_reproducible_mtime(eeg_path)
     service, old_raw = _service_with_previous_recording(tmp_path)
     study = service.study
-    _use_test_raw_factory(service)
-
     candidate_id = _review_replacement(service, eeg_path)
     candidate = service.interpretation.state.resolve_candidate(candidate_id)
     initial_stat = eeg_path.stat()
     # Replay one stale file identity so only the final digest can catch the edit.
-    with ExitStack() as parents:
-        (untrusted_stat_boundary,), _ = capture_source_file_boundaries(
-            candidate.content_identity, parents
+    with guard_reviewed_sources(candidate) as (untrusted_stat_boundary,):
+        assert untrusted_stat_boundary.file_bytes == len(reviewed_bytes)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(
+            SourceFileBoundary,
+            "capture",
+            classmethod(lambda _cls, _path, **_kwargs: untrusted_stat_boundary),
         )
-    monkeypatch.setattr(
-        SourceFileBoundary,
-        "capture",
-        classmethod(lambda _cls, _path, **_kwargs: untrusted_stat_boundary),
-    )
 
-    interpretation = service.interpretation
-    verify = interpretation.verify_prepared_apply_content
-    preparation_ready = Event()
-    release_preparation = Event()
-
-    def _block_before_hash(prepared):
-        preparation_ready.set()
-        assert release_preparation.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return verify(prepared)
-
-    monkeypatch.setattr(
-        interpretation, "verify_prepared_apply_content", _block_before_hash
-    )
-    command = ApplyInterpretationCommand(
-        candidate_id=candidate_id,
-        confirmed=True,
-    )
-    with _paused_import(service, command, preparation_ready, release_preparation) as (
-        _operation,
-        results,
-    ):
-        eeg_path.write_bytes(rewritten_bytes)
-        os.utime(
-            eeg_path,
-            ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns),
+        preparation_ready, release_preparation = _pause_import_step(
+            patcher, "verify_prepared_apply_content", owner=service.interpretation
         )
-        assert eeg_path.stat().st_size == initial_stat.st_size
-        assert eeg_path.stat().st_mtime_ns == initial_stat.st_mtime_ns
+        command = ApplyInterpretationCommand(
+            candidate_id=candidate_id,
+            confirmed=True,
+        )
+        with _paused_import(
+            service, command, preparation_ready, release_preparation
+        ) as (
+            _operation,
+            results,
+        ):
+            eeg_path.write_bytes(rewritten_bytes)
+            os.utime(
+                eeg_path,
+                ns=(initial_stat.st_atime_ns, initial_stat.st_mtime_ns),
+            )
+            assert eeg_path.stat().st_size == initial_stat.st_size
+            assert eeg_path.stat().st_mtime_ns == initial_stat.st_mtime_ns
 
     rejected = results[0]
     assert rejected.failed
@@ -1203,7 +337,6 @@ def test_apply_interpretation_rehashes_content_before_short_commit_admission(
     assert study.data_manager.loaded_data_list == [old_raw]
     assert rejected.state.interpretation.has_applied_interpretation is False
 
-    monkeypatch.setattr(interpretation, "verify_prepared_apply_content", verify)
     eeg_path.write_bytes(reviewed_bytes)
     retry = service.execute(
         command,
@@ -1235,7 +368,7 @@ def test_apply_never_verifies_a_different_fif_than_it_loaded(
     study.set_loaded_data_list([previous], force_update=True)
     service = ApplicationService(study)
     command = _replacement_command(service, eeg)
-    admit = service.interpretation._admitted_reviewed_label_resources
+    admit = label_resource_admission.admit_reviewed_labels
 
     def swap_before_load(*args):
         resources = admit(*args)
@@ -1265,7 +398,7 @@ def test_apply_never_verifies_a_different_fif_than_it_loaded(
             other.rename(active)
 
     monkeypatch.setattr(
-        service.interpretation, "_admitted_reviewed_label_resources", swap_before_load
+        label_resource_admission, "admit_reviewed_labels", swap_before_load
     )
     monkeypatch.setattr(owner, name, verify_original)
     rejected = service.execute(command)

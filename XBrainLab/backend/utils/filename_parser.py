@@ -7,153 +7,72 @@ from XBrainLab.backend.utils.logger import logger
 
 
 class FilenameParser:
-    """Utility class for parsing subject and session metadata from filenames.
-
-    Supports multiple strategies: split-based, regex, folder structure,
-    fixed character positions, and named regex groups.
-    """
+    """Read (subject, session) from folders or a filename without its extension."""
 
     @staticmethod
     def parse_by_split(
         filename: str, separator: str, sub_idx: int, sess_idx: int
     ) -> tuple[str, str]:
-        """Parse subject and session from a filename by splitting on a separator.
+        """Use one-based field numbers, returning '-' for missing fields."""
+        parts = os.path.splitext(filename)[0].split(separator)
 
-        Args:
-            filename: The filename (with or without extension).
-            separator: The character to split by (e.g., ``'_'``, ``'-'``).
-            sub_idx: 1-based index of the subject part after splitting.
-            sess_idx: 1-based index of the session part after splitting.
+        def field(index: int) -> str:
+            offset = index - 1
+            return parts[offset] if 0 <= offset < len(parts) else "-"
 
-        Returns:
-            A tuple of ``(subject, session)``, defaulting to ``('-', '-')``
-            if indices are out of range.
-        """
-        name_no_ext = os.path.splitext(filename)[0]
-        parts = name_no_ext.split(separator)
-
-        sub = "-"
-        sess = "-"
-
-        # Convert 1-based index to 0-based
-        s_i = sub_idx - 1
-        se_i = sess_idx - 1
-
-        if 0 <= s_i < len(parts):
-            sub = parts[s_i]
-        if 0 <= se_i < len(parts):
-            sess = parts[se_i]
-
-        return sub, sess
+        return field(sub_idx), field(sess_idx)
 
     @staticmethod
     def parse_by_regex(
         filename: str, pattern: str, sub_group: int, sess_group: int
     ) -> tuple[str, str]:
-        """Parse subject and session from a filename using a regular expression.
-
-        Args:
-            filename: The filename (with or without extension).
-            pattern: The regex pattern string with capture groups.
-            sub_group: 1-based group index for the subject.
-            sess_group: 1-based group index for the session.
-
-        Returns:
-            A tuple of ``(subject, session)``, defaulting to ``('-', '-')``
-            if the pattern does not match.
-        """
-        # Remove extension for easier parsing, similar to split method
-        name_no_ext = os.path.splitext(filename)[0]
-
-        sub = "-"
-        sess = "-"
-
+        """Select numeric capture groups, using '-' for a missing group or pattern."""
+        stem = os.path.splitext(filename)[0]
         try:
-            regex = re.compile(pattern)
-            match = regex.search(name_no_ext)
-            logger.debug("DEBUG: pattern='%s', name='%s'", pattern, name_no_ext)
-            if match:
-                logger.debug("DEBUG: groups=%s", match.groups())
-                if sub_group <= len(match.groups()):
-                    sub = match.group(sub_group)
-                if sess_group <= len(match.groups()):
-                    sess = match.group(sess_group)
-        except re.error as e:
-            logger.debug("Failed to parse filename by regex: %s", e)
-        return sub, sess
+            match = re.search(pattern, stem)
+        except re.error as exc:
+            logger.debug("Failed to parse filename by regex: %s", exc)
+            return "-", "-"
+        logger.debug("DEBUG: pattern='%s', name='%s'", pattern, stem)
+        if match is None:
+            return "-", "-"
+        groups = match.groups()
+        logger.debug("DEBUG: groups=%s", groups)
+        subject = match.group(sub_group) if sub_group <= len(groups) else "-"
+        session = match.group(sess_group) if sess_group <= len(groups) else "-"
+        return subject, session
 
     @staticmethod
     def parse_by_folder(filepath: str) -> tuple[str, str]:
-        """Parse subject and session from parent folder names.
-
-        Assumes a directory structure like ``.../<Subject>/<Session>/filename``.
-        If the immediate parent contains ``'ses'``, it is treated as session
-        and the grandparent as subject.
-
-        Args:
-            filepath: Full file path.
-
-        Returns:
-            A tuple of ``(subject, session)``, defaulting to ``('-', '-')``
-            if parsing fails.
-        """
-        sub = "-"
-        sess = "-"
-
+        """Treat a parent containing 'ses' as a session under a subject folder."""
         try:
-            parent_dir = os.path.dirname(filepath)
-            parent_name = os.path.basename(parent_dir)
-            grandparent_dir = os.path.dirname(parent_dir)
-            grandparent_name = os.path.basename(grandparent_dir)
-
-            # Heuristic: if parent looks like a session (contains 'ses'),
-            # use grandparent as Subject.
-            if "ses" in parent_name.lower():
-                sess = parent_name
-                sub = grandparent_name
-            else:
-                # Otherwise assume parent is Subject, Session is unknown or same
-                sub = parent_name
-                sess = "-"
-        except (OSError, ValueError) as e:
-            logger.debug("Failed to parse filename by folder: %s", e)
-        return sub, sess
+            parent = os.path.dirname(filepath)
+            name = os.path.basename(parent)
+            grandparent = os.path.basename(os.path.dirname(parent))
+            if "ses" in name.lower():
+                return grandparent, name
+        except (OSError, ValueError) as exc:
+            logger.debug("Failed to parse filename by folder: %s", exc)
+            return "-", "-"
+        return name, "-"
 
     @staticmethod
     def parse_by_fixed_position(
         filename: str, sub_start: int, sub_len: int, sess_start: int, sess_len: int
     ) -> tuple[str, str]:
-        """Parse subject and session from fixed character positions in a filename.
+        """Read one-based slices, returning '-' for empty or out-of-range fields."""
+        stem = os.path.splitext(filename)[0]
 
-        Args:
-            filename: The filename (with or without extension).
-            sub_start: 1-based start index for the subject substring.
-            sub_len: Length of the subject substring.
-            sess_start: 1-based start index for the session substring.
-            sess_len: Length of the session substring.
+        def field(start: int, length: int) -> str:
+            offset = start - 1
+            if not 0 <= offset < len(stem):
+                return "-"
+            return stem[offset : offset + length] or "-"
 
-        Returns:
-            A tuple of ``(subject, session)``, defaulting to ``('-', '-')``
-            if positions are out of range.
-        """
-        name_no_ext = os.path.splitext(filename)[0]
-        sub = "-"
-        sess = "-"
-
+        subject = "-"
         try:
-            # Subject (1-based -> 0-based)
-            s_start = sub_start - 1
-            if s_start >= 0 and s_start < len(name_no_ext):
-                extracted = name_no_ext[s_start : s_start + sub_len]
-                if extracted:
-                    sub = extracted
-
-            # Session (1-based -> 0-based)
-            se_start = sess_start - 1
-            if se_start >= 0 and se_start < len(name_no_ext):
-                extracted = name_no_ext[se_start : se_start + sess_len]
-                if extracted:
-                    sess = extracted
-        except (IndexError, ValueError) as e:
-            logger.debug("Failed to parse filename by fixed position: %s", e)
-        return sub, sess
+            subject = field(sub_start, sub_len)
+            return subject, field(sess_start, sess_len)
+        except (IndexError, ValueError) as exc:
+            logger.debug("Failed to parse filename by fixed position: %s", exc)
+            return subject, "-"

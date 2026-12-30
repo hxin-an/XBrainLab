@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from scripts.dev.evidence_io import same_json
 from scripts.validation.capture_artifacts import ROOT, collect_source_identity
 from scripts.validation.capture_manifest import (
     SurfaceManifest,
     manifest_mapping,
     manifest_strings,
 )
+from scripts.validation.human_like_walkthrough.readiness import frame_readiness_failure
 
 MANIFEST_NAME = "app-polish-evidence.json"
 POLISH_MANIFEST = SurfaceManifest(
@@ -176,55 +179,21 @@ def validate_app_polish_evidence(
 def _validated_frame_regions(
     filename: str, frame: Mapping[str, Any]
 ) -> tuple[set[str], str]:
-    required = manifest_strings(frame.get("required_regions"))
-    if (
-        _positive_int(frame.get("consecutive_complete_frames")) != 2
-        or frame.get("stable") is not True
-        or not required
-        or frame.get("reference_validated") is not True
-        or frame.get("capture_method") != "QWidget.grab"
-    ):
+    if frame.get("capture_method") != "QWidget.grab":
         return set(), f"App-polish frame readiness contract is incomplete: {filename}."
-    try:
-        changed = float(frame["max_changed_pixel_ratio"])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return set(), f"App-polish frame readiness ratio is invalid: {filename}."
-    if not 0.0 <= changed <= 0.12:
-        return set(), f"App-polish frame readiness did not settle: {filename}."
+    if issue := frame_readiness_failure(frame, references=True):
+        return set(), f"App-polish {issue}: {filename}."
 
-    count = _positive_int(frame.get("reference_comparison_count"))
-    try:
-        expected_minimum = float(frame["minimum_reference_edge_recall"])
-        expected_maximum = float(frame["maximum_reference_changed_pixel_ratio"])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return set(), f"App-polish reference render metrics are invalid: {filename}."
-    if (
-        count < len(required)
-        or not 0.42 <= expected_minimum <= 1.0
-        or not 0.0 <= expected_maximum <= 1.0
-    ):
-        return set(), f"App-polish reference render contract failed: {filename}."
-    regions = _mapping_list(frame.get("reference_regions"))
-    if len(regions) != count:
-        return set(), f"App-polish reference region evidence is incomplete: {filename}."
-    names = {str(region.get("surface_name") or "") for region in regions}
-    if len(names) != count or not set(required) <= names:
-        return set(), f"App-polish reference region names are inconsistent: {filename}."
-
-    minimum, maximum = 1.0, 0.0
+    regions = frame["reference_regions"]
     for region in regions:
         ok, reason = _validate_reference_region(filename, region)
         if not ok:
             return set(), reason
-        minimum = min(minimum, float(region["edge_recall"]))
-        maximum = max(maximum, float(region["changed_pixel_ratio"]))
-    if round(minimum, 6) != round(expected_minimum, 6) or round(maximum, 6) != round(
-        expected_maximum, 6
-    ):
-        return (
-            set(),
-            f"App-polish reference region summary is inconsistent: {filename}.",
-        )
+    names = {region["surface_name"] for region in regions}
+    if len(names) != len(regions) or not names.issuperset(frame["required_regions"]):
+        return set(), f"App-polish reference region names are inconsistent: {filename}."
+    if frame["minimum_reference_edge_recall"] < 0.42:
+        return set(), f"App-polish reference render contract failed: {filename}."
     return names, ""
 
 
@@ -310,9 +279,9 @@ def _validate_history_surface(
         return False, reason
     _, expected_running = TRAINING_HISTORY_SCENARIOS[filename]
     horizontal_scroll = contract.get("horizontal_scroll_maximum")
-    if (
-        _button_visual_signature(contract.get("start_visual")) is None
-        or _button_visual_signature(contract.get("stop_visual")) is None
+    if not all(
+        _valid_button_visual(contract.get(key))
+        for key in ("start_visual", "stop_visual")
     ):
         return False, f"Training History button evidence is incomplete: {filename}."
     required_chrome = {
@@ -437,59 +406,38 @@ def _validate_training_history_visual_pair(
     many = manifest_mapping(contracts.get("training-history-many-rows.png"))
     if not few or not many:
         return True, ""
-    few_start = _button_visual_signature(few.get("start_visual"))
-    many_start = _button_visual_signature(many.get("start_visual"))
-    few_stop = _button_visual_signature(few.get("stop_visual"))
-    many_stop = _button_visual_signature(many.get("stop_visual"))
-    signatures = [
-        signature
-        for signature in (few_start, many_start, few_stop, many_stop)
-        if signature is not None
-    ]
-    if len(signatures) != 4:
-        return False, "Training History button visual evidence is incomplete."
-    few_start, many_start, few_stop, many_stop = signatures
-    if _rgb_distance(few_start, many_start) < 35.0:
-        return False, "Training History disabled Start is not visually distinct."
-    if _rgb_distance(few_stop, many_stop) < 35.0:
-        return False, "Training History disabled Stop is not visually distinct."
-    if many_start["color_span"] >= few_start["color_span"] - 8.0:
+    # Each individual surface has already checked both signatures against its RGB.
+    for button in ("Start", "Stop"):
+        key = f"{button.lower()}_visual"
+        if math.dist(few[key]["mean_rgb"], many[key]["mean_rgb"]) < 35.0:
+            return (
+                False,
+                f"Training History disabled {button} is not visually distinct.",
+            )
+    if many["start_visual"]["color_span"] >= few["start_visual"]["color_span"] - 8.0:
         return False, "Training History disabled Start still reads as primary."
     return True, ""
 
 
-def _button_visual_signature(value: object) -> dict[str, float] | None:
-    signature = manifest_mapping(value)
-    rgb = signature.get("mean_rgb")
-    if (
-        not isinstance(rgb, list)
-        or len(rgb) != 3
-        or not all(isinstance(channel, (int, float)) for channel in rgb)
-    ):
-        return None
-    try:
-        parsed = {
-            "red": float(rgb[0]),
-            "green": float(rgb[1]),
-            "blue": float(rgb[2]),
-            "luminance": float(signature["luminance"]),
-            "color_span": float(signature["color_span"]),
-        }
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return None
-    return parsed if all(0.0 <= value <= 255.0 for value in parsed.values()) else None
+def button_visual(mean_rgb: list[float]) -> dict[str, object]:
+    """Derive brightness and color range from the stored channel means."""
+    red, green, blue = mean_rgb
+    return {
+        "mean_rgb": mean_rgb,
+        "luminance": round(red * 0.2126 + green * 0.7152 + blue * 0.0722, 3),
+        "color_span": round(max(mean_rgb) - min(mean_rgb), 3),
+    }
 
 
-def _rgb_distance(
-    first: Mapping[str, float],
-    second: Mapping[str, float],
-) -> float:
+def _valid_button_visual(value: object) -> bool:
+    rgb = manifest_mapping(value).get("mean_rgb")
     return (
-        sum(
-            (first[channel] - second[channel]) ** 2
-            for channel in ("red", "green", "blue")
+        isinstance(rgb, list)
+        and len(rgb) == 3
+        and all(
+            type(channel) in (int, float) and 0 <= channel <= 255 for channel in rgb
         )
-        ** 0.5
+        and same_json(value, button_visual(rgb))
     )
 
 
@@ -497,45 +445,41 @@ def _validate_reference_region(
     filename: str,
     region: Mapping[str, Any],
 ) -> tuple[bool, str]:
-    name = str(region.get("surface_name") or "")
+    name = region.get("surface_name")
     bounds = region.get("bounds")
     if (
-        not name
+        not isinstance(name, str)
+        or not name
         or not isinstance(bounds, list)
         or len(bounds) != 4
-        or not all(isinstance(value, int) for value in bounds)
+        or not all(type(value) is int for value in bounds)
         or bounds[0] >= bounds[2]
         or bounds[1] >= bounds[3]
     ):
         return False, f"App-polish reference region geometry is invalid: {filename}."
-    try:
-        edge_recall = float(region["edge_recall"])
-        changed_ratio = float(region["changed_pixel_ratio"])
-        missing_tile_ratio = float(region["missing_detail_tile_ratio"])
-        minimum_edge_recall = float(region["minimum_required_edge_recall"])
-        maximum_changed_ratio = float(region["maximum_allowed_changed_pixel_ratio"])
-        maximum_missing_tile_ratio = float(
-            region["maximum_allowed_missing_detail_tile_ratio"]
-        )
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return False, f"App-polish reference region metrics are invalid: {filename}."
+    # Each stored measurement and its declared limit must be ordered fractions.
+    failed = f"App-polish reference region failed: {filename} ({name})."
+    for low, high in (
+        ("minimum_required_edge_recall", "edge_recall"),
+        ("changed_pixel_ratio", "maximum_allowed_changed_pixel_ratio"),
+        ("missing_detail_tile_ratio", "maximum_allowed_missing_detail_tile_ratio"),
+    ):
+        lower, upper = region.get(low), region.get(high)
+        if type(lower) not in (int, float) or type(upper) not in (int, float):
+            return (
+                False,
+                f"App-polish reference region metrics are invalid: {filename}.",
+            )
+        if not 0.0 <= lower <= upper <= 1.0:
+            return False, failed
     minimum_edge_pixels = _positive_int(region.get("minimum_reference_edge_pixels"))
     if (
         minimum_edge_pixels < 4
         or _positive_int(region.get("reference_edge_pixels")) < minimum_edge_pixels
         or _positive_int(region.get("detail_tile_count")) < 1
-        or not 0.0 <= minimum_edge_recall <= edge_recall <= 1.0
-        or not 0.0 <= changed_ratio <= maximum_changed_ratio <= 1.0
-        or not 0.0 <= missing_tile_ratio <= maximum_missing_tile_ratio <= 1.0
     ):
-        return False, f"App-polish reference region failed: {filename} ({name})."
+        return False, failed
     return True, ""
-
-
-def _mapping_list(value: object) -> list[dict[str, Any]]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-        return []
-    return [dict(item) for item in value if isinstance(item, Mapping)]
 
 
 def _positive_int(value: object) -> int:

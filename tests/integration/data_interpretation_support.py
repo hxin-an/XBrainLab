@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -16,19 +18,19 @@ from XBrainLab.backend.application import (
     PreprocessCommand,
     PreprocessOperation,
     PreviewInterpretationCommand,
+    QueryStateCommand,
+    ReloadInterpretationRecipeCommand,
     SaveDatasetSplitCommand,
+    SaveInterpretationRecipeCommand,
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.results import CommandResult
 
-GRAZ_2A_CLASS_MAP = {
-    "769": "left hand",
-    "770": "right hand",
-    "771": "feet",
-    "772": "tongue",
-}
+_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "data"
+GRAZ_RECORDING = _FIXTURES / "A01T.gdf"
+GRAZ_LABELS = _FIXTURES / "label" / "A01T.mat"
 
 
 def execute_ok(
@@ -87,16 +89,97 @@ def apply_reviewed(service: ApplicationService) -> CommandResult:
     )
 
 
-def embedded_left_right_choices() -> dict[str, Any]:
-    """Select the two motor imagery events recorded in the FIF annotations."""
+def assert_apply_rejected(service: ApplicationService) -> CommandResult:
+    """A rejected first import must leave both recordings and public views empty."""
+    applied = service.execute(ApplyInterpretationCommand(confirmed=True))
+    assert applied.ok is False, applied.message
+    assert not applied.changed_state.raw_changed
+    assert not applied.changed_state.preprocessed_changed
+    assert applied.state.raw.count == 0
+    assert service.study.loaded_data_list == []
+    assert service.study.preprocessed_data_list == []
+    summary = execute_ok(service, QueryStateCommand(query="data_summary"))
+    assert summary.diagnostics["count"] == 0
+    return applied
+
+
+def check_bids_recipe_roundtrip(
+    root: Path,
+    choices: dict[str, Any],
+    recipe: Path,
+    check: Callable[[ApplicationService, CommandResult], None],
+) -> CommandResult:
+    """Check the same observations on a real import and a fresh recipe replay."""
+
+    def apply_and_check(service):
+        validated = execute_ok(service, ValidateInterpretationCommand())
+        assert not validated.state.interpretation.blocked_reasons
+        applied = execute_ok(service, ApplyInterpretationCommand(confirmed=True))
+        check(service, applied)
+
+    with closing(ApplicationService()) as writer:
+        preview = preview_bids(writer, root, choices)
+        apply_and_check(writer)
+        execute_ok(writer, SaveInterpretationRecipeCommand(str(recipe)))
+    with closing(ApplicationService()) as replay:
+        execute_ok(replay, ReloadInterpretationRecipeCommand(str(recipe)))
+        apply_and_check(replay)
+    return preview
+
+
+def embedded_event_choices(classes: dict[str, str]) -> dict[str, Any]:
     return {
         "label_carrier": "embedded_events",
-        "class_map": {"left": "left", "right": "right"},
+        "class_map": dict(classes),
         "internal_event_selection": {
-            "label_event_codes": ["left", "right"],
-            "class_map": {"left": "left", "right": "right"},
+            "label_event_codes": list(classes),
+            "class_map": dict(classes),
         },
     }
+
+
+def embedded_left_right_choices() -> dict[str, Any]:
+    return embedded_event_choices({"left": "left", "right": "right"})
+
+
+def recording_commands(paths: list[str], **choices: Any):
+    """Scan the first file and review the exact selection supplied by the test."""
+    return (
+        ScanSourceCommand(source_path=paths[0], source_hint="file"),
+        PreviewInterpretationCommand(choices={"selected_eeg_files": paths, **choices}),
+        ValidateInterpretationCommand(),
+        ApplyInterpretationCommand(confirmed=True),
+    )
+
+
+def import_graz_mat(
+    service: ApplicationService,
+    *,
+    source_hint: str,
+    target_event_codes: list[str],
+    **placement: str,
+) -> None:
+    """Apply the A01T class labels at the scenario's chosen EEG events."""
+    path, label = str(GRAZ_RECORDING), str(GRAZ_LABELS)
+    classes = {"1": "left hand", "2": "right hand", "3": "feet", "4": "tongue"}
+    carrier = {
+        "label_field": "classlabel",
+        "placement_method": "eeg_event",
+        "target_event_codes": target_event_codes,
+        "value_decisions": class_value_decisions(classes),
+        **placement,
+    }
+    execute_ok(
+        service,
+        ScanSourceCommand(path, source_hint=source_hint, label_sources=[label]),
+        PreviewInterpretationCommand(
+            choices={
+                "selected_eeg_files": [path],
+                "label_carrier_choices": {label: carrier},
+            }
+        ),
+    )
+    apply_reviewed(service)
 
 
 def import_recording_through_interpretation(
@@ -106,25 +189,14 @@ def import_recording_through_interpretation(
     class_map: dict[str, str] | None = None,
 ) -> CommandResult:
     """Import one real recording through the supported application workflow."""
-    source_path = str(Path(path).resolve())
-    choices: dict[str, Any] = {"selected_eeg_files": [source_path]}
-    if class_map:
-        choices.update(
-            {
-                "label_carrier": "embedded_events",
-                "class_map": dict(class_map),
-            }
-        )
-    else:
-        choices["skip_labels"] = True
-
-    commands = (
-        ScanSourceCommand(source_path=source_path, source_hint="file"),
-        PreviewInterpretationCommand(choices=choices),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
+    choices = (
+        {"label_carrier": "embedded_events", "class_map": dict(class_map)}
+        if class_map
+        else {"skip_labels": True}
     )
-    return execute_ok(service, *commands)
+    return execute_ok(
+        service, *recording_commands([str(Path(path).resolve())], **choices)
+    )
 
 
 def write_brainvision_header(eeg: Path) -> None:
@@ -277,14 +349,7 @@ def mne_bids_choices() -> dict[str, Any]:
 
 def embedded_fif_commands(path: Path):
     """Import the selected motor imagery annotations through all four commands."""
-    return (
-        ScanSourceCommand(source_path=str(path), source_hint="file"),
-        PreviewInterpretationCommand(
-            choices={"selected_eeg_files": [str(path)], **embedded_left_right_choices()}
-        ),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
-    )
+    return recording_commands([str(path)], **embedded_left_right_choices())
 
 
 def interval_choices(

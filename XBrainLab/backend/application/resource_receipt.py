@@ -7,13 +7,10 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from threading import RLock
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from .resource_preflight import ResourceConfirmationChallenge
+from .resource_preflight import ResourceConfirmationChallenge, ResourcePreflightResult
 from .serialization import canonical_fingerprint_value, fingerprint_value
-
-if TYPE_CHECKING:
-    from .resource_guard import ResourcePreflightResult
 
 DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS = 120.0
 DEFAULT_RESOURCE_RECEIPT_LIMIT = 8
@@ -34,6 +31,7 @@ _PREFLIGHT_FINGERPRINT_VOLATILE_KEYS = frozenset(
         "free_bytes",
         "message",
         "preflight_fingerprint",
+        "required_to_available_ratio",
         "reserved_bytes",
         "scope_fingerprint",
         "suggestions",
@@ -47,10 +45,9 @@ _PREFLIGHT_FINGERPRINT_VOLATILE_KEYS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class _Receipt:
-    """Stored challenge and its backend-only preflight payload."""
+    """Store the challenge and its original clock, never stale memory readings."""
 
     challenge: ResourceConfirmationChallenge
-    payload: ResourcePreflightResult
     created_at: float
 
 
@@ -83,9 +80,7 @@ class PreflightReceiptAuthority:
         self._records: dict[str, _Receipt] = {}
         self._lock = RLock()
 
-    def _issue_locked(
-        self, preflight: ResourcePreflightResult, scope: dict[str, Any]
-    ) -> _Receipt:
+    def _issue_locked(self, scope: dict[str, Any]) -> _Receipt:
         self._discard_expired_locked()
         challenge_id = _text(self._challenge_id_factory())
         if challenge_id in self._records:
@@ -97,7 +92,7 @@ class PreflightReceiptAuthority:
             **scope,
         )
         # Only evict a pending confirmation after its replacement has validated.
-        record = _Receipt(challenge, preflight, self._clock())
+        record = _Receipt(challenge, self._clock())
         if len(self._records) >= self.max_receipts:
             oldest = min(self._records.values(), key=lambda item: item.created_at)
             del self._records[oldest.challenge.challenge_id]
@@ -187,15 +182,29 @@ class PreflightReceiptAuthority:
                     default=None,
                 )
             if receipt is None:
-                receipt = self._issue_locked(preflight, scope)
+                receipt = self._issue_locked(scope)
             raise ResourceConfirmationRequiredError(
-                receipt.payload, challenge=receipt.challenge
+                preflight, challenge=receipt.challenge
             )
 
 
 def fingerprint_resource_preflight(value: Any) -> str:
     """Return a stable fingerprint excluding live memory and receipt fields."""
-    if hasattr(value, "to_diagnostics") and callable(value.to_diagnostics):
+    if isinstance(value, ResourcePreflightResult):
+        from .resource_guard import memory_warning_scope  # noqa: PLC0415
+
+        # Keep the original per-resource risks and thresholds. The aggregate
+        # level alone cannot distinguish a RAM warning from a VRAM warning.
+        value = {
+            "risk_level": value.risk_level.value,
+            "issues": value.issues,
+            "warnings": [
+                memory_warning_scope(w, value.diagnostics) for w in value.warnings
+            ],
+            "unknowns": value.unknowns,
+            "diagnostics": value.diagnostics,
+        }
+    elif hasattr(value, "to_diagnostics") and callable(value.to_diagnostics):
         value = value.to_diagnostics()
     return fingerprint_resource_scope(_stable_preflight_value(value))
 

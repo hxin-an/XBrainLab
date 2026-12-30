@@ -13,6 +13,7 @@ from XBrainLab.backend.study import Study
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.qt_settings import application_settings
 from XBrainLab.ui.window_placement import (
+    ScreenGeometry,
     frame_extents_for,
     usable_window_position_bounds,
 )
@@ -37,7 +38,7 @@ def _make_normal_lightweight_window(qtbot):
 def _healthy_user_geometry(window: MainWindow) -> QRect:
     geometry = window.window_geometry
     policy = geometry.policy
-    available = geometry.available_screen_geometry()
+    available = geometry.screen_geometry().available
     width = min(
         max(policy.minimum_size.width(), available.width() // 2),
         available.width() - (policy.edge_margin * 2),
@@ -60,7 +61,7 @@ def _healthy_user_geometry(window: MainWindow) -> QRect:
 
 def _default_centered_geometry(window: MainWindow) -> QRect:
     geometry = window.window_geometry
-    available = geometry.available_screen_geometry()
+    available = geometry.screen_geometry().available
     size = geometry.default_window_size()
     width = min(size.width(), available.width())
     height = min(size.height(), available.height())
@@ -110,7 +111,7 @@ def test_first_launch_window_is_on_available_screen(qtbot):
     window = _make_lightweight_window(qtbot)
 
     owner = window.window_geometry
-    available = owner.available_screen_geometry()
+    available = owner.screen_geometry().available
     geometry = window.geometry()
     _min_x, _max_x, min_y, _max_y = usable_window_position_bounds(
         available,
@@ -119,7 +120,7 @@ def test_first_launch_window_is_on_available_screen(qtbot):
         edge_margin=owner.policy.edge_margin,
         top_drag_margin=owner.policy.top_drag_margin,
         bottom_margin=owner.policy.bottom_margin,
-        screen_geometry=owner.full_screen_geometry(),
+        screen_geometry=owner.screen_geometry().full,
         frame_extents=frame_extents_for(geometry, window.frameGeometry()),
     )
 
@@ -137,7 +138,7 @@ def test_first_launch_window_is_on_available_screen(qtbot):
 def test_saved_top_edge_window_geometry_is_reset_and_recentered(qtbot, anchor):
     seed = _make_normal_lightweight_window(qtbot)
     policy = seed.window_geometry.policy
-    available = seed.window_geometry.available_screen_geometry()
+    available = seed.window_geometry.screen_geometry().available
     width = policy.minimum_size.width()
     if anchor == "left":
         x = available.left()
@@ -170,7 +171,7 @@ def test_frame_geometry_above_available_top_is_unusable(qtbot):
     window = _make_normal_lightweight_window(qtbot)
     window.setGeometry(_healthy_user_geometry(window))
 
-    available = window.window_geometry.available_screen_geometry()
+    available = window.window_geometry.screen_geometry().available
     current = window.geometry()
     bad_frame = QRect(
         current.left(),
@@ -193,7 +194,7 @@ def test_saved_offscreen_window_geometry_is_reset_and_recentered(qtbot):
     settings.setValue("main_window/geometry", saved_geometry)
     window = _make_lightweight_window(qtbot)
 
-    available = window.window_geometry.available_screen_geometry()
+    available = window.window_geometry.screen_geometry().available
     geometry = window.geometry()
 
     assert geometry == _default_centered_geometry(window)
@@ -239,13 +240,10 @@ def test_close_persists_collapsed_geometry_when_assistant_is_visible(qtbot):
     window._bind_assistant_dock_presentation()
     dock.hide()
     workspace = QRect(0, 0, 1920, 1080)
-    with (
-        patch.object(
-            window.window_geometry, "available_screen_geometry", return_value=workspace
-        ),
-        patch.object(
-            window.window_geometry, "full_screen_geometry", return_value=workspace
-        ),
+    with patch.object(
+        window.window_geometry,
+        "screen_geometry",
+        return_value=ScreenGeometry(workspace, workspace),
     ):
         window.setGeometry(QRect(120, 120, 860, 700))
         window.show()
@@ -261,7 +259,7 @@ def test_close_persists_collapsed_geometry_when_assistant_is_visible(qtbot):
 
 def _place_at_screen_origin(window):
     geometry = window.window_geometry
-    available = geometry.available_screen_geometry()
+    available = geometry.screen_geometry().available
     window.setGeometry(QRect(available.topLeft(), geometry.policy.minimum_size))
 
 
@@ -285,7 +283,7 @@ def test_main_window_can_resize_maximize_and_restore(qtbot):
     window.showNormal()
     qtbot.wait(50)
     policy = window.window_geometry.policy
-    available = window.window_geometry.available_screen_geometry()
+    available = window.window_geometry.screen_geometry().available
     target_width = max(
         window.minimumWidth(),
         min(960, available.width() - (policy.edge_margin * 2)),

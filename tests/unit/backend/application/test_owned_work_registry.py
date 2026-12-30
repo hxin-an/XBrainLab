@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
@@ -10,10 +11,14 @@ import pytest
 
 from tests.unit.backend.application.application_test_support import (
     THREAD_WATCHDOG_SECONDS,
+    _configured_training_service,
     _mark_training_completed,
     _paused_command,
     _saliency_recompute_service,
+    _SlowCancellationPlan,
+    _use_trainer_for_plan_generation,
     _validated_candidate,
+    while_command_locked,
 )
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
@@ -39,13 +44,12 @@ from XBrainLab.backend.application.owned_work import (
     owned_work_checkpoint,
     owned_work_commit_boundary,
 )
-from XBrainLab.backend.application.results import ChangedState, CommandResult, ErrorType
+from XBrainLab.backend.application.results import ChangedState, ErrorType
 from XBrainLab.backend.application.service import ApplicationService
 from XBrainLab.backend.saliency import attribution
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyPhase,
-    PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,
@@ -195,6 +199,17 @@ def test_import_rejects_cancellation_when_replacement_starts(
     operation = service.begin_owned_operation(command)
     assert operation.kind is OwnedWorkKind.IMPORT_APPLY
     assert operation.cancellable is True
+    from XBrainLab.backend.application import results
+
+    copy_fields = results.copy_json_diagnostic_fields
+    import_copies = []
+
+    def count_imports(fields):
+        if "applied_interpretation" in fields:
+            import_copies.append(fields)
+        return copy_fields(fields)
+
+    monkeypatch.setattr(results, "copy_json_diagnostic_fields", count_imports)
     publish_recordings = service.dataset.commit_prepared_import
     cancellations = []
 
@@ -209,6 +224,12 @@ def test_import_rejects_cancellation_when_replacement_starts(
 
     assert cancellations == [False]
     assert result.ok
+    assert result.diagnostics["operation_phase"] == "completed"
+    assert len(import_copies) == 1
+    assert (
+        result.diagnostics["applied_interpretation"]
+        is not import_copies[0]["applied_interpretation"]
+    )
     assert (
         service.get_owned_operation(operation.operation_id).phase
         is OwnedWorkPhase.COMPLETED
@@ -324,26 +345,24 @@ def test_complete_terminalizes_late_cancel_request_as_cancelled() -> None:
 
 
 def test_owned_read_result_is_suppressed_when_cancel_wins_before_completion(
-    monkeypatch,
+    monkeypatch, tmp_path, request
 ) -> None:
-    service = ApplicationService(Study())
+    service, trainer, *_ = _saliency_recompute_service(tmp_path)
+    request.addfinalizer(service.close)
+    _mark_training_completed(trainer)
+    assert service.get_state().evaluation.finished_runs
     command = EvaluateCommand()
     operation = service.begin_owned_operation(command)
     handler_finished = Event()
     release_completion = Event()
-    computed = CommandResult.success_result(
-        command_name="evaluate",
-        message="Evaluation ready.",
-        state=service.get_state(),
-        changed_state=ChangedState(),
-    )
+    complete = service.owned_work.complete
 
-    def _execute_read(_command, **_kwargs):
+    def pause_completion(operation_id):
         handler_finished.set()
         assert release_completion.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return computed
+        return complete(operation_id)
 
-    monkeypatch.setattr(service, "_execute_command", _execute_read)
+    monkeypatch.setattr(service.owned_work, "complete", pause_completion)
     with _paused_command(
         service,
         command,
@@ -467,6 +486,22 @@ def test_terminal_receipt_history_is_bounded_without_pruning_active_work() -> No
         registry.snapshot(completed_ids[0])
     assert registry.snapshot(completed_ids[-1]).phase is OwnedWorkPhase.COMPLETED
     assert registry.snapshot(active.operation_id).phase is OwnedWorkPhase.PENDING
+    assert registry.first_active(OwnedWorkKind.TRAINING) == active
+    assert registry.wait_for_idle(0, excluding_operation_id=active.operation_id)
+
+    # A late completion stays addressable until the next terminal operation.
+    receipt = registry.complete(active.operation_id)
+    assert registry.snapshot(active.operation_id) == receipt
+    assert registry.active_snapshots() == ()
+    assert not registry.cancel(active.operation_id)
+    with pytest.raises(KeyError):
+        registry.snapshot(completed_ids[-256])
+    registry.complete(
+        registry.begin(OwnedWorkKind.COMMAND, cancellable=False).operation_id
+    )
+    with pytest.raises(KeyError):
+        registry.snapshot(active.operation_id)
+    assert registry.snapshot(completed_ids[-255]).phase is OwnedWorkPhase.COMPLETED
 
 
 def test_application_operation_cancel_does_not_wait_for_command_lock() -> None:
@@ -509,6 +544,48 @@ def test_application_operation_cancel_does_not_wait_for_command_lock() -> None:
     )
 
 
+@pytest.mark.parametrize("timeout", [0.0, 0.01])
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "registry",
+        "monitor",
+        "montage",
+        "preview",
+        "handoff",
+        "publication",
+        "delivery",
+        "saliency",
+    ],
+)
+def test_background_wait_counts_lock_contention(boundary, timeout):
+    service = ApplicationService(Study())
+    lock = {
+        "registry": service.owned_work._condition,
+        "monitor": service.training_operation_monitor._lock,
+        "montage": service.bids_montage_preparation._idle,
+        "preview": service.training_resource_preview._idle,
+        "handoff": service.training._terminal_handoff_lock,
+        "publication": service._command_lock,
+        "delivery": service.training_publications._condition,
+        "saliency": service.study.training_manager._training_pipeline_lock,
+    }[boundary]
+    wait = service.wait_for_background_tasks
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with lock:
+                pending = worker.submit(wait, timeout=timeout)
+                assert pending.result(timeout=1) is False
+                if boundary in {"saliency", "handoff"}:
+                    restart = worker.submit(
+                        service.training.wait_until_restart_safe, timeout=timeout
+                    )
+                    assert restart.result(timeout=1) is False
+            assert wait(timeout=1)
+    finally:
+        service.close()
+
+
 def test_application_background_idle_includes_owned_command_work() -> None:
     service = ApplicationService(Study())
     operation = service.begin_owned_operation(
@@ -531,31 +608,31 @@ def test_application_background_idle_includes_owned_command_work() -> None:
     ],
 )
 def test_application_rejects_invalid_operation_before_handler(
-    monkeypatch, wrong_command, reason
+    monkeypatch, wrong_command, reason, tmp_path, request
 ):
-    service = ApplicationService(Study())
-    command = ReviewInterpretationCommand(source_path="/unused", source_hint="bids")
+    service = ApplicationService()
+    request.addfinalizer(service.close)
+    path = tmp_path / "subject01_run1_raw.fif"
+    command = ReviewInterpretationCommand(
+        source_path=str(path), choices={"skip_labels": True}
+    )
     operation_id = (
         "unknown-operation"
         if reason == "unknown_operation"
         else service.begin_owned_operation(command).operation_id
     )
-    handler = Mock(
-        return_value=CommandResult.success_result(
-            command_name="review_interpretation",
-            message="Review ready.",
-            state=service.get_state(),
-            changed_state=ChangedState(interpretation_changed=True),
-        )
-    )
-    monkeypatch.setattr(service, "_execute_command", handler)
     if reason == "terminal_replay":
-        assert service.execute(command, operation_id=operation_id).ok
-        handler.assert_called_once()
-        assert handler.call_args.args[0] == command
-        handler.reset_mock()
+        _write_reviewed_epoch_fixture(path)
+        first = service.execute(command, operation_id=operation_id)
+        assert first.ok, first.message
+        assert first.command_name == command.name.value
+        assert first.state.interpretation.latest_candidate_id
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid operation reached command execution")
+
+    monkeypatch.setattr(service, "_execute_command", unexpected)
     result = service.execute(wrong_command or command, operation_id=operation_id)
-    handler.assert_not_called()
     assert result.failed
     assert result.error_type is ErrorType.PRECONDITION
     assert result.diagnostics["operation_claim_reason"] == reason
@@ -567,30 +644,15 @@ def test_application_rejects_invalid_operation_before_handler(
 
 def test_stop_training_control_does_not_wait_for_command_lock() -> None:
     service = ApplicationService(Study())
-    lock_held = Event()
-    release_lock = Event()
-
-    def hold_command_lock() -> None:
-        with service._command_lock:
-            lock_held.set()
-            assert release_lock.wait(timeout=2.0)
-
-    holder = Thread(target=hold_command_lock)
-    holder.start()
-    assert lock_held.wait(timeout=1.0)
-    try:
-        started_at = monotonic()
-        result = service.execute(StopTrainingCommand(wait_timeout=0.0))
-        elapsed = monotonic() - started_at
-    finally:
-        release_lock.set()
-        holder.join(timeout=2.0)
-
-    assert not holder.is_alive()
+    result = while_command_locked(
+        service,
+        lambda: service.execute(StopTrainingCommand(wait_timeout=0.0)),
+        timeout=0.1,
+    )
     assert result.ok
     assert result.diagnostics["stopped"] is False
     assert result.diagnostics["control_path"] == "lock_independent"
-    assert elapsed < 0.1
+    service.close()
 
 
 def test_shutdown_fence_cancels_active_owned_work() -> None:
@@ -605,30 +667,19 @@ def test_shutdown_fence_cancels_active_owned_work() -> None:
 
 
 @pytest.fixture
-def scheduled_saliency(monkeypatch):
-    service = ApplicationService(Study())
+def scheduled_saliency(tmp_path, request):
+    service, trainer, *_ = _saliency_recompute_service(tmp_path)
+    request.addfinalizer(service.close)
+    _mark_training_completed(trainer)
     command = SaliencyCommand(method="Gradient", params={"profile": "recommended"})
-    operation = service.begin_owned_operation(command)
-    result = CommandResult.success_result(
-        command_name="saliency",
-        message="Saliency scheduled.",
-        state=service.get_state(),
-        changed_state=ChangedState(),
-        diagnostics={
-            "action": "schedule",
-            "post_training_saliency_schedule": {
-                "status": {"generation": 9},
-            },
-        },
-    )
-    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
-    return service, command, operation
+    return service, command, service.begin_owned_operation(command)
 
 
 def test_shutdown_fence_terminalizes_owned_saliency_without_delivery_ack(
     monkeypatch,
+    tmp_path,
 ) -> None:
-    service, trainer, _holder, record, previous = _saliency_recompute_service()
+    service, trainer, _holder, record, previous = _saliency_recompute_service(tmp_path)
     _mark_training_completed(trainer)
     command = SaliencyCommand(method="Gradient", params={"profile": "recommended"})
     operation = service.begin_owned_operation(command)
@@ -674,94 +725,82 @@ def test_interactive_training_operation_stays_active_until_exact_run_completes(
     monkeypatch,
     restart,
 ) -> None:
-    service = ApplicationService(Study())
-    command = TrainCommand(confirmed=True, interactive=True)
+    service = _configured_training_service()
+    plan = _SlowCancellationPlan()
+    trainer = Trainer([plan])
+    _use_trainer_for_plan_generation(service, trainer)
+    command = TrainCommand(
+        confirmed=True, interactive=True, resource_preflight_confirmed=True
+    )
     operation = service.begin_owned_operation(command)
-    release_training = Event()
-    trainer = Trainer([])
-    service.study.training_manager.trainer = trainer
-    run = TrainingRunIdentity(
-        trainer_id=trainer.get_state_snapshot_identity(), run_id=1
-    )
-    state = service.get_state()
-    admitted = TrainingTerminalOutcome(TrainingOutcomeState.RUNNING, run)
-    completed_outcome = TrainingTerminalOutcome(
-        state=TrainingOutcomeState.COMPLETED,
-        run=replace(run, run_id=2) if restart else run,
-    )
-    result = CommandResult.success_result(
-        command_name="train",
-        message="Training started.",
-        state=replace(
-            state, training=replace(state.training, terminal_outcome=admitted)
-        ),
-        changed_state=ChangedState(training_changed=True),
-        diagnostics={
-            "training_trainer_identity": run.trainer_id,
-            "training_handoff_generation": 4,
-        },
-    )
-    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
-
+    monitor = service.training_operation_monitor
     waiting_for = []
+    self_wait = []
+    release_training = Event()
+    release_monitor = Event()
+    terminal_published = Event()
+    wait = service.training_runtime.wait_for_training_completion
+    complete = service.owned_work.complete
 
     def wait_for_run(*, expected_run, timeout):
         waiting_for.append(expected_run)
-        return release_training.wait(timeout=2.0)
+        self_wait.append(monitor.wait_until_idle(timeout=1))
+        finished = wait(expected_run=expected_run, timeout=timeout)
+        # Allow an actual restart between worker exit and terminal identity check.
+        assert release_training.wait(THREAD_WATCHDOG_SECONDS)
+        return finished
+
+    def block_after_complete(operation_id):
+        completed = complete(operation_id)
+        terminal_published.set()
+        assert release_monitor.wait(THREAD_WATCHDOG_SECONDS)
+        return completed
 
     monkeypatch.setattr(
         service.training_runtime, "wait_for_training_completion", wait_for_run
     )
-    terminal_published = Event()
-    release_monitor = Event()
-    complete = service.owned_work.complete
-
-    def block_after_complete(operation_id: str):
-        completed = complete(operation_id)
-        terminal_published.set()
-        assert release_monitor.wait(timeout=THREAD_WATCHDOG_SECONDS)
-        return completed
-
     monkeypatch.setattr(service.owned_work, "complete", block_after_complete)
-
-    observed = service.execute(command, operation_id=operation.operation_id)
-
-    assert observed.ok
-    assert (
-        service.get_owned_operation(operation.operation_id).phase
-        is OwnedWorkPhase.RUNNING
-    )
-    assert service.wait_for_background_tasks(timeout=0.0) is False
-    trainer.run()
-    if restart:
-        trainer.run()
-    assert service.training_runtime.terminal_outcome() == completed_outcome
-    release_training.set()
-    if restart:
-        release_monitor.set()
-        assert service.training_operation_monitor.wait_until_idle(timeout=2)
+    try:
+        observed = service.execute(command, operation_id=operation.operation_id)
+        assert observed.ok, observed.message
+        assert plan.started.wait(THREAD_WATCHDOG_SECONDS)
+        run = observed.state.training.terminal_outcome.run
+        assert run == TrainingRunIdentity(
+            trainer_id=trainer.get_state_snapshot_identity(), run_id=1
+        )
         assert (
             service.get_owned_operation(operation.operation_id).phase
-            is OwnedWorkPhase.FAILED
+            is OwnedWorkPhase.RUNNING
+        )
+        assert not service.wait_for_background_tasks(timeout=0)
+        plan.release.set()
+        assert trainer.wait_for_completion(timeout=THREAD_WATCHDOG_SECONDS)
+        if restart:
+            trainer.run()
+        assert service.training_runtime.terminal_outcome() == TrainingTerminalOutcome(
+            state=TrainingOutcomeState.COMPLETED,
+            run=replace(run, run_id=2) if restart else run,
+        )
+        release_training.set()
+        if not restart:
+            assert terminal_published.wait(THREAD_WATCHDOG_SECONDS)
+            assert not service.wait_for_background_tasks(timeout=0)
+        release_monitor.set()
+        assert monitor.wait_until_idle(timeout=THREAD_WATCHDOG_SECONDS)
+        terminal = service.get_owned_operation(operation.operation_id)
+        assert terminal.phase is (
+            OwnedWorkPhase.FAILED if restart else OwnedWorkPhase.COMPLETED
         )
         assert waiting_for == [run]
-        return
-    assert terminal_published.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert (
-        service.get_owned_operation(operation.operation_id).phase
-        is OwnedWorkPhase.COMPLETED
-    )
-    assert service.wait_for_background_tasks(timeout=0.0) is False
-    release_monitor.set()
-    assert service.training_operation_monitor.wait_until_idle(timeout=1.0)
-    assert waiting_for == [run]
+        assert self_wait == [False]
+    finally:
+        plan.release.set()
+        release_training.set()
+        release_monitor.set()
+        service.close()
 
 
 def test_old_monitor_does_not_join_new_worker_on_same_trainer():
-    from tests.unit.backend.application.application_test_support import (
-        _SlowCancellationPlan,
-    )
-
     study = Study()
     service = ApplicationService(study)
     operation = service.begin_owned_operation(
@@ -800,22 +839,24 @@ def test_old_monitor_does_not_join_new_worker_on_same_trainer():
         service.close()
 
 
+@pytest.mark.parametrize("offset", [-1, 1])
 def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(
-    monkeypatch, scheduled_saliency
+    monkeypatch, scheduled_saliency, offset
 ):
     service, command, operation = scheduled_saliency
-    mismatched_status = PostTrainingSaliencyStatus(
-        generation=10,
-        phase=PostTrainingSaliencyPhase.SUCCEEDED,
-        run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
-        training_generation=4,
-        methods=("Gradient",),
-    )
-    monkeypatch.setattr(
-        service.training_runtime,
-        "saliency_status",
-        lambda: mismatched_status,
-    )
+    monitor = service.training_operation_monitor
+    start = monitor.start_saliency
+
+    def observe_other_generation(operation_id, generation):
+        # Require the final identity check, not rejection while polling the job.
+        runtime = service.training_runtime
+        assert runtime.wait_for_saliency_job(timeout=THREAD_WATCHDOG_SECONDS)
+        status = runtime.saliency_status()
+        assert status.phase is PostTrainingSaliencyPhase.SUCCEEDED, status.message
+        assert status.generation == generation > 0
+        return start(operation_id, generation + offset)
+
+    monkeypatch.setattr(monitor, "start_saliency", observe_other_generation)
     terminal_published = Event()
     release_monitor = Event()
     fail = service.owned_work.fail
@@ -828,15 +869,17 @@ def test_owned_saliency_monitor_rejects_mismatched_terminal_generation(
 
     monkeypatch.setattr(service.owned_work, "fail", block_after_failure)
 
-    observed = service.execute(command, operation_id=operation.operation_id)
+    try:
+        observed = service.execute(command, operation_id=operation.operation_id)
 
-    assert observed.ok
-    assert terminal_published.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    terminal = service.get_owned_operation(operation.operation_id)
-    assert terminal.phase is OwnedWorkPhase.FAILED
-    assert "generation" in terminal.message.lower()
-    assert service.wait_for_background_tasks(timeout=0.0) is False
-    release_monitor.set()
+        assert observed.ok
+        assert terminal_published.wait(timeout=THREAD_WATCHDOG_SECONDS)
+        terminal = service.get_owned_operation(operation.operation_id)
+        assert terminal.phase is OwnedWorkPhase.FAILED
+        assert "generation" in terminal.message.lower()
+        assert service.wait_for_background_tasks(timeout=0.0) is False
+    finally:
+        release_monitor.set()
     assert service.training_operation_monitor.wait_until_idle(timeout=1.0)
 
 
@@ -858,43 +901,3 @@ def test_owned_saliency_monitor_start_failure_terminalizes_without_monitor(
     assert terminal.phase is OwnedWorkPhase.FAILED
     assert "monitor start failed" in terminal.message
     assert service.training_operation_monitor.wait_until_idle(timeout=0.0)
-
-
-def test_owned_training_monitor_wait_rejects_its_own_thread(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An owned monitor must report busy rather than attempt to join itself."""
-    service = ApplicationService(Study())
-    command = TrainCommand(confirmed=True, interactive=True)
-    operation = service.begin_owned_operation(command)
-    result = CommandResult.success_result(
-        command_name="train",
-        message="Training started.",
-        state=service.get_state(),
-        changed_state=ChangedState(training_changed=True),
-        diagnostics={
-            "training_trainer_identity": "trainer-1",
-            "training_handoff_generation": 4,
-        },
-    )
-    monkeypatch.setattr(service, "_execute_command", lambda *_args, **_kwargs: result)
-    self_wait_complete = Event()
-    self_wait_result: dict[str, bool] = {}
-
-    def monitor(operation_id: str, _trainer_identity: str) -> None:
-        self_wait_result["idle"] = service.training_operation_monitor.wait_until_idle(
-            timeout=1.0
-        )
-        service.owned_work.complete(operation_id)
-        self_wait_complete.set()
-
-    monkeypatch.setattr(
-        service.training_operation_monitor, "_monitor_training", monitor
-    )
-
-    observed = service.execute(command, operation_id=operation.operation_id)
-
-    assert observed.ok
-    assert self_wait_complete.wait(timeout=THREAD_WATCHDOG_SECONDS)
-    assert self_wait_result == {"idle": False}
-    assert service.training_operation_monitor.wait_until_idle(timeout=1.0)

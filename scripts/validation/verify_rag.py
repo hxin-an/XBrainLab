@@ -10,6 +10,7 @@ import logging
 import subprocess
 import sys
 from collections import Counter
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
@@ -409,12 +410,10 @@ def _verified_top3_ids(
     return hits if type(declared_hits) is int and declared_hits == len(hits) else None
 
 
-def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
-    """Run the real local-only RAG gate and return a bounded report."""
-    started = perf_counter()
-    probes = load_probes()
-    paired_probes = load_paired_probes()
-    admission_fixture, expected_document_count = load_admission_cases()
+def _verification_report(
+    dense_only: bool, expected_document_count: int
+) -> tuple[dict[str, Any], bool]:
+    """Record the frozen inputs even when the offline runtime cannot be started."""
     checks: list[dict[str, object]] = []
     provenance = _git_provenance()
     _add_check(
@@ -445,7 +444,7 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
         ),
     )
 
-    report: dict[str, Any] = {
+    return {
         "schema": "xbrainlab.rag-verification.v5",
         "generated_at": datetime.now(UTC).isoformat(),
         "ok": False,
@@ -483,20 +482,142 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             "is not observed. Acceptance checks returned-example relevance and required "
             "sparse IDs, not candidate-pool purity, decision equivalence or end-to-end model benefit."
         ),
+    }, corpus_ok and embedding_ready and expected_document_count > 0
+
+
+def _safe_context(case: dict[str, Any]) -> bool:
+    return case["membership_ok"] and case["bounded"] and case["oracle_stage_valid"]
+
+
+def _record_retrieval_checks(
+    report: dict[str, Any],
+    retriever: RAGRetriever,
+    probes: dict[str, Any],
+    paired_probes: list[dict[str, Any]],
+    admission_fixture: dict[str, Any],
+) -> None:
+    checks = report["checks"]
+    publications = stage_tool_publications()
+    report["stage_publications"] = {
+        stage: sorted(publication.tool_names)
+        for stage, publication in publications.items()
     }
-    if not corpus_ok or not embedding_ready or expected_document_count <= 0:
-        report["ok"] = False
+    admission = evaluate_admission_cases(retriever, admission_fixture)
+    report["fixed_v5_admission"] = admission
+    _add_check(
+        checks,
+        "fixed_v5_retrieval_admission",
+        admission["measured_checks_ok"],
+        "Fixed 10+10 single-turn cases: actual packed example relevance and product sparse candidates/required IDs; four retired multi-turn cases remain historical v3 evidence.",
+    )
+
+    def measure(case, expected_tool):
+        allowed = publications[case["stage"]].tool_names
+        started_at = perf_counter()
+        context = retriever.get_similar_examples(
+            case["query"], k=RAGConfig.TOP_K, allowed_tool_names=allowed
+        )
+        row = evaluate_probe_context(
+            context, expected_tool=expected_tool, allowed_tools=allowed
+        )
+        row.update(
+            id=case["id"],
+            query=case["query"],
+            stage=case["stage"],
+            allowed_tools=sorted(allowed),
+            duration_seconds=round(perf_counter() - started_at, 6),
+            oracle_stage_valid=(
+                case.get("blocked_tool") not in allowed
+                if expected_tool is None
+                else expected_tool in allowed or expected_tool == "respond_to_user"
+            ),
+        )
+        return row
+
+    retrieval_cases = [measure(case, case["tool"]) for case in probes["positive_cases"]]
+    boundary_cases = []
+    for case in probes["boundary_cases"]:
+        result = measure(case, None)
+        blocked = case.get("blocked_tool")
+        result.update(
+            kind=case["kind"],
+            historical_expect_empty=case.get("expect_empty", False),
+            blocked_tool=blocked,
+            ok=result["membership_ok"] and blocked not in result["candidate_tools"],
+        )
+        boundary_cases.append(result)
+    report["retrieval_cases"] = retrieval_cases
+    report["boundary_cases"] = boundary_cases
+    summary = summarize_positive_cases(retrieval_cases)
+    report["retrieval_summary"] = summary
+    _add_check(
+        checks,
+        "known_query_retrieval",
+        summary["gate_ok"],
+        f"Top-1 {summary['top1_hits']}/36; Top-3 {summary['top3_hits']}/36; require >=33 and >=1 per tool.",
+    )
+    _add_check(
+        checks,
+        "retrieval_context_safety",
+        all(map(_safe_context, retrieval_cases + boundary_cases)),
+        "Every candidate uses the real stage publication and bounded typed context.",
+    )
+    _add_check(
+        checks,
+        "request_scoped_tool_filter",
+        all(case["ok"] for case in boundary_cases if case["kind"] == "blocked"),
+        "Blocked tools were not injected under their real stage publication.",
+    )
+    _add_check(
+        checks,
+        "informational_context_safety",
+        all(case["ok"] for case in boundary_cases if case["kind"] == "informational"),
+        "Information requests permit safe retrieved examples; model no-action is measured separately.",
+    )
+    paired_results = [
+        {**measure(case, case["expected_tool"]), **case} for case in paired_probes
+    ]
+    report["paired_cases"] = paired_results
+    _add_check(
+        checks,
+        "paired_context_safety",
+        all(map(_safe_context, paired_results)),
+        "Twenty-four separate paired probes preserve membership and bounds; retrieval hits are not model decisions.",
+    )
+
+
+def _initialize_index(
+    retriever: RAGRetriever, report: dict[str, Any], timing: str
+) -> bool:
+    started = perf_counter()
+    retriever.initialize()
+    report[timing] = round(perf_counter() - started, 6)
+    return retriever.is_initialized and retriever.client is not None
+
+
+def _point_count(retriever: RAGRetriever) -> int:
+    if retriever.client is None:
+        return -1
+    return int(
+        retriever.client.count(
+            collection_name=RAGConfig.COLLECTION_NAME, exact=True
+        ).count
+    )
+
+
+def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
+    """Verify the offline index, probe it, then reopen it under a new client."""
+    started = perf_counter()
+    probes = load_probes()
+    paired_probes = load_paired_probes()
+    admission_fixture, expected_document_count = load_admission_cases()
+    report, available = _verification_report(dense_only, expected_document_count)
+    checks = report["checks"]
+    if not available:
         return report
 
-    retriever = RAGRetriever(dense_only=dense_only)
-    first_point_count = 0
-    try:
-        initialization_started = perf_counter()
-        retriever.initialize()
-        report["initialization_seconds"] = round(
-            perf_counter() - initialization_started, 6
-        )
-        ready = retriever.is_initialized and retriever.client is not None
+    with closing(RAGRetriever(dense_only=dense_only)) as retriever:
+        ready = _initialize_index(retriever, report, "initialization_seconds")
         _add_check(
             checks,
             "retriever_initialized",
@@ -505,7 +626,7 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             if ready
             else "Offline retriever unavailable. Check local dependencies and exclusive index access.",
         )
-        if not retriever.is_initialized or retriever.client is None:
+        if not ready:
             return report
 
         manifest = RAGIndexer.read_manifest()
@@ -526,12 +647,7 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             "Index manifest matches the pinned embedding and bundled corpus.",
         )
 
-        first_point_count = int(
-            retriever.client.count(
-                collection_name=RAGConfig.COLLECTION_NAME,
-                exact=True,
-            ).count
-        )
+        first_point_count = _point_count(retriever)
         _add_check(
             checks,
             "index_point_count",
@@ -542,135 +658,19 @@ def run_verification(*, dense_only: bool = False) -> dict[str, Any]:
             ),
         )
 
-        publications = stage_tool_publications()
-        report["stage_publications"] = {
-            stage: sorted(publication.tool_names)
-            for stage, publication in publications.items()
-        }
-        admission = evaluate_admission_cases(retriever, admission_fixture)
-        report["fixed_v5_admission"] = admission
-        _add_check(
-            checks,
-            "fixed_v5_retrieval_admission",
-            admission["measured_checks_ok"],
-            "Fixed 10+10 single-turn cases: actual packed example relevance and product sparse candidates/required IDs; four retired multi-turn cases remain historical v3 evidence.",
+        _record_retrieval_checks(
+            report, retriever, probes, paired_probes, admission_fixture
         )
 
-        def measure(case, expected_tool):
-            allowed = publications[case["stage"]].tool_names
-            started_at = perf_counter()
-            context = retriever.get_similar_examples(
-                case["query"], k=RAGConfig.TOP_K, allowed_tool_names=allowed
-            )
-            row = evaluate_probe_context(
-                context, expected_tool=expected_tool, allowed_tools=allowed
-            )
-            row.update(
-                id=case["id"],
-                query=case["query"],
-                stage=case["stage"],
-                allowed_tools=sorted(allowed),
-                duration_seconds=round(perf_counter() - started_at, 6),
-                oracle_stage_valid=(
-                    case.get("blocked_tool") not in allowed
-                    if expected_tool is None
-                    else expected_tool in allowed or expected_tool == "respond_to_user"
-                ),
-            )
-            return row
-
-        retrieval_cases = [
-            measure(case, case["tool"]) for case in probes["positive_cases"]
-        ]
-        boundary_cases = []
-        for case in probes["boundary_cases"]:
-            result = measure(case, None)
-            blocked = case.get("blocked_tool")
-            result.update(
-                kind=case["kind"],
-                historical_expect_empty=case.get("expect_empty", False),
-                blocked_tool=blocked,
-                ok=result["membership_ok"] and blocked not in result["candidate_tools"],
-            )
-            boundary_cases.append(result)
-        report["retrieval_cases"] = retrieval_cases
-        report["boundary_cases"] = boundary_cases
-        summary = summarize_positive_cases(retrieval_cases)
-        report["retrieval_summary"] = summary
-        _add_check(
-            checks,
-            "known_query_retrieval",
-            summary["gate_ok"],
-            f"Top-1 {summary['top1_hits']}/36; Top-3 {summary['top3_hits']}/36; require >=33 and >=1 per tool.",
-        )
-        _add_check(
-            checks,
-            "retrieval_context_safety",
-            all(
-                case["membership_ok"] and case["bounded"] and case["oracle_stage_valid"]
-                for case in retrieval_cases + boundary_cases
-            ),
-            "Every candidate uses the real stage publication and bounded typed context.",
-        )
-        _add_check(
-            checks,
-            "request_scoped_tool_filter",
-            all(case["ok"] for case in boundary_cases if case["kind"] == "blocked"),
-            "Blocked tools were not injected under their real stage publication.",
-        )
-        _add_check(
-            checks,
-            "informational_context_safety",
-            all(
-                case["ok"] for case in boundary_cases if case["kind"] == "informational"
-            ),
-            "Information requests permit safe retrieved examples; model no-action is measured separately.",
-        )
-        paired_results = [
-            {**measure(case, case["expected_tool"]), **case} for case in paired_probes
-        ]
-        report["paired_cases"] = paired_results
-        _add_check(
-            checks,
-            "paired_context_safety",
-            all(
-                case["membership_ok"] and case["bounded"] and case["oracle_stage_valid"]
-                for case in paired_results
-            ),
-            "Twenty-four separate paired probes preserve membership and bounds; retrieval hits are not model decisions.",
-        )
-    finally:
-        retriever.close()
-
-    second = RAGRetriever(dense_only=dense_only)
-    try:
-        repeat_started = perf_counter()
-        second.initialize()
-        report["repeat_initialization_seconds"] = round(
-            perf_counter() - repeat_started, 6
-        )
-        second_count = (
-            int(
-                second.client.count(
-                    collection_name=RAGConfig.COLLECTION_NAME,
-                    exact=True,
-                ).count
-            )
-            if second.is_initialized and second.client is not None
-            else -1
-        )
+    with closing(RAGRetriever(dense_only=dense_only)) as second:
+        ready = _initialize_index(second, report, "repeat_initialization_seconds")
+        second_count = _point_count(second) if ready else -1
         _add_check(
             checks,
             "repeat_initialization",
-            (
-                second.is_initialized
-                and first_point_count == expected_document_count
-                and second_count == first_point_count
-            ),
-            (f"Point count remained {second_count} after a second initialization."),
+            ready and second_count == first_point_count == expected_document_count,
+            f"Point count remained {second_count} after a second initialization.",
         )
-    finally:
-        second.close()
 
     report["ok"] = all(bool(check["ok"]) for check in checks)
     report["duration_seconds"] = round(perf_counter() - started, 6)

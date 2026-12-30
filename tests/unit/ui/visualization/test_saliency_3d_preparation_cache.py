@@ -4,7 +4,7 @@ import gc
 import weakref
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -12,7 +12,7 @@ import pyvistaqt
 from PyQt6.QtCore import QCoreApplication, QEvent
 from PyQt6.QtWidgets import QWidget
 
-from tests.unit.ui.visualization.render_view_spy import method_coverage
+from tests.unit.ui.visualization.render_view_spy import method_coverage, scalp_data
 from XBrainLab.backend.application.saliency_render import (
     SaliencyPlanIdentity,
     SaliencyRenderData,
@@ -20,7 +20,6 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderRequest,
     SaliencyRunIdentity,
 )
-from XBrainLab.ui.core.worker import Worker
 from XBrainLab.ui.panels.visualization.saliency_views import plot_3d_view
 from XBrainLab.ui.panels.visualization.saliency_views.plot_3d_view import (
     Saliency3DPlotWidget,
@@ -150,20 +149,23 @@ def test_prepared_engine_cache_reuses_exact_toggle_requests(
 
 
 def test_prepared_engine_cache_does_not_own_full_publication_payloads(
-    widget: Saliency3DPlotWidget, prepared, rendered
+    widget: Saliency3DPlotWidget, local_saliency_meshes, rendered
 ) -> None:
     publication_refs = []
     data_refs = []
     payload_refs = []
     for generation in range(1, widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES + 1):
-        publication = _publication(generation=generation)
+        publication = replace(_publication(generation=generation), data=scalp_data())
         publication_refs.append(weakref.ref(publication))
         data_refs.append(weakref.ref(publication.data))
         payload_refs.append(weakref.ref(publication.data.saliency_by_class[0]))
         widget.update_plot(publication, False)
 
     widget.update_plot(publication, False)
-    assert len(prepared) == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
+    assert (
+        len(widget._prepared_engine_cache) == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
+    )
+    assert len(rendered) == widget._MAX_PREPARED_ENGINE_CACHE_ENTRIES
     del publication
     # Qt defers disposal of disconnected Python signal proxies.
     gc.collect()
@@ -205,40 +207,27 @@ def test_stale_engine_callback_cannot_replace_a_newer_scene(
     widget: Saliency3DPlotWidget, rendered, failed
 ) -> None:
     publication = _publication(generation=32 if failed else 31)
-    request_id = widget._invalidate_async_requests()
-    widget._current_publication_generation = publication.generation
-    worker = Worker(lambda: None)
-    widget._engine_worker = worker
+    # Retain the real worker before it runs, then supersede the request.
+    with patch.object(widget._worker_pool_owner.thread_pool, "start") as start:
+        widget.update_plot(publication, False)
+    [worker] = start.call_args.args
+    widget.invalidate_render_publication()
+    widget._current_publication_generation = publication.generation + 1
+    newer_scene_key = ("newer-scene",)
+    widget._active_scene_key = newer_scene_key
     try:
-        cache_key = widget._prepared_engine_cache_key(
-            publication, "left", absolute=False
-        )
-        widget._invalidate_async_requests()
-        widget._current_publication_generation = publication.generation + 1
-        newer_scene_key = ("newer-scene",)
-        widget._active_scene_key = newer_scene_key
         if failed:
-            widget._on_3d_engine_error(
-                worker,
-                request_id,
-                (RuntimeError, RuntimeError("stale engine failure"), ""),
-                publication_generation=publication.generation,
+            worker.signals.error.emit(
+                (RuntimeError, RuntimeError("stale engine failure"), "")
             )
         else:
-            widget._on_3d_engine_ready(
-                worker,
-                request_id,
-                (object(), 2),
-                publication_generation=publication.generation,
-                publication=publication,
-                prepared_cache_key=cache_key,
-            )
-
+            worker.signals.result.emit((object(), 2))
         assert widget._active_scene_key == newer_scene_key
         assert not widget._prepared_engine_cache
         assert not rendered
     finally:
-        widget._engine_worker = None
+        worker.signals.finished.emit()
+    assert widget.native_render_work_idle()
 
 
 def test_cached_engine_failure_releases_scene_key_for_identical_retry(

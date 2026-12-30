@@ -104,11 +104,15 @@ def test_assistant_bids_handoff_completes_after_real_wizard_apply(
     test_app, qtbot, monkeypatch
 ) -> None:
     """The Assistant terminal follows the confirmed import, not dialog opening."""
-    from tests.integration.ui.test_data_import_wizard_real_fixture_acceptance import (
-        PUBLIC_BIDS_ROOT,
+    from tests.integration.data_interpretation_support import (
+        MNE_BIDS_ROOT as PUBLIC_BIDS_ROOT,
+    )
+    from tests.integration.ui.data_import_public_driver import (
         _require_manifest_group,
-        _wait_for_applied_interpretation,
         _WizardDriver,
+    )
+    from tests.integration.ui.data_import_wizard_harness import (
+        wait_for_import_publication as _wait_for_applied_interpretation,
     )
 
     _require_manifest_group("mne-bids-tiny-eeg")

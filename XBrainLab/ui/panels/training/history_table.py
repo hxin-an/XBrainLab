@@ -1,7 +1,7 @@
 """Training history table widget showing per-run status and live metrics."""
 
 import time
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -38,6 +38,41 @@ def metric_value(source, key, index):
         return float(values[index])
     except (ValueError, TypeError):
         return None
+
+
+def _duration(start: float | None, end: float | None) -> str:
+    if not start:
+        return "-"
+    minutes, seconds = divmod(int((end or time.time()) - start), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _latest(source, key, fmt, missing="N/A", suffix="") -> str:
+    value = metric_value(source, key, -1)
+    return f"{value:{fmt}}{suffix}" if value is not None else missing
+
+
+def _history_cells(
+    data: dict[str, Any], status: str, completed: bool
+) -> tuple[str, ...]:
+    train, validation, test = history_metrics(data)
+    epoch = int(data.get("epoch", 0))
+    limit = int(data.get("max_epochs", 0))
+    return (
+        data["group_name"],
+        data["run_name"],
+        data["model_name"],
+        status,
+        f"{epoch}/{limit}",
+        _latest(train, TrainRecordKey.LOSS, ".4f", "0.0000"),
+        _latest(train, TrainRecordKey.ACC, ".2f", "0.00%", "%"),
+        _latest(validation, RecordKey.LOSS, ".4f"),
+        _latest(validation, RecordKey.ACC, ".2f", suffix="%"),
+        _latest(test, RecordKey.ACC, ".2f", "N/A" if completed else "—", "%"),
+        _latest(train, TrainRecordKey.LR, ".4g", "0"),
+        _duration(data.get("start_timestamp"), data.get("end_timestamp")),
+    )
 
 
 class TrainingHistoryTable(QTableWidget):
@@ -240,89 +275,44 @@ class TrainingHistoryTable(QTableWidget):
         self.row_identity_by_index.clear()
         self._sync_content_height()
 
+    def _write_cell(
+        self, row: int, column: int, text: str, tooltip: str | None = None
+    ) -> None:
+        item = self.item(row, column)
+        if item is None:
+            item = QTableWidgetItem()
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.setItem(row, column, item)
+        if item.text() != text:
+            item.setText(text)
+        tip = text if tooltip is None else tooltip
+        if item.toolTip() != tip:
+            item.setToolTip(tip)
+
     def update_history(self, target_rows):
-        """Update the table with formatted training history rows.
-
-        Each entry is a detached application row with primitive identity,
-        lifecycle, progress, timestamp, and metric fields.
-
-        Args:
-            target_rows: List of dictionaries describing each row.
-
-        """
+        """Update each row in place, retaining its selection and detached identity."""
         if self.rowCount() != len(target_rows):
             self.setRowCount(len(target_rows))
         self.row_identity_by_index.clear()
         terminal_devices: list[str] = []
 
         for row_idx, data in enumerate(target_rows):
-            group_name = data["group_name"]
-            run_name = data["run_name"]
-            model_name = data["model_name"]
-
             identity = data.get("identity", {})
             if isinstance(identity, dict):
                 self.row_identity_by_index[row_idx] = dict(identity)
-
-            epoch = int(data.get("epoch", 0))
-            max_epochs = int(data.get("max_epochs", 0))
             status = str(data.get("status", "Pending"))
-            runtime_device = str(data.get("runtime_device") or "").strip()
-            if status in {"Completed", "Completed early"} and runtime_device:
-                terminal_devices.append(runtime_device)
-
-            def set_item(col, text, r=row_idx, tooltip=None):
-                item = self.item(r, col)
-                if not item:
-                    item = QTableWidgetItem()
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    self.setItem(r, col, item)
-                if item.text() != text:
-                    item.setText(text)
-                tip = tooltip if tooltip is not None else text
-                if item.toolTip() != tip:
-                    item.setToolTip(tip)
-
-            set_item(0, group_name)
-            set_item(1, run_name)
-            set_item(2, model_name)
+            completed = status in {"Completed", "Completed early"}
+            device = str(data.get("runtime_device") or "").strip()
+            if completed and device:
+                terminal_devices.append(device)
             detail = data.get("status_detail")
-            set_item(
-                3,
-                status,
-                tooltip=(
-                    f"{status}\n{detail}"
-                    if isinstance(detail, str) and detail.strip()
-                    else status
-                ),
+            tip = (
+                f"{status}\n{detail}"
+                if isinstance(detail, str) and detail.strip()
+                else status
             )
-            set_item(4, f"{epoch}/{max_epochs}")
-
-            train, validation, test = history_metrics(data)
-
-            def latest(source, key, fmt, missing="N/A", suffix=""):
-                value = metric_value(source, key, -1)
-                return f"{value:{fmt}}{suffix}" if value is not None else missing
-
-            missing_test = "N/A" if status in {"Completed", "Completed early"} else "—"
-            set_item(5, latest(train, TrainRecordKey.LOSS, ".4f", "0.0000"))
-            set_item(6, latest(train, TrainRecordKey.ACC, ".2f", "0.00%", "%"))
-            set_item(7, latest(validation, RecordKey.LOSS, ".4f"))
-            set_item(8, latest(validation, RecordKey.ACC, ".2f", suffix="%"))
-            set_item(9, latest(test, RecordKey.ACC, ".2f", missing_test, "%"))
-            set_item(10, latest(train, TrainRecordKey.LR, ".4g", "0"))
-
-            time_str = "-"
-            start_ts = data.get("start_timestamp")
-            end_ts = data.get("end_timestamp")
-
-            if start_ts:
-                duration = end_ts - start_ts if end_ts else time.time() - start_ts
-                m, s = divmod(int(duration), 60)
-                h, m = divmod(m, 60)
-                time_str = f"{h:02d}:{m:02d}:{s:02d}"
-
-            set_item(11, time_str)
+            for column, text in enumerate(_history_cells(data, status, completed)):
+                self._write_cell(row_idx, column, text, tip if column == 3 else None)
 
         self.setProperty("terminalTrainingDevices", terminal_devices)
 

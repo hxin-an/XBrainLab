@@ -7,6 +7,7 @@ import pytest
 from XBrainLab.backend.application import ApplicationService
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.lifecycle import TrainingStateService
+from XBrainLab.backend.training.manager import TrainingManager
 from XBrainLab.backend.training.state import (
     TrainingLifecycleEvent,
     TrainingOutcomeState,
@@ -33,6 +34,7 @@ class _Trainer(Trainer):
 
 class _TrainingStudy:
     def __init__(self, trace: list[str]) -> None:
+        self.training_manager = TrainingManager()
         self.trace = trace
         self.running = False
         self.trainer = _Trainer()
@@ -68,6 +70,29 @@ def test_synchronous_training_preserves_command_and_event_order() -> None:
 
     assert trace == ["generate:False", "started", "train:False", "stopped"]
     assert service.wait_for_terminal_notification(generation, timeout=0.0)
+
+
+def test_unreadable_training_state_preserves_start_failure_and_allows_retry(
+    monkeypatch,
+):
+    study = _TrainingStudy([])
+    service = TrainingStateService(study)
+
+    def unavailable():
+        raise RuntimeError("Unknown training state")
+
+    def reject(*, interact):
+        patch.setattr(study, "is_training", unavailable)
+        raise OSError("Cannot start worker")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(study, "train", reject)
+        with pytest.raises(OSError, match="Cannot start worker"):
+            service.start_training()
+        assert not service.wait_for_terminal_notification(timeout=0)
+
+    generation = service.start_training(interactive=False)
+    assert service.wait_for_terminal_notification(generation, timeout=0)
 
 
 def test_async_stop_waits_for_terminal_publication_before_restart() -> None:
@@ -116,6 +141,24 @@ def test_async_stop_waits_for_terminal_publication_before_restart() -> None:
     assert service.wait_for_terminal_notification(second_generation, timeout=2.0)
     assert trace.count("stop") == 2
     service.shutdown()
+
+
+def test_shutdown_from_training_update_does_not_join_its_own_monitor():
+    service = TrainingStateService(_TrainingStudy([]))
+    returned = Event()
+
+    def shutdown():
+        service.shutdown()
+        returned.set()
+
+    service.subscribe("training_updated", shutdown)
+    generation = service.start_training(interactive=True)
+    try:
+        assert returned.wait(timeout=2)
+        assert not service.wait_for_terminal_notification(generation, timeout=0)
+    finally:
+        service.stop_training()
+        service.shutdown()
 
 
 def _terminal(run_id: int) -> TrainingLifecycleEvent:

@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from XBrainLab.backend.load_data import metadata as metadata_module
 from XBrainLab.backend.load_data.metadata import (
     BIDS_METADATA_READ_BUDGET_BYTES,
     FileMetadataResolution,
@@ -89,18 +90,20 @@ def test_bids_summary_bounds_dataset_description_materialization(
     description.write_text("{}", encoding="utf-8")
     with description.open("ab") as handle:
         handle.truncate(BIDS_METADATA_READ_BUDGET_BYTES + 1)
-    original_read_text = Path.read_text
 
-    def _guarded_read_text(path: Path, *args, **kwargs):
-        if path == description:
-            pytest.fail("dataset_description.json used unbounded read_text")
-        return original_read_text(path, *args, **kwargs)
+    def reject_parse(*args, **kwargs):
+        pytest.fail("oversized dataset description reached the JSON parser")
 
-    monkeypatch.setattr(Path, "read_text", _guarded_read_text)
-
+    monkeypatch.setattr(metadata_module, "parsed_json_value", reject_parse)
     summary = bids_summary(tmp_path, "bids", [], [])
 
     assert summary["dataset"] == {}
+    assert summary["metadata_read_budget"] == {
+        "budget_bytes": BIDS_METADATA_READ_BUDGET_BYTES,
+        "bytes_read": 0,
+        "budget_exhausted": True,
+    }
+    assert "exceeds the bounded discovery limit" in summary["root_validation_issue"]
 
 
 def test_bids_summary_rejects_metadata_symlinks_outside_scan_root(

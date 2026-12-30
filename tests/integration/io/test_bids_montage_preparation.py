@@ -92,7 +92,11 @@ def test_openneuro_ctf_geometry_requires_verified_head_transform() -> None:
             )
         )
 
-    snapshot = prepare_bids_montage(tuple(requests), generation=12)
+    snapshot = prepare_bids_montage(
+        tuple(requests),
+        generation=12,
+        resource_receipt=admit_bids_montage_resources(requests),
+    )
 
     assert snapshot.state == "unavailable"
     assert len(snapshot.recordings) == 2

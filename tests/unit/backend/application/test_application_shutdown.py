@@ -6,6 +6,12 @@ from dataclasses import replace
 from threading import Event, Thread, current_thread
 from unittest.mock import MagicMock
 
+import pytest
+
+from tests.unit.backend.application.application_test_support import (
+    _cancelled_saliency,
+    while_command_locked,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
     ErrorType,
@@ -49,47 +55,26 @@ def test_shutdown_fence_blocks_mutations_until_cancelled() -> None:
     assert resumed.ok is True
 
 
-def test_shutdown_fence_does_not_wait_for_saliency_terminal_reconciliation() -> None:
-    service = ApplicationService(Study())
-    command_lock_held = Event()
-    release_command_lock = Event()
-    shutdown_returned = Event()
-    pending_terminal = MagicMock()
-    service.publication_lifecycle.pending_saliency_terminal = MagicMock(
-        return_value=pending_terminal
-    )
-    service.training_runtime.cancel_saliency_job = MagicMock(
-        side_effect=(
-            lambda: service.publication_lifecycle.reconcile_pending_saliency_terminal()
-        ),
-    )
+def test_shutdown_fence_does_not_wait_for_saliency_terminal_reconciliation(
+    monkeypatch,
+) -> None:
+    service = ApplicationService()
+    lifecycle = service.publication_lifecycle
+    pending = _cancelled_saliency()
+    lifecycle.remember_pending_saliency_terminal(pending)
+    reconciled = []
 
-    def hold_command_lock() -> None:
-        with service._command_lock:
-            command_lock_held.set()
-            assert release_command_lock.wait(timeout=2.0)
-
-    lock_owner = Thread(target=hold_command_lock)
-    lock_owner.start()
-    assert command_lock_held.wait(timeout=1.0)
-
-    def request_shutdown() -> None:
-        service.request_shutdown_fence()
-        shutdown_returned.set()
-
-    shutdown_thread = Thread(target=request_shutdown)
-    shutdown_thread.start()
+    def cancel_job():
+        reconciled.append(lifecycle.reconcile_pending_saliency_terminal())
 
     try:
-        assert shutdown_returned.wait(timeout=0.25)
+        with monkeypatch.context() as patch:
+            patch.setattr(service.training_runtime, "cancel_saliency_job", cancel_job)
+            while_command_locked(service, service.request_shutdown_fence, timeout=0.25)
+        assert reconciled == [False]
+        assert lifecycle.pending_saliency_terminal() == pending
     finally:
-        release_command_lock.set()
-        lock_owner.join(timeout=1.0)
-        shutdown_thread.join(timeout=1.0)
-
-    assert not lock_owner.is_alive()
-    assert not shutdown_thread.is_alive()
-    service.training_runtime.cancel_saliency_job.assert_called_once_with()
+        service.close()
 
 
 def test_close_releases_saliency_delivery_when_runtime_cancel_fails() -> None:
@@ -106,29 +91,54 @@ def test_close_releases_saliency_delivery_when_runtime_cancel_fails() -> None:
     service.training_runtime.discard_saliency_delivery.assert_called_once_with()
 
 
+def test_committed_query_does_not_wait_for_shutdown_reconciliation(monkeypatch):
+    service = ApplicationService()
+    expected = service.get_view_publication().state
+    service.request_shutdown_fence()
+    refreshing, resume = Event(), Event()
+    build = service.state_snapshot.build
+
+    def paused_refresh(**kwargs):
+        refreshing.set()
+        assert resume.wait(timeout=3)
+        return build(**kwargs)
+
+    monkeypatch.setattr(service.state_snapshot, "build", paused_refresh)
+    releases, results = [], []
+    release = Thread(target=lambda: releases.append(service.release_shutdown_fence()))
+    read = Thread(target=lambda: results.append(service.execute(QueryStateCommand())))
+    release.start()
+    try:
+        assert refreshing.wait(timeout=1)
+        read.start()
+        read.join(timeout=1)
+        assert not read.is_alive()
+        assert results[0].ok and results[0].state == expected
+        assert service.shutdown_lifecycle.snapshot().fenced
+    finally:
+        resume.set()
+        release.join(timeout=2)
+        if read.is_alive():
+            read.join(timeout=2)
+        service.close()
+    assert releases == [True]
+
+
 def test_shutdown_fence_rechecks_command_queued_before_fence(monkeypatch) -> None:
     study = Study()
     service = ApplicationService(study)
-    original_admission_lock = service._command_admission_lock
+    snapshot = service.shutdown_lifecycle.snapshot
     admission_passed = Event()
     result_holder = []
     mutation_thread: Thread | None = None
 
-    class _ObservedAdmissionLock:
-        def __enter__(self):
-            original_admission_lock.acquire()
-            return self
+    def observed_snapshot():
+        admission = snapshot()
+        if current_thread() is mutation_thread:
+            admission_passed.set()
+        return admission
 
-        def __exit__(self, *_args):
-            original_admission_lock.release()
-            if current_thread() is mutation_thread:
-                admission_passed.set()
-
-    monkeypatch.setattr(
-        service.shutdown_lifecycle,
-        "_command_admission_lock",
-        _ObservedAdmissionLock(),
-    )
+    monkeypatch.setattr(service.shutdown_lifecycle, "snapshot", observed_snapshot)
 
     def execute_queued_mutation() -> None:
         result_holder.append(service.execute(NewSessionCommand(confirmed=True)))
@@ -148,40 +158,27 @@ def test_shutdown_fence_rechecks_command_queued_before_fence(monkeypatch) -> Non
     assert "closing" in result_holder[0].message
 
 
-def test_shutdown_fence_release_stays_exact_when_state_refresh_fails() -> None:
+@pytest.mark.parametrize("unreliable", [False, True])
+def test_shutdown_fence_requires_reliable_refresh_to_release(unreliable) -> None:
     service = ApplicationService(Study())
-    service.get_state()
+    state = service.get_state()
     service.request_shutdown_fence()
-    fence_generation = service.shutdown_lifecycle.fence_generation
+    fence_generation = service.shutdown_lifecycle.snapshot().fence_generation
     original_build = service.state_snapshot.build
-    service.state_snapshot.build = MagicMock(
-        side_effect=RuntimeError("state backend unavailable"),
-    )
+
+    def failed_build(*args, **kwargs):
+        if unreliable:
+            return replace(state, state_reliable=False), ()
+        raise RuntimeError("state backend unavailable")
+
+    service.state_snapshot.build = failed_build
 
     assert service.release_shutdown_fence() is False
 
     assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    assert service.shutdown_lifecycle.fence_generation == fence_generation
-
-    service.state_snapshot.build = original_build
-
-    assert service.release_shutdown_fence() is True
-    assert service.shutdown_lifecycle.is_shutdown_fenced is False
-
-
-def test_shutdown_fence_release_rejects_unusable_refresh_publication() -> None:
-    service = ApplicationService(Study())
-    reliable_state = service.get_state()
-    unreliable_state = replace(reliable_state, state_reliable=False)
-    service.request_shutdown_fence()
-    fence_generation = service.shutdown_lifecycle.fence_generation
-    original_build = service.state_snapshot.build
-    service.state_snapshot.build = MagicMock(return_value=unreliable_state)
-
-    assert service.release_shutdown_fence() is False
-    assert service.shutdown_lifecycle.is_shutdown_fenced is True
-    assert service.shutdown_lifecycle.fence_generation == fence_generation
-    assert service._view_coordinator.committed().usable is False
+    assert service.shutdown_lifecycle.snapshot().fence_generation == fence_generation
+    if unreliable:
+        assert service._view_coordinator.committed().usable is False
 
     service.state_snapshot.build = original_build
 

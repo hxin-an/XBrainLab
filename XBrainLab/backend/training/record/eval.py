@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from typing import Any, Generic, TypeVar, cast, overload
 
 import numpy as np
@@ -30,6 +31,7 @@ from ...saliency.provenance import (
 from ...utils.filesystem_identity import (
     FilesystemIdentityError,
     StableDirectoryIdentity,
+    retain_directory_identity,
 )
 from ...utils.logger import logger
 from .artifact_store import (
@@ -470,15 +472,19 @@ class EvalRecord:
             for method, attribute in SALIENCY_METHOD_STORE_NAMES.items()
         }
 
+    def _detached_saliency_stores(self) -> dict[str, dict[object, np.ndarray]]:
+        """Take an immutable snapshot for fresh and reloaded results alike."""
+        return {
+            method: {key: _freeze_array(value) for key, value in store.items()}
+            for method, store in self._saliency_stores().items()
+        }
+
     def _seal_saliency_integrity(self) -> dict[str, object]:
         if self.saliency_context is None:
             raise SaliencyContextError(
                 "Saliency integrity cannot be sealed without identity context."
             )
-        detached_stores = {
-            method: {key: _freeze_array(value) for key, value in store.items()}
-            for method, store in self._saliency_stores().items()
-        }
+        detached_stores = self._detached_saliency_stores()
         manifest = build_saliency_artifact_manifest(
             detached_stores,
             context=self.saliency_context,
@@ -562,10 +568,7 @@ class EvalRecord:
         manifest: Mapping[str, object] | None = None,
     ) -> None:
         """Seal a fully verified result without exposing mutable array headers."""
-        stores = detached_stores or {
-            method: {key: _freeze_array(value) for key, value in store.items()}
-            for method, store in self._saliency_stores().items()
-        }
+        stores = detached_stores or self._detached_saliency_stores()
         # Merging compatible methods does not change predictions. Their buffers
         # already belong to this record and must not be frozen a second time.
         frozen_label = (
@@ -641,6 +644,7 @@ class EvalRecord:
         target_path: str,
         *,
         artifact_basename: str = "eval",
+        requires_primary: bool = False,
         directory_identity: StableDirectoryIdentity | None = None,
     ) -> None:
         """Export the evaluation record as JSON metadata and numeric NPZ arrays.
@@ -693,6 +697,8 @@ class EvalRecord:
                 self._saliency_integrity_manifest
             ),
         }
+        if requires_primary:
+            payload["requires_primary"] = True
         write_json_npz_artifact(
             os.path.join(target_path, artifact_basename),
             artifact_type=EVALUATION_RECORD_ARTIFACT_TYPE,
@@ -724,11 +730,21 @@ class EvalRecord:
             raise ValueError("Unsupported evaluation artifact basename")
         path = os.path.join(target_path, artifact_basename)
         try:
-            payload, arrays = read_json_npz_artifact(
-                path,
-                expected_artifact_type=EVALUATION_RECORD_ARTIFACT_TYPE,
-                directory_identity=directory_identity,
-            )
+            with (
+                nullcontext(directory_identity)
+                if directory_identity is not None
+                else retain_directory_identity(target_path)
+            ) as identity:
+                payload, arrays = read_json_npz_artifact(
+                    path,
+                    expected_artifact_type=EVALUATION_RECORD_ARTIFACT_TYPE,
+                    directory_identity=identity,
+                )
+                # Legacy and independently exported split files stand alone.
+                if payload.get("requires_primary") and not identity.regular_file_exists(
+                    os.path.join(target_path, "eval")
+                ):
+                    return None
             label, output, stores = _decode_eval_artifact(payload, arrays)
 
             def metadata(key: str) -> dict[str, object] | None:

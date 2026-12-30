@@ -21,6 +21,7 @@ import torch
 from sklearn.metrics import cohen_kappa_score, roc_auc_score
 
 from scripts.validation.capture_artifacts import publication_io_path
+from tests.unit.backend.training.option_inputs import cpu_option_args
 from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
@@ -30,7 +31,7 @@ from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
 from XBrainLab.backend.splitting.options import SplitByType, SplitUnit, TrainingType
 from XBrainLab.backend.training.evaluator import Evaluator
 from XBrainLab.backend.training.model_holder import ModelHolder
-from XBrainLab.backend.training.option import TrainingEvaluation, TrainingOption
+from XBrainLab.backend.training.option import TrainingOption
 from XBrainLab.backend.training.record import RecordKey, TrainRecordKey
 from XBrainLab.backend.training.record.artifact_store import load_model_state_dict
 from XBrainLab.backend.training.state import TrainingOutcomeState
@@ -127,20 +128,7 @@ def _build_controlled_oracle_split(epochs: Epochs) -> Dataset:
 
 
 def _oracle_training_option(output_dir: Path) -> TrainingOption:
-    return TrainingOption(
-        output_dir=str(output_dir),
-        optim=torch.optim.Adam,
-        optim_params={},
-        use_cpu=True,
-        gpu_idx=None,
-        epoch=1,
-        bs=4,
-        lr=0.001,
-        checkpoint_epoch=0,
-        evaluation_option=TrainingEvaluation.LAST_EPOCH,
-        repeat_num=1,
-        seed=1729,
-    )
+    return TrainingOption(**cpu_option_args(str(output_dir), bs=4), seed=1729)
 
 
 @pytest.mark.platform_contract
@@ -312,6 +300,7 @@ def test_deterministic_oracle_preserves_semantics_and_held_out_outputs(
     assert record.target_path is not None
     artifact_dir = Path(record.target_path).resolve()
     assert artifact_dir.is_relative_to(output_root.resolve())
-    persisted_names = {path.name for path in artifact_dir.iterdir() if path.is_file()}
+    published = publication_io_path(artifact_dir)
+    persisted_names = {path.name for path in published.iterdir() if path.is_file()}
     assert {"eval", "eval.npz", "record", "record.npz"} <= persisted_names
     assert any(name.startswith("Epoch-1-model") for name in persisted_names)

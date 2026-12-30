@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -19,12 +18,15 @@ from XBrainLab.backend.application.saliency_render import (
     SaliencyRenderView,
     SaliencyRunIdentity,
 )
+from XBrainLab.backend.dataset.dataset import Dataset
 from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.saliency.provenance import (
     SaliencyArtifactContext,
     SaliencyContextError,
     SaliencyProducerIdentity,
 )
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.training.record.eval import EvalRecord
 from XBrainLab.backend.visualization.base import Visualizer
 
@@ -68,10 +70,9 @@ def _publish(
     record: EvalRecord, epoch_data: Epochs, *, view: SaliencyRenderView = "channel_time"
 ) -> SaliencyRenderData:
     """Use the real validation/copy boundary with only the runtime shell substituted."""
-    dataset = SimpleNamespace(
-        get_epoch_data=lambda: epoch_data,
-        test_mask=np.array([False, False, True, True]),
-    )
+    dataset = Dataset(epoch_data, DataSplittingConfig(TrainingType.FULL, False, [], []))
+    dataset.set_test(np.array([False, False, True, True]))
+    dataset.set_remaining_to_train()
     holder = saved_saliency_holder(dataset, record, _producer())
     publisher = saliency_publisher((holder,), generation=1)
     return publisher.publish(

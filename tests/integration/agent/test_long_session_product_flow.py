@@ -26,15 +26,12 @@ from tests.integration.agent.runtime_workflow_support import (
     emit_runtime_ready,
     local_test_launch_spec,
 )
+from tests.integration.data_interpretation_support import execute_ok, recording_commands
 from tests.qt_lifecycle import EmptyRagLifecycle
 from XBrainLab.backend.application import (
-    ApplyInterpretationCommand,
     PreprocessCommand,
     PreprocessOperation,
-    PreviewInterpretationCommand,
     ResetSessionCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
     get_application_service,
 )
 from XBrainLab.backend.study import Study
@@ -639,18 +636,7 @@ def _write_recording(source_path):
 
 
 def _import_recording(service, source_path):
-    for command in (
-        ScanSourceCommand(source_path=str(source_path), source_hint="file"),
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [str(source_path)],
-                "skip_labels": True,
-            }
-        ),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
-    ):
-        assert service.execute(command).success is True
+    execute_ok(service, *recording_commands([str(source_path)], skip_labels=True))
 
 
 def _prepare_preprocessed_confirmation_state(

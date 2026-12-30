@@ -51,6 +51,20 @@ def lazy_window(make_lazy_window):
 
 
 @pytest.fixture
+def queued_imports(monkeypatch):
+    """Hold real desktop import workers until tests run them or inject a fault."""
+    from PyQt6.QtCore import QThreadPool
+
+    from XBrainLab.ui import main_window
+
+    workers = []
+    pool = QThreadPool()
+    monkeypatch.setattr(pool, "start", workers.append)
+    monkeypatch.setattr(main_window, "_require_global_thread_pool", lambda: pool)
+    return workers
+
+
+@pytest.fixture
 def modal_alerts(monkeypatch):
     """Inspect the constructed alert and decline any unexpected confirmation."""
     from XBrainLab.ui.components.modal_presentation import ModalAlertDialog

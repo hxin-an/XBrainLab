@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from torch import LongTensor
@@ -33,14 +32,6 @@ _GENERATION_OPTIONS = ResolvedGenerationOptions(
     max_new_tokens=128,
     do_sample=False,
 )
-
-
-class _EmptyStreamer:
-    def __iter__(self) -> Iterator[str]:
-        return iter(())
-
-    def end(self) -> None:
-        return None
 
 
 class _TensorBatch(dict):
@@ -104,14 +95,20 @@ def context_boundary_tokenizer():
     return _DeterministicContextTokenizer()
 
 
-def _loaded_backend(tokenizer) -> tuple[LocalBackend, MagicMock]:
+def _loaded_backend(tokenizer):
+    from types import SimpleNamespace
+
     backend = LocalBackend(LLMConfig(model_name=PRIMARY_LOCAL_MODEL_ID, device="cpu"))
-    model = MagicMock()
-    model.device = "cpu"
+    generations = []
+
+    def generate(**kwargs):
+        generations.append(kwargs)
+        kwargs["streamer"].on_finalized_text("generated", stream_end=True)
+
     backend.is_loaded = True
     backend.tokenizer = tokenizer
-    backend.model = model
-    return backend, model
+    backend.model = SimpleNamespace(device="cpu", generate=generate)
+    return backend, generations
 
 
 def _template_token_ids(tokenizer, messages: list[dict[str, str]]) -> list[int]:
@@ -212,7 +209,7 @@ def test_optional_context_trim_keeps_entire_current_request_and_state(
     messages = assembler.get_messages(
         [{"role": "user", "content": "Apply a bandpass from 8 to 30 Hz."}],
     )
-    backend, model = _loaded_backend(context_boundary_tokenizer)
+    backend, generations = _loaded_backend(context_boundary_tokenizer)
     required = [messages[0], messages[-1]]
     required_tokens = _template_token_ids(context_boundary_tokenizer, required)
     assert len(_template_token_ids(context_boundary_tokenizer, messages)) > len(
@@ -238,7 +235,7 @@ def test_optional_context_trim_keeps_entire_current_request_and_state(
     )
     assert request["current_user"] == {"text": "Apply a bandpass from 8 to 30 Hz."}
     assert "pending_request" not in request
-    model.generate.assert_not_called()  # This test exercises admission/rendering only.
+    assert not generations  # This test exercises admission/rendering only.
 
 
 def test_required_request_overflow_never_infers(
@@ -248,10 +245,10 @@ def test_required_request_overflow_never_infers(
     messages = assembler.get_messages(
         [{"role": "user", "content": "Explain " + "龘" * 10_000}],
     )
-    backend, model = _loaded_backend(context_boundary_tokenizer)
+    backend, generations = _loaded_backend(context_boundary_tokenizer)
     with pytest.raises(PreconditionError, match="too long"):
         list(backend.generate_stream(messages, options=_GENERATION_OPTIONS))
-    model.generate.assert_not_called()
+    assert not generations
     assert backend._active_generation is None
 
 
@@ -308,7 +305,7 @@ def test_exact_token_budget_keeps_whole_ranked_examples_before_optional_notes(
         },
         request,
     ]
-    backend, model = _loaded_backend(context_boundary_tokenizer)
+    backend, generations = _loaded_backend(context_boundary_tokenizer)
     expected_processed = backend._process_messages_for_template(expected_messages)
     budget = len(_template_token_ids(context_boundary_tokenizer, expected_processed))
     prompt = backend._fit_prompt_to_runtime_context(
@@ -324,7 +321,7 @@ def test_exact_token_budget_keeps_whole_ranked_examples_before_optional_notes(
     assert "Unrelated optional note" not in prompt
     assert messages[-1] == request  # Required evidence and caller input stay intact.
     assert len(context["items"]) == 4
-    model.generate.assert_not_called()
+    assert not generations
 
 
 def test_assembler_byte_budget_keeps_only_unchanged_whole_examples(monkeypatch):
@@ -393,7 +390,7 @@ def test_generate_stream_removes_untrusted_context_before_tokenization_truncatio
         {"role": "user", "content": untrusted_context},
         current_request,
     ]
-    backend, model = _loaded_backend(context_boundary_tokenizer)
+    backend, generations = _loaded_backend(context_boundary_tokenizer)
     processed = backend._process_messages_for_template(messages)
     full_token_ids = _template_token_ids(context_boundary_tokenizer, processed)
     required_messages = [system_message, current_request]
@@ -406,26 +403,12 @@ def test_generate_stream_removes_untrusted_context_before_tokenization_truncatio
     max_input_tokens = spec.runtime_context_tokens - _GENERATION_OPTIONS.max_new_tokens
     assert len(full_token_ids) > max_input_tokens
     assert len(required_token_ids) <= max_input_tokens
-    streamer_factory = MagicMock(return_value=_EmptyStreamer())
-
-    with patch("transformers.TextIteratorStreamer", streamer_factory):
-        assert (
-            list(
-                backend.generate_stream(
-                    messages,
-                    options=_GENERATION_OPTIONS,
-                )
-            )
-            == []
-        )
-
-    generated_input_ids = model.generate.call_args.kwargs["input_ids"].tolist()
-    assert generated_input_ids == [required_token_ids]
-    assert (
-        model.generate.call_args.kwargs["max_new_tokens"]
-        == _GENERATION_OPTIONS.max_new_tokens
-    )
-    streamer_factory.assert_called_once()
+    assert list(backend.generate_stream(messages, options=_GENERATION_OPTIONS)) == [
+        "generated"
+    ]
+    (generated,) = generations
+    assert generated["input_ids"].tolist() == [required_token_ids]
+    assert generated["max_new_tokens"] == _GENERATION_OPTIONS.max_new_tokens
 
 
 @pytest.mark.parametrize(
@@ -446,7 +429,7 @@ def test_generate_stream_rejects_oversized_current_request_before_model_generate
         ensure_ascii=False,
         separators=(",", ":"),
     )
-    backend, model = _loaded_backend(context_boundary_tokenizer)
+    backend, generations = _loaded_backend(context_boundary_tokenizer)
     processed = backend._process_messages_for_template(messages)
     full_token_ids = _template_token_ids(context_boundary_tokenizer, processed)
     required_token_ids = _template_token_ids(
@@ -460,10 +443,12 @@ def test_generate_stream_rejects_oversized_current_request_before_model_generate
     assert len(serialized.encode("utf-8")) <= MAX_CHAT_MODEL_REQUEST_UTF8_BYTES
     assert len(full_token_ids) > 34_000
     assert len(required_token_ids) > max_input_tokens
-    streamer_factory = MagicMock(return_value=_EmptyStreamer())
 
     with (
-        patch("transformers.TextIteratorStreamer", streamer_factory),
+        patch(
+            "transformers.TextIteratorStreamer",
+            side_effect=AssertionError("premature streaming"),
+        ),
         pytest.raises(PreconditionError) as exc_info,
     ):
         list(
@@ -474,67 +459,41 @@ def test_generate_stream_rejects_oversized_current_request_before_model_generate
         )
 
     assert str(exc_info.value) == _INPUT_TOO_LONG_ERROR
-    model.generate.assert_not_called()
-    streamer_factory.assert_not_called()
+    assert not generations
 
 
-@pytest.mark.parametrize("shadow_validate", [False, True])
-def test_generate_stream_revalidates_forged_non_finite_output_budget(
-    context_boundary_tokenizer, shadow_validate
-) -> None:
-    forged_options = object.__new__(ResolvedGenerationOptions)
-    object.__setattr__(forged_options, "max_new_tokens", float("nan"))
-    object.__setattr__(forged_options, "do_sample", False)
-    object.__setattr__(forged_options, "temperature", None)
-    object.__setattr__(forged_options, "top_p", None)
-    if shadow_validate:
-        object.__setattr__(forged_options, "validate", lambda: None)
-    backend, model = _loaded_backend(context_boundary_tokenizer)
-    streamer_factory = MagicMock(return_value=_EmptyStreamer())
-
-    with (
-        patch("transformers.TextIteratorStreamer", streamer_factory),
-        pytest.raises(ValueError, match="positive integer"),
-    ):
-        list(
-            backend.generate_stream(
-                [{"role": "user", "content": "😀" * 16_384}],
-                options=forged_options,
-            )
-        )
-
-    model.generate.assert_not_called()
-    streamer_factory.assert_not_called()
-
-
-def test_generate_stream_rejects_generation_option_subclasses_before_loading(
-    context_boundary_tokenizer,
-) -> None:
-    class _ValidationOverride(ResolvedGenerationOptions):
-        def validate(self) -> None:
+@pytest.mark.parametrize("fault", ["nonfinite", "shadow", "subclass"])
+def test_forged_options_fail_before_model_work(context_boundary_tokenizer, fault):
+    class ValidationOverride(ResolvedGenerationOptions):
+        def validate(self):
             return
 
-    forged_options = object.__new__(_ValidationOverride)
-    object.__setattr__(forged_options, "max_new_tokens", 32)
-    object.__setattr__(forged_options, "do_sample", False)
-    object.__setattr__(forged_options, "temperature", None)
-    object.__setattr__(forged_options, "top_p", None)
-    backend, model = _loaded_backend(context_boundary_tokenizer)
-    backend.unload()
-    backend.load = MagicMock()
-    streamer_factory = MagicMock(return_value=_EmptyStreamer())
-
+    subclass = fault == "subclass"
+    options = object.__new__(
+        ValidationOverride if subclass else ResolvedGenerationOptions
+    )
+    object.__setattr__(options, "max_new_tokens", 32 if subclass else float("nan"))
+    object.__setattr__(options, "do_sample", False)
+    object.__setattr__(options, "temperature", None)
+    object.__setattr__(options, "top_p", None)
+    if fault == "shadow":
+        object.__setattr__(options, "validate", lambda: None)
+    backend, generations = _loaded_backend(context_boundary_tokenizer)
+    if subclass:
+        backend.unload()
+        backend.load = lambda: pytest.fail("premature load")
+    error, match = (
+        (TypeError, "ResolvedGenerationOptions")
+        if subclass
+        else (ValueError, "positive integer")
+    )
+    messages = [{"role": "user", "content": "hello" if subclass else "😀" * 16384}]
     with (
-        patch("transformers.TextIteratorStreamer", streamer_factory),
-        pytest.raises(TypeError, match="ResolvedGenerationOptions"),
+        patch(
+            "transformers.TextIteratorStreamer",
+            side_effect=AssertionError("premature streaming"),
+        ),
+        pytest.raises(error, match=match),
     ):
-        list(
-            backend.generate_stream(
-                [{"role": "user", "content": "hello"}],
-                options=forged_options,
-            )
-        )
-
-    backend.load.assert_not_called()
-    model.generate.assert_not_called()
-    streamer_factory.assert_not_called()
+        list(backend.generate_stream(messages, options=options))
+    assert not generations

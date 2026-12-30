@@ -394,3 +394,33 @@ def test_recipe_persistence_keeps_bounded_evidence_while_replay_choices_remain(
     assert public_review["row_evidence_count"] == 20
     assert "row_evidence" not in public_review
     assert public["label_carrier_plan"][0]["selected_anchor"] == "onset"
+
+
+def test_public_review_preserves_label_named_like_private_evidence():
+    label = "event_code_label_counts"
+    decisions = {label: {"use_as_class": True, "class_name": "Left"}}
+    row = {
+        "path": "events.tsv",
+        "value_decisions": decisions,
+        "label_value_counts": {label: 2},
+        "event_code_label_counts": {"1": {label: 2}},
+    }
+    candidate = InterpretationCandidate(
+        candidate_id="candidate",
+        scan_id="scan",
+        source_path="/data",
+        source_kind="folder",
+        class_map={label: "Left"},
+        label_carrier_plan=[row],
+        choices={
+            "label_carrier_choices": {"events.tsv": {"value_decisions": decisions}}
+        },
+    )
+    public = candidate.to_public_dict()
+    assert public["choices"] == candidate.choices
+    assert public["class_map"] == candidate.class_map
+    assert public["label_carrier_plan"] == project_label_carrier_plan([row])
+    [carrier] = public["label_carrier_plan"]
+    assert carrier["value_decisions"] == decisions
+    assert carrier["label_value_counts"] == {label: 2}
+    assert "event_code_label_counts" not in carrier

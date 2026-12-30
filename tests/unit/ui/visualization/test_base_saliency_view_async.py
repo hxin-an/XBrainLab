@@ -692,78 +692,40 @@ def test_all_saliency_views_avoid_timing_based_render_workarounds():
         assert "processEvents" not in source, source_path.name
 
 
-def test_runtime_guard_rejects_render_callable_that_captures_qwidget(qtbot, view):
-    captured_widget = QWidget()
-    qtbot.addWidget(captured_widget)
+@pytest.mark.parametrize(
+    "capture", ["closure", "attribute", "slots", "deleted-wrapper"]
+)
+def test_runtime_guard_refuses_qwidget_in_renderer(qtbot, view, capture):
+    widget = QWidget()
+    qtbot.addWidget(widget)
     called = threading.Event()
 
-    def render() -> Figure:
-        captured_widget.objectName()
+    def render():
+        widget.objectName()
         called.set()
         return Figure()
-
-    view._render_figure_async(render, error_context="captured QWidget")
-
-    assert not called.is_set()
-    assert view._render_cleanup_owner.active_worker is None
-    assert "Saliency could not be rendered" in view.error_label.text()
-
-
-def test_runtime_guard_rejects_callable_object_with_qwidget_attribute(qtbot, view):
-    captured_widget = QWidget()
-    qtbot.addWidget(captured_widget)
-    called = threading.Event()
-
-    class WidgetCapturingRenderer:
-        def __init__(self, widget: QWidget) -> None:
-            self.widget = widget
-
-        def __call__(self) -> Figure:
-            self.widget.objectName()
-            called.set()
-            return Figure()
-
-    view._render_figure_async(
-        WidgetCapturingRenderer(captured_widget),
-        error_context="callable object QWidget",
-    )
-
-    assert not called.is_set()
-    assert view._render_cleanup_owner.active_worker is None
-    assert "Saliency could not be rendered" in view.error_label.text()
-
-
-@pytest.mark.parametrize("deleted_wrapper", [False, True])
-def test_runtime_guard_rejects_slotted_callable_with_qwidget_attribute(
-    qtbot, view, deleted_wrapper
-):
-    captured_widget = QWidget()
-    qtbot.addWidget(captured_widget)
-    called = threading.Event()
 
     class DeletedWrapper:
         @property
         def __self__(self):
             raise RuntimeError("wrapped instance is no longer available")
 
-    class SlottedWidgetCapturingRenderer:
-        __slots__ = ("deleted_wrapper", "widget")
+    class Renderer:
+        if capture in ("slots", "deleted-wrapper"):
+            __slots__ = ("deleted_wrapper", "widget")
 
-        def __init__(self, widget: QWidget) -> None:
-            if deleted_wrapper:
+        def __init__(self, owner):
+            if capture == "deleted-wrapper":
                 self.deleted_wrapper = DeletedWrapper()
-            self.widget = widget
+            self.widget = owner
 
-        def __call__(self) -> Figure:
+        def __call__(self):
             self.widget.objectName()
             called.set()
             return Figure()
 
-    view._render_figure_async(
-        SlottedWidgetCapturingRenderer(captured_widget),
-        error_context="slotted callable QWidget",
-    )
-
+    callback = render if capture == "closure" else Renderer(widget)
+    view._render_figure_async(callback, error_context="captured QWidget")
     assert not called.is_set()
     assert view._render_cleanup_owner.active_worker is None
     assert "Saliency could not be rendered" in view.error_label.text()

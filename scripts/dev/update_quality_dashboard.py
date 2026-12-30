@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
+from scripts.dev.evidence_io import same_json
 from scripts.dev.handoff_evidence_recorder import (
     DOSSIER_NAME,
     SCHEMA_VERSION,
@@ -45,11 +46,11 @@ def _read_object(path: Path) -> dict[str, Any]:
 def _verify_prior_results(dossier: dict, profile: str, source: dict) -> tuple[str, ...]:
     prior = handoff_profile_check_ids(profile)[:-1]
     if (
-        dossier.get("schema_version") != SCHEMA_VERSION
+        not same_json(dossier.get("schema_version"), SCHEMA_VERSION)
         or dossier.get("profile") != profile
     ):
         raise HandoffEvidenceError("Handoff dossier schema or profile is invalid.")
-    if dossier.get("source_identity") != source:
+    if not same_json(dossier.get("source_identity"), source):
         raise HandoffEvidenceError("Handoff evidence belongs to a different source.")
     checks = dossier.get("checks")
     if (
@@ -70,8 +71,8 @@ def _verify_prior_results(dossier: dict, profile: str, source: dict) -> tuple[st
             or record.get("failure_reason") != ""
             or record.get("passed") is not True
             or record.get("source_stable") is not True
-            or record.get("source_before") != source
-            or record.get("source_after") != source
+            or not same_json(record.get("source_before"), source)
+            or not same_json(record.get("source_after"), source)
         ):
             raise HandoffEvidenceError(f"Prior handoff gate is not passing: {key}.")
     return prior
@@ -140,11 +141,9 @@ def write_summary(args: argparse.Namespace) -> None:
     )
     if failures:
         raise HandoffEvidenceError("; ".join(failures))
-    if (
-        read_checkout_identity(ROOT, expected_branch=branch, require_upstream=True)
-        != checkout
-        or collect_source_identity(ROOT, refresh=True) != before
-    ):
+    if read_checkout_identity(
+        ROOT, expected_branch=branch, require_upstream=True
+    ) != checkout or not same_json(collect_source_identity(ROOT, refresh=True), before):
         raise HandoffEvidenceError("Checkout changed while reading handoff results.")
 
     report = {

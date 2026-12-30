@@ -1,5 +1,6 @@
 """Deterministic retrieval and shutdown observation for real Qt controllers."""
 
+from threading import Event, Lock
 from typing import Any
 
 from tests.qt_lifecycle import EmptyRagLifecycle
@@ -110,3 +111,49 @@ class DeferredRagLifecycle(EmptyRagLifecycle):
 
     def permit_final_cleanup(self) -> None:
         self._close_outcomes[:] = [True]
+
+
+def blocking_generation(timeout, *, release_timeout=2, allow_cancel=True):
+    started = Event()
+    cancellation = Event()
+    release = Event()
+
+    class BlockingEngine:
+        def __init__(self) -> None:
+            self.config = LLMConfig()
+            self.config.timeout = timeout
+            self.active_backend = self
+            self.restart_required = False
+            self.close_calls = 0
+            self.calls = 0
+            self.active = 0
+            self.max_active = 0
+            self.lock = Lock()
+
+        def generate_stream(self, _messages, *, profile):
+            del profile
+            with self.lock:
+                self.calls += 1
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            started.set()
+            release.wait(timeout=release_timeout)
+            try:
+                yield "done"
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+        def cancel_generation(self, *, wait_timeout: float) -> bool:
+            del wait_timeout
+            cancellation.set()
+            return allow_cancel and release.is_set()
+
+        def close(self, *, wait_timeout=0.0):
+            self.close_calls += 1
+            if not allow_cancel:
+                self.active_backend = None
+                return True
+            return release.is_set()
+
+    return started, cancellation, release, BlockingEngine()

@@ -6,10 +6,10 @@ import contextlib
 import math
 import warnings
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Protocol, cast
+from typing import Any, NamedTuple, Protocol, cast
 
 import mne
 import numpy as np
@@ -116,6 +116,9 @@ def _require_equal_annotation_counts(
         )
 
 
+_TimestampKey = tuple[float, float, str, tuple[str, ...], str, bool]
+
+
 @dataclass(frozen=True)
 class _TimestampRow:
     """One normalized external timestamp row before MNE attachment."""
@@ -128,16 +131,11 @@ class _TimestampRow:
     ch_names: tuple[str, ...]
     use_as_class: bool
 
-    def annotation_key(self) -> tuple[float, float, str, tuple[str, ...]]:
-        return _annotation_key(
-            onset=self.onset,
-            duration=self.duration,
-            description=self.description,
-            ch_names=self.ch_names,
-        )
+    def annotation(self) -> _Annotation:
+        return _Annotation(self.description, self.ch_names, self.onset, self.duration)
 
-    def exact_key(self) -> tuple[float, float, str, tuple[str, ...], str, bool]:
-        return (*self.annotation_key(), self.raw_label, self.use_as_class)
+    def exact_key(self) -> _TimestampKey:
+        return (*self.annotation().key(), self.raw_label, self.use_as_class)
 
 
 def _normalize_label_value(value: Any) -> Any:
@@ -149,8 +147,6 @@ def _normalize_label_value(value: Any) -> Any:
 
 def _coerce_event_code(value: Any) -> int | None:
     """Preserve integer-like labels as event IDs when possible."""
-    value = _normalize_label_value(value)
-
     if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
         return int(value)
 
@@ -169,19 +165,45 @@ def _coerce_event_code(value: Any) -> int | None:
     return None
 
 
-def _annotation_key(
-    *,
-    onset: float,
-    duration: float,
-    description: str,
-    ch_names: tuple[str, ...],
-) -> tuple[float, float, str, tuple[str, ...]]:
-    return (
-        round(float(onset), 12),
-        round(float(duration), 12),
-        str(description),
-        tuple(ch_names),
-    )
+class _Annotation(NamedTuple):
+    """MNE fields in semantic comparison order, with unrounded times."""
+
+    description: str
+    ch_names: tuple[str, ...]
+    onset: float
+    duration: float
+
+    def merge_order(
+        self, source_rank: int
+    ) -> tuple[float, int, float, str, tuple[str, ...]]:
+        return self.onset, source_rank, self.duration, self.description, self.ch_names
+
+    def key(self) -> tuple[float, float, str, tuple[str, ...]]:
+        return (
+            round(self.onset, 12),
+            round(self.duration, 12),
+            self.description,
+            self.ch_names,
+        )
+
+
+def _annotation_rows(
+    annotations: mne.Annotations, *, first_time: float = 0.0
+) -> Iterator[_Annotation]:
+    for index, (onset, duration, description) in enumerate(
+        zip(
+            annotations.onset,
+            annotations.duration,
+            annotations.description,
+            strict=True,
+        )
+    ):
+        yield _Annotation(
+            str(description),
+            tuple(str(name) for name in annotations.ch_names[index]),
+            float(onset) - first_time,
+            float(duration),
+        )
 
 
 def _merge_external_annotations(
@@ -199,72 +221,24 @@ def _merge_external_annotations(
     against those external annotation keys. Rows sort by onset with external
     labels first, then duration, description, channel names, and original position.
     """
-    rows: list[dict[str, Any]] = []
+    ranked: list[tuple[int, _Annotation]] = []
     seen_keys: set[tuple[float, float, str, tuple[str, ...]]] = set()
+    for rank, source in enumerate((external, existing)):
+        for row in _annotation_rows(source):
+            key = row.key()
+            if rank == 1 and key in seen_keys:
+                continue
+            seen_keys.add(key)
+            ranked.append((rank, row))
 
-    for index, (onset, duration, description) in enumerate(
-        zip(external.onset, external.duration, external.description, strict=True)
-    ):
-        ch_names = tuple(str(item) for item in external.ch_names[index])
-        key = _annotation_key(
-            onset=float(onset),
-            duration=float(duration),
-            description=str(description),
-            ch_names=ch_names,
-        )
-        seen_keys.add(key)
-        rows.append(
-            {
-                "onset": float(onset),
-                "duration": float(duration),
-                "description": str(description),
-                "ch_names": ch_names,
-                "source_rank": 0,
-                "source_index": index,
-            }
-        )
-
-    for index, (onset, duration, description) in enumerate(
-        zip(existing.onset, existing.duration, existing.description, strict=True)
-    ):
-        ch_names = tuple(str(item) for item in existing.ch_names[index])
-        key = _annotation_key(
-            onset=float(onset),
-            duration=float(duration),
-            description=str(description),
-            ch_names=ch_names,
-        )
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        rows.append(
-            {
-                "onset": float(onset),
-                "duration": float(duration),
-                "description": str(description),
-                "ch_names": ch_names,
-                "source_rank": 1,
-                "source_index": index,
-            }
-        )
-
-    rows.sort(
-        key=lambda row: (
-            row["onset"],
-            row["source_rank"],
-            row["duration"],
-            row["description"],
-            row["ch_names"],
-            row["source_index"],
-        )
-    )
-    orig_time = existing.orig_time or external.orig_time
+    # Stable sorting preserves source order for otherwise identical rows.
+    ranked.sort(key=lambda pair: pair[1].merge_order(pair[0]))
     return mne.Annotations(
-        onset=[row["onset"] for row in rows],
-        duration=[row["duration"] for row in rows],
-        description=[row["description"] for row in rows],
-        orig_time=orig_time,
-        ch_names=[row["ch_names"] for row in rows],
+        onset=[row.onset for _, row in ranked],
+        duration=[row.duration for _, row in ranked],
+        description=[row.description for _, row in ranked],
+        orig_time=existing.orig_time or external.orig_time,
+        ch_names=[row.ch_names for _, row in ranked],
     )
 
 
@@ -406,7 +380,7 @@ def _normalize_timestamp_rows(
         raise ValueError(
             "Stored EEG sample bounds are unavailable for timestamp labels."
         )
-    rows = {}
+    rows: dict[_TimestampKey, _TimestampRow] = {}
     for source_index, raw_item in enumerate(label_list, start=1):
         if not isinstance(raw_item, dict):
             raise ValueError(f"Timestamp label row {source_index} is not a row record.")
@@ -480,39 +454,6 @@ def _events_from_timestamp_rows(
     return np.asarray(event_rows, dtype=int).reshape((-1, 3)), event_id
 
 
-def _attached_relative_annotation_rows(
-    annotations: mne.Annotations,
-    *,
-    first_time: float,
-) -> list[tuple[str, tuple[str, ...], float, float]]:
-    return sorted(
-        [
-            (
-                str(description),
-                tuple(str(name) for name in annotations.ch_names[index]),
-                float(onset) - first_time,
-                float(duration),
-            )
-            for index, (onset, duration, description) in enumerate(
-                zip(
-                    annotations.onset,
-                    annotations.duration,
-                    annotations.description,
-                    strict=True,
-                )
-            )
-        ]
-    )
-
-
-def _reviewed_annotation_rows(
-    rows: list[_TimestampRow],
-) -> list[tuple[str, tuple[str, ...], float, float]]:
-    return sorted(
-        (row.description, row.ch_names, row.onset, row.duration) for row in rows
-    )
-
-
 def _require_matching_reviewed_annotations(
     applied: mne.Annotations,
     rows: list[_TimestampRow],
@@ -530,30 +471,21 @@ def _require_matching_reviewed_annotations(
         raise ValueError(
             "MNE timestamp annotation output did not match every reviewed row.",
         )
-    expected = _reviewed_annotation_rows(rows)
-    produced = _attached_relative_annotation_rows(
-        applied,
-        first_time=first_time,
-    )
-    for expected_row, produced_row in zip(expected, produced, strict=True):
-        expected_description, expected_channels, expected_onset, expected_duration = (
-            expected_row
-        )
-        produced_description, produced_channels, produced_onset, produced_duration = (
-            produced_row
-        )
+    expected = sorted(row.annotation() for row in rows)
+    produced = sorted(_annotation_rows(applied, first_time=first_time))
+    for before, after in zip(expected, produced, strict=True):
         if (
-            produced_description != expected_description
-            or produced_channels != expected_channels
+            after.description != before.description
+            or after.ch_names != before.ch_names
             or not math.isclose(
-                produced_onset,
-                expected_onset,
+                after.onset,
+                before.onset,
                 rel_tol=0.0,
                 abs_tol=_MNE_ANNOTATION_TIME_TOLERANCE_SECONDS,
             )
             or not math.isclose(
-                produced_duration,
-                expected_duration,
+                after.duration,
+                before.duration,
                 rel_tol=0.0,
                 abs_tol=_MNE_ANNOTATION_TIME_TOLERANCE_SECONDS,
             )
@@ -610,7 +542,7 @@ class EventLoader:
 
     """
 
-    def __init__(self, raw: Raw):
+    def __init__(self, raw: Raw) -> None:
         """Initialize the EventLoader.
 
         Args:
@@ -626,69 +558,30 @@ class EventLoader:
         self._external_annotations: mne.Annotations | None = None
 
     def smart_filter(self, target_count: int) -> list[int]:
-        """Suggest event IDs whose count best matches a target trial count.
-
-        Uses a simple closest-count heuristic over the raw data's event IDs.
-
-        Args:
-            target_count: Desired number of trials.
-
-        Returns:
-            List containing the single best-matching event ID, or empty
-            if no events exist.
-
-        """
+        """Suggest the closest count, preferring the first observed ID on ties."""
         if not self.raw.has_event():
             return []
-
         events, _ = self.raw.get_event_list()
-        # Count occurrences of each event ID
         counts = Counter(events[:, -1])
-
-        # Simple heuristic: Find single ID with closest count
-        best_id = None
-        min_diff = float("inf")
-
-        for eid, count in counts.items():
-            diff = abs(count - target_count)
-            if diff < min_diff:
-                min_diff = diff
-                best_id = eid
-
-        # Returns the single best matching event ID
-        if best_id is not None:
-            return [best_id]
-        return []
+        if not counts:
+            return []
+        return [min(counts, key=lambda code: abs(counts[code] - target_count))]
 
     def create_event(
         self,
         event_name_map: Mapping[Any, str],
         selected_event_ids: list[int] | None = None,
     ) -> tuple[np.ndarray | None, dict[str, int] | None]:
-        """Create event array and event ID mapping from loaded labels.
+        """Prepare MNE events and names without mutating the recording.
 
-        Dispatches to Timestamp Mode or Sequence Mode based on the format
-        of ``label_list``.
-
-        Args:
-            event_name_map: Mapping from numeric event codes to event names.
-            selected_event_ids: List of EEG event IDs to filter triggers
-                by before alignment (Sequence Mode only).
-
-        Returns:
-            Tuple of ``(events, event_id)`` where events is an
-            ``(n_events, 3)`` array and event_id is ``{name: int}``,
-            or ``(None, None)`` on failure.
-
-        Raises:
-            ValueError: If no labels have been loaded, if the raw data has
-                no events for sequence alignment, or if an event name is empty.
-
+        Timestamp rows use the recording time axis. Sequence labels align to
+        the selected event IDs in EEG order and must match their count.
+        Invalid inputs raise ValueError and preserve the previous draft.
         """
         if self.label_list is None:
             raise ValueError("No label has been loaded.")
 
-        # --- Timestamp Mode ---
+        merged_annotations = applied_external_annotations = None
         if (
             isinstance(self.label_list, list)
             and len(self.label_list) > 0
@@ -711,24 +604,30 @@ class EventLoader:
                 existing=existing_annotations,
                 external=applied_external_annotations,
             )
+        else:
+            events, event_id = self._sequence_events(
+                np.array(self.label_list), event_name_map, selected_event_ids
+            )
 
-            self.events = events
-            self.event_id = event_id
-            self.annotations = merged_annotations
-            self._external_annotations = applied_external_annotations
-            return events, event_id
+        # Replace the whole draft only after the new placement succeeds.
+        self.events = events
+        self.event_id = event_id
+        self.annotations = merged_annotations
+        self._external_annotations = applied_external_annotations
+        return events, event_id
 
-        # --- Sequence Mode ---
-        # label_list is ndarray or list of ints
-        labels = np.array(self.label_list)
+    def _sequence_events(
+        self,
+        labels: np.ndarray,
+        event_name_map: Mapping[Any, str],
+        selected_event_ids: list[int] | None,
+    ) -> tuple[np.ndarray, dict[str, int]]:
         if labels.ndim > 1 and labels.shape[1] == 3:
             # Already in MNE format (e.g. from GDF)
             events = labels
             event_id = {
                 event_name_map.get(i, str(i)): i for i in np.unique(events[:, -1])
             }
-            self.events = events
-            self.event_id = event_id
             return events, event_id
 
         # Pure Sequence of Labels
@@ -736,72 +635,22 @@ class EventLoader:
         if len(labels) == 0:
             raise ValueError("Loaded labels are empty.")
 
-        # Get EEG Triggers
         if not self.raw.has_event():
             raise ValueError("Raw data has no events for sequence alignment.")
-
         eeg_events, _ = self.raw.get_event_list()
-
-        # Filter EEG Triggers
         if selected_event_ids is not None:
-            mask = np.isin(eeg_events[:, -1], selected_event_ids)
-            filtered_eeg_events = eeg_events[mask]
-        else:
-            filtered_eeg_events = eeg_events
-        if len(filtered_eeg_events) == 0:
+            eeg_events = eeg_events[np.isin(eeg_events[:, -1], selected_event_ids)]
+        if len(eeg_events) == 0:
             raise ValueError("No EEG events matched the selected event filter.")
 
-        if len(filtered_eeg_events) != len(labels):
+        if len(eeg_events) != len(labels):
             raise ValueError(
                 "Label count does not match selected EEG event count: "
                 f"{len(labels)} label row(s), "
-                f"{len(filtered_eeg_events)} selected EEG event(s).",
+                f"{len(eeg_events)} selected EEG event(s).",
             )
 
-        # Count validation guarantees a one-to-one mapping in reviewed order.
-        new_events = np.zeros((len(labels), 3), dtype=int)
-        new_events[:, :2] = filtered_eeg_events[:, :2]
-        normalized_labels = [_normalize_label_value(label) for label in labels]
-
-        label_to_code: dict[Any, int] = {}
-        code_to_name: dict[int, str] = {}
-        used_codes: set[int] = set()
-        next_code = 1
-
-        for row_index, label in enumerate(normalized_labels):
-            if label in label_to_code:
-                code = label_to_code[label]
-            else:
-                preferred_code = _coerce_event_code(label)
-                if preferred_code is not None and preferred_code not in used_codes:
-                    code = preferred_code
-                else:
-                    while next_code in used_codes:
-                        next_code += 1
-                    code = next_code
-                    next_code += 1
-
-                label_to_code[label] = code
-                used_codes.add(code)
-
-                name = event_name_map.get(label, str(label))
-                if not name.strip():
-                    raise ValueError("Event name cannot be empty.")
-                code_to_name[code] = name
-
-            new_events[row_index, -1] = code
-
-        new_event_id = {
-            name: code
-            for code, name in sorted(
-                code_to_name.items(),
-                key=lambda item: item[0],
-            )
-        }
-
-        self.events = new_events
-        self.event_id = new_event_id
-        return new_events, new_event_id
+        return _bind_sequence_codes(eeg_events, labels, event_name_map)
 
     def apply(self) -> None:
         """Apply the loaded event data to the raw data.
@@ -855,3 +704,33 @@ class EventLoader:
             self.raw.set_event(self.events, self.event_id)
         else:
             raise ValueError("No label/events generated to apply.")
+
+
+def _bind_sequence_codes(
+    eeg_events: np.ndarray, labels: np.ndarray, event_name_map: Mapping[Any, str]
+) -> tuple[np.ndarray, dict[str, int]]:
+    # Count validation guarantees a one-to-one mapping in reviewed order.
+    new_events = np.zeros((len(labels), 3), dtype=int)
+    new_events[:, :2] = eeg_events[:, :2]
+
+    label_to_code: dict[Any, int] = {}
+    code_to_name: dict[int, str] = {}
+    next_code = 1
+
+    for row_index, raw_label in enumerate(labels):
+        label = _normalize_label_value(raw_label)
+        if label not in label_to_code:
+            code = _coerce_event_code(label)
+            if code is None or code in code_to_name:
+                while next_code in code_to_name:
+                    next_code += 1
+                code = next_code
+            name = event_name_map.get(label, str(label))
+            if not name.strip():
+                raise ValueError("Event name cannot be empty.")
+            label_to_code[label] = code
+            code_to_name[code] = name
+        new_events[row_index, -1] = label_to_code[label]
+
+    new_event_id = {code_to_name[code]: code for code in sorted(code_to_name)}
+    return new_events, new_event_id

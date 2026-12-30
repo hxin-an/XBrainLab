@@ -6,14 +6,28 @@ from PyQt6.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
     QDialogButtonBox,
+    QFrame,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTableWidget,
+    QWidget,
 )
 
 from XBrainLab.ui.components.presentation import apply_dark_table_palette
 from XBrainLab.ui.styles import icon_path
 from XBrainLab.ui.styles.theme import Theme
+
+
+def dialog_scroll_area(name: str, parent: QWidget | None = None) -> QScrollArea:
+    """Keep form content vertically scrollable above a fixed dialog footer."""
+    scroll = QScrollArea(parent)
+    scroll.setObjectName(name)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+    return scroll
 
 
 def normalize_dialog_button_box(

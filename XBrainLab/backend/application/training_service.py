@@ -21,8 +21,9 @@ from XBrainLab.backend.training.option import (
     TrainingEvaluation,
     TrainingOption,
     class_map_fingerprint,
+    fold_class_weighting,
     normalize_class_weight_mode,
-    resolve_class_weighting,
+    validate_auc_selection,
     validate_custom_class_weight_names,
 )
 from XBrainLab.backend.training.state import (
@@ -60,20 +61,22 @@ from .resource_guard import (
     preview_training_resources,
 )
 from .results import ErrorType, HandlerResult
-from .state import ApplicationStateSnapshot
+from .state import (
+    ApplicationStateSnapshot,
+    DatasetStateSnapshot,
+    has_validation_samples,
+)
 from .training_recommendation import TrainingRecommendationService
 from .training_resource_receipt import (
     TrainingResourceReceiptAuthority,
 )
-from .training_runtime import TrainingCommandRuntimePort
+from .training_runtime import TrainingCommandRuntimePort, TrainingRuntimeContext
 from .training_snapshot import (
     model_name as snapshot_model_name,
 )
 from .training_snapshot import (
     model_params_snapshot,
-)
-from .training_snapshot import (
-    model_signal_context_snapshot as build_model_signal_context_snapshot,
+    model_signal_context_snapshot,
 )
 from .training_snapshot import (
     training_option_snapshot as build_training_option_snapshot,
@@ -103,7 +106,6 @@ class TrainingCommandService:
         training: Any,
         training_runtime: TrainingCommandRuntimePort,
         dataset_generation: Callable[[], DatasetGenerationCommandService],
-        get_state: Callable[[], ApplicationStateSnapshot],
         recommendation: TrainingRecommendationService | None = None,
         resource_refinement_provider: (
             Callable[[ConfigureTrainingCommand], tuple[TrainingResourceRefinement, ...]]
@@ -113,15 +115,45 @@ class TrainingCommandService:
         self.training = training
         self.training_runtime = training_runtime
         self._dataset_generation = dataset_generation
-        self._get_state = get_state
         self._recommendation = recommendation
         self._resource_refinement_provider = resource_refinement_provider
         self._resource_receipts = TrainingResourceReceiptAuthority()
 
-    def handle_configure_training(self, command: Command) -> HandlerResult:
+    def handle_configure_training(
+        self, command: Command, before: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, ConfigureTrainingCommand):
             raise TypeError("Invalid command for configure_training")
 
+        option = self._training_option(command, before)
+        holder: ModelHolder | None = None
+        if command.model_name:
+            holder = self.build_model_holder(
+                command.model_name,
+                command.model_params,
+                pretrained_weight_path=command.pretrained_weight_path,
+                signal_context=model_signal_context_snapshot(self.training),
+            )
+
+        self.training_runtime.apply_configuration(
+            model_holder=holder,
+            training_option=option,
+        )
+        if option is None:
+            return f"Model configured: {command.model_name}."
+        if self._recommendation is not None:
+            self._note_submission(command, self._recommendation)
+        diagnostics: dict[str, Any] = {
+            "training_option": build_training_option_snapshot(option),
+        }
+        if holder is not None:
+            diagnostics["model_name"] = snapshot_model_name(holder)
+        return "Training configured.", diagnostics
+
+    def _training_option(
+        self, command: ConfigureTrainingCommand, before: ApplicationStateSnapshot
+    ) -> TrainingOption | None:
+        """Validate even model-only command fields before changing configuration."""
         option_values = (command.epoch, command.batch_size, command.learning_rate)
         wants_option = (
             not command.model_name
@@ -144,109 +176,98 @@ class TrainingCommandService:
             command.evaluation_option,
         )
 
-        option: TrainingOption | None = None
-        if wants_option:
-            training_input = normalize_training_input(
-                {
-                    "epoch": command.epoch,
-                    "batch_size": command.batch_size,
-                    "learning_rate": command.learning_rate,
-                }
-            )
-            weight_mode = normalize_class_weight_mode(command.class_weight_mode)
-            class_identity = None
-            custom_weights = dict(command.custom_class_weights)
-            if weight_mode is not ClassWeightMode.OFF:
-                class_map = self._current_class_map()
-                class_identity = class_map_fingerprint(class_map)
-                if weight_mode is ClassWeightMode.CUSTOM:
-                    try:
-                        custom_weights = validate_custom_class_weight_names(
-                            custom_weights,
-                            class_map,
-                        )
-                    except ValueError as exc:
-                        raise PreconditionError(str(exc)) from exc
-            option = TrainingOption(
-                output_dir=command.output_dir,
-                optim=optim_class,
-                optim_params=dict(command.optimizer_params),
-                use_cpu=use_cpu,
-                gpu_idx=gpu_idx,
-                epoch=training_input.epoch,
-                bs=training_input.batch_size,
-                lr=training_input.learning_rate,
-                checkpoint_epoch=save_checkpoints_every,
-                evaluation_option=evaluation_option,
-                repeat_num=repeat,
-                seed=command.seed,
-                class_weight_mode=weight_mode,
-                custom_class_weights=custom_weights,
-                class_map_fingerprint_value=class_identity,
-                early_stopping_enabled=command.early_stopping_enabled,
-                early_stopping_patience=command.early_stopping_patience,
-                early_stopping_min_delta=command.early_stopping_min_delta,
-            )
-            try:
-                instantiate_optimizer(optim_class, option.optim_params, lr=option.lr)
-            except (TypeError, ValueError) as exc:
-                raise PreconditionError(f"Optimizer configuration: {exc}") from exc
-            self._validate_early_stopping_admission(option)
-
-        holder: ModelHolder | None = None
-        if command.model_name:
-            holder = self.build_model_holder(
-                command.model_name,
-                command.model_params,
-                pretrained_weight_path=command.pretrained_weight_path,
-                signal_context=self._model_signal_context(),
-            )
-
-        self.training_runtime.apply_configuration(
-            model_holder=holder,
-            training_option=option,
+        if not wants_option:
+            return None
+        training_input = normalize_training_input(
+            {
+                "epoch": command.epoch,
+                "batch_size": command.batch_size,
+                "learning_rate": command.learning_rate,
+            }
         )
-        if option is not None and self._recommendation is not None:
-            refinements: tuple[TrainingResourceRefinement, ...] = ()
-            if (
-                self._resource_refinement_provider is not None
-                and training_submission_resource_preview_receipt(command) is not None
-            ):
-                refinement_command = command
-                if not command.model_name:
-                    current_model = (
-                        self.training_runtime.resource_context().model_holder
-                    )
-                    # Settings-only commands retain the saved model. Bind the
-                    # receipt comparison to that model without reapplying it.
-                    refinement_command = replace(
-                        command,
-                        model_name=snapshot_model_name(current_model),
-                        model_params=model_params_snapshot(current_model),
-                    )
-                refinements = self._resource_refinement_provider(refinement_command)
-            edited_fields = training_submission_edited_fields(command)
-            if refinements:
-                self._recommendation.note_configuration_submitted(
-                    edited_fields,
-                    refinements=refinements,
-                )
-            else:
-                self._recommendation.note_configuration_submitted(edited_fields)
-        if option is None:
-            return f"Model configured: {command.model_name}."
-        diagnostics: dict[str, Any] = {
-            "training_option": build_training_option_snapshot(option),
-        }
-        if holder is not None:
-            diagnostics["model_name"] = snapshot_model_name(holder)
-        return "Training configured.", diagnostics
+        weight_mode, custom_weights, class_identity = self._class_weight_settings(
+            command, before.epoch.event_ids
+        )
+        option = TrainingOption(
+            output_dir=command.output_dir,
+            optim=optim_class,
+            optim_params=dict(command.optimizer_params),
+            use_cpu=use_cpu,
+            gpu_idx=gpu_idx,
+            epoch=training_input.epoch,
+            bs=training_input.batch_size,
+            lr=training_input.learning_rate,
+            checkpoint_epoch=save_checkpoints_every,
+            evaluation_option=evaluation_option,
+            repeat_num=repeat,
+            seed=command.seed,
+            class_weight_mode=weight_mode,
+            custom_class_weights=custom_weights,
+            class_map_fingerprint_value=class_identity,
+            early_stopping_enabled=command.early_stopping_enabled,
+            early_stopping_patience=command.early_stopping_patience,
+            early_stopping_min_delta=command.early_stopping_min_delta,
+        )
+        try:
+            instantiate_optimizer(optim_class, option.optim_params, lr=option.lr)
+        except (TypeError, ValueError) as exc:
+            raise PreconditionError(f"Optimizer configuration: {exc}") from exc
+        self._validate_evaluation(option, before.dataset)
 
-    def _current_class_map(self) -> dict[int, str]:
+        return option
+
+    def _class_weight_settings(
+        self, command: ConfigureTrainingCommand, event_ids: dict[str, int] | None
+    ) -> tuple[ClassWeightMode, dict[str, float], str | None]:
+        weight_mode = normalize_class_weight_mode(command.class_weight_mode)
+        class_identity = None
+        custom_weights = dict(command.custom_class_weights)
+        if weight_mode is not ClassWeightMode.OFF:
+            class_map = self._current_class_map(event_ids)
+            class_identity = class_map_fingerprint(class_map)
+            if weight_mode is ClassWeightMode.CUSTOM:
+                try:
+                    custom_weights = validate_custom_class_weight_names(
+                        custom_weights,
+                        class_map,
+                    )
+                except ValueError as exc:
+                    raise PreconditionError(str(exc)) from exc
+        return weight_mode, custom_weights, class_identity
+
+    def _note_submission(
+        self,
+        command: ConfigureTrainingCommand,
+        recommendation: TrainingRecommendationService,
+    ) -> None:
+        refinements: tuple[TrainingResourceRefinement, ...] = ()
+        if (
+            self._resource_refinement_provider is not None
+            and training_submission_resource_preview_receipt(command) is not None
+        ):
+            refinement_command = command
+            if not command.model_name:
+                current_model = self.training_runtime.resource_context().model_holder
+                # Settings-only commands retain the saved model. Bind the
+                # receipt comparison to that model without reapplying it.
+                refinement_command = replace(
+                    command,
+                    model_name=snapshot_model_name(current_model),
+                    model_params=model_params_snapshot(current_model),
+                )
+            refinements = self._resource_refinement_provider(refinement_command)
+        edited_fields = training_submission_edited_fields(command)
+        if refinements:
+            recommendation.note_configuration_submitted(
+                edited_fields,
+                refinements=refinements,
+            )
+        else:
+            recommendation.note_configuration_submitted(edited_fields)
+
+    @staticmethod
+    def _current_class_map(event_ids: dict[str, int] | None) -> dict[int, str]:
         """Read the reviewed epoch class map from the application publication."""
-        state = self._get_state()
-        epoch = getattr(state, "epoch", None)
-        event_ids = getattr(epoch, "event_ids", None)
         if not isinstance(event_ids, dict):
             raise PreconditionError("Reviewed epoch class mapping is unavailable.")
         class_map: dict[int, str] = {}
@@ -315,6 +336,7 @@ class TrainingCommandService:
         context = replace(
             self.training_runtime.resource_context(), datasets=tuple(datasets)
         )
+        self._validate_evaluation(context.training_option, context.datasets)
         preflight = check_training_resource_preflight(
             context.datasets, context.training_option, context.model_holder
         )
@@ -338,8 +360,8 @@ class TrainingCommandService:
         receipt_reused: bool,
     ) -> tuple[str, dict[str, Any]]:
         """Start training after the application transaction commits its split."""
-        self._validate_class_weighting_start_admission()
-        self._validate_early_stopping_admission()
+        context = self.training_runtime.resource_context()
+        self._validate_class_weighting_start_admission(context)
         handoff_generation = self.training.start_training(
             append=command.append,
             interactive=True,
@@ -374,72 +396,57 @@ class TrainingCommandService:
             },
         )
 
-    def _validate_class_weighting_start_admission(self) -> None:
+    @staticmethod
+    def _validate_class_weighting_start_admission(
+        context: TrainingRuntimeContext,
+    ) -> None:
         """Block stale maps or zero-count classes before runtime mutation."""
-        context = self.training_runtime.resource_context()
         option = context.training_option
         if not isinstance(option, TrainingOption):
             return
         try:
-            mode = normalize_class_weight_mode(
-                getattr(option, "class_weight_mode", ClassWeightMode.OFF)
-            )
-        except ValueError as exc:
-            raise PreconditionError(str(exc)) from exc
-        try:
+            # Reject an invalid stored mode even before the first fold exists.
+            if not context.datasets:
+                normalize_class_weight_mode(option.class_weight_mode)
             for dataset in context.datasets:
-                epoch_data = dataset.get_epoch_data()
-                resolve_class_weighting(
-                    mode=mode,
-                    custom_class_weights=getattr(option, "custom_class_weights", None),
-                    class_map_fingerprint_value=getattr(
-                        option, "class_map_fingerprint", None
-                    ),
-                    class_map=dict(epoch_data.get_label_map()),
-                    labels=epoch_data.get_label_list(),
-                    train_mask=dataset.train_mask,
-                )
+                fold_class_weighting(option, dataset)
         except (AttributeError, TypeError, ValueError) as exc:
             raise PreconditionError(str(exc)) from exc
 
-    def _validate_early_stopping_admission(
-        self,
-        option: TrainingOption | None = None,
+    @staticmethod
+    def _validate_evaluation(
+        option: TrainingOption | None, datasets: DatasetStateSnapshot | Sequence[Any]
     ) -> None:
-        """Require proven validation samples for proposed or active settings."""
-        context = self.training_runtime.resource_context()
-        proposed_option = option is not None
-        option = option if proposed_option else context.training_option
-        if not isinstance(option, TrainingOption) or not option.early_stopping_enabled:
+        """Settings may precede a split. Starting needs a checkpoint on every fold."""
+        if not isinstance(option, TrainingOption):
             return
         if option.evaluation_option is TrainingEvaluation.LAST_EPOCH:
-            raise PreconditionError(
-                "Early stopping requires a validation evaluation option"
-            )
-        if proposed_option:
-            dataset_state = self._get_state().dataset
-            summary = (
-                dataset_state.active_split_summary
-                if dataset_state.split_materialized
-                else dataset_state.split_preview_summary
-            )
-            count_key = (
-                "val_count" if dataset_state.split_materialized else "validation_count"
-            )
-            validation_count = (
-                summary.get(count_key) if isinstance(summary, dict) else None
-            )
-            if (
-                type(validation_count) is int
-                and validation_count > 0
-                and (dataset_state.split_materialized or dataset_state.split_spec_saved)
-            ):
+            if option.early_stopping_enabled:
+                raise PreconditionError(
+                    "Early stopping requires a validation evaluation option"
+                )
+            return
+
+        if isinstance(datasets, DatasetStateSnapshot):
+            if not option.early_stopping_enabled:
                 return
+            ready = has_validation_samples(datasets)
+        else:
+            ready = bool(datasets) and all(np.any(fold.val_mask) for fold in datasets)
+            if ready and option.evaluation_option is TrainingEvaluation.VAL_AUC:
+                try:
+                    for fold in datasets:
+                        validate_auc_selection(option, fold)
+                except ValueError as exc:
+                    raise PreconditionError(str(exc)) from exc
+        if ready:
+            return
+        if option.early_stopping_enabled:
             raise PreconditionError("Early stopping requires a validation split")
-        if not context.datasets or any(
-            not np.any(dataset.val_mask) for dataset in context.datasets
-        ):
-            raise PreconditionError("Early stopping requires a validation split")
+        raise PreconditionError(
+            "This evaluation needs validation data in every split. "
+            "Choose Last epoch in Training Settings or enable validation."
+        )
 
     def handle_discard_training_preparation(self, command: Command) -> HandlerResult:
         """Discard warning confirmation and candidate without active mutation."""
@@ -548,10 +555,11 @@ class TrainingCommandService:
         owned_work_checkpoint("Training preview model holder ready")
         return holder
 
-    def handle_clear_training_history(self, command: Command) -> HandlerResult:
+    def handle_clear_training_history(
+        self, command: Command, before: ApplicationStateSnapshot
+    ) -> HandlerResult:
         if not isinstance(command, ClearTrainingHistoryCommand):
             raise TypeError("Invalid command for clear_training_history")
-        before = self._get_state().evaluation
         self.training.clear_history()
         try:
             self.training.notify("training_updated")
@@ -560,9 +568,9 @@ class TrainingCommandService:
         return (
             "Training history cleared.",
             {
-                "plan_count_before": before.total_plans,
-                "run_count_before": before.total_runs,
-                "finished_run_count_before": before.finished_runs,
+                "plan_count_before": before.evaluation.total_plans,
+                "run_count_before": before.evaluation.total_runs,
+                "finished_run_count_before": before.evaluation.finished_runs,
             },
         )
 
@@ -575,13 +583,12 @@ class TrainingCommandService:
         signal_context: dict[str, Any] | None = None,
     ) -> ModelHolder:
         """Build a detached holder through the same catalog used by configure."""
-        model_spec = get_model_spec(model_name, signal_context=signal_context)
+        model_spec = get_model_spec(
+            model_name, signal_context=signal_context, model_params=model_params
+        )
         return ModelHolder.from_spec(
             model_spec, dict(model_params), pretrained_weight_path
         )
-
-    def _model_signal_context(self) -> dict[str, Any] | None:
-        return build_model_signal_context_snapshot(self.training)
 
     @staticmethod
     def _resolve_optimizer(name: str) -> type[torch.optim.Optimizer]:
@@ -601,16 +608,8 @@ class TrainingCommandService:
             return True, None
         if normalized in {"auto", "cuda", "gpu"}:
             return False, 0
-        if normalized.startswith("cuda:"):
-            try:
-                index = int(normalized.split(":", 1)[1])
-            except (TypeError, ValueError):
-                raise ValueError(f"Unknown training device: {device}") from None
-            if index < 0:
-                raise ValueError(f"Unknown training device: {device}")
-            return False, index
         try:
-            index = int(normalized)
+            index = int(normalized.removeprefix("cuda:"))
         except ValueError:
             raise ValueError(f"Unknown training device: {device}") from None
         if index < 0:

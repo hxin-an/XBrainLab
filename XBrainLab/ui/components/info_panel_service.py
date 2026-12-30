@@ -7,11 +7,9 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
-from PyQt6 import sip
-from PyQt6.QtCore import QObject
-
 from XBrainLab.backend.application import ApplicationViewPublication
 from XBrainLab.backend.utils.logger import logger
+from XBrainLab.ui.async_command_runner import qt_object_deleted
 
 
 class InfoPanelService:
@@ -46,27 +44,18 @@ class InfoPanelService:
         return rendered
 
     def _render(self, panel, summary: Mapping[str, str | None]) -> bool:
-        if self._is_deleted_qobject(panel):
+        if qt_object_deleted(panel):
             self._listeners.discard(panel)
             return True
         try:
             panel.render_summary(summary)
         except Exception as exc:
-            if isinstance(exc, RuntimeError) and self._is_deleted_qobject(panel):
+            if isinstance(exc, RuntimeError) and qt_object_deleted(panel):
                 self._listeners.discard(panel)
                 return True
             logger.exception("Aggregate Information render failed")
             return False
         return True
-
-    @staticmethod
-    def _is_deleted_qobject(panel: Any) -> bool:
-        if not isinstance(panel, QObject):
-            return False
-        try:
-            return bool(sip.isdeleted(panel))
-        except (RuntimeError, TypeError):
-            return False
 
 
 def summary_values(rows: Sequence[Mapping[str, Any]] | None) -> dict[str, str | None]:

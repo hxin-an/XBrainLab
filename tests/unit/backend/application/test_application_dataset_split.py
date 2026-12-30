@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -61,7 +60,7 @@ def test_saving_split_without_confirmation_preserves_existing_inputs(existing):
         previous = _split(service)
         manager.datasets = [previous]
     else:
-        previous = MagicMock()
+        previous = service.study.get_datasets_generator(_split(service).config)
         manager.dataset_generator = previous
     service.get_state()
     capability = service.get_capabilities().get(CommandName.CONFIGURE_DATASET_SPLIT)
@@ -94,20 +93,15 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     manager.dataset_generator = old_generator
     service.study.training_manager.trainer = old_trainer
 
-    replacement = _split(service)
-    generator = SimpleNamespace(generate=lambda: [replacement])
     failure = RuntimeError("dataset publication failed")
 
     def fail_after_partial_publication(datasets, *, force_update):
         assert force_update
-        assert datasets == [replacement]
+        assert tuple(datasets) == candidate.datasets
         manager.datasets = datasets
-        manager.dataset_generator = generator
+        manager.dataset_generator = candidate.candidate_publication.dataset_generator
         raise failure
 
-    monkeypatch.setattr(
-        service.study, "get_datasets_generator", lambda config: generator
-    )
     monkeypatch.setattr(manager, "set_datasets", fail_after_partial_publication)
 
     assert service.execute(SaveDatasetSplitCommand()).ok is True
@@ -138,29 +132,27 @@ def test_deferred_dataset_replacement_failure_restores_previous_training_state(
     ],
 )
 def test_dataset_change_blocks_while_training_is_running(command, reason):
-    if isinstance(command, SaveDatasetSplitCommand):
-        service = _split_service(recording=True)
-    else:
-        service = ApplicationService(Study())
-        service.study.data_manager.datasets = [MagicMock()]
+    service = _split_service(recording=True)
+    previous = _split(service)
+    service.study.data_manager.datasets = [previous]
     service.study.training_manager.is_training = MagicMock(return_value=True)
-    service.training.clean_datasets = MagicMock()
     result = service.execute(command)
     assert result.failed is True
     assert result.error_type == ErrorType.PRECONDITION
     assert reason in result.message
-    service.training.clean_datasets.assert_not_called()
+    assert service.study.datasets == [previous]
+    assert result.state.dataset.split_spec_saved is False
 
 
-def test_training_split_preparation_fails_for_empty_or_leaking_splits():
+def test_training_split_preparation_fails_for_empty_or_leaking_splits(monkeypatch):
     service = _split_service()
     leaking = _split(service, "bad_split")
     leaking.val_mask[:] = False
     leaking.val_mask[1] = True
     leaking.test_mask[:] = False
-    generator = MagicMock()
-    generator.generate.return_value = [leaking]
-    service.study.get_datasets_generator = MagicMock(return_value=generator)
+    from XBrainLab.backend.splitting.allocation import DatasetGenerator
+
+    monkeypatch.setattr(DatasetGenerator, "generate", lambda self: [leaking])
 
     saved = service.execute(
         SaveDatasetSplitCommand(split_strategy="trial"),
@@ -187,21 +179,13 @@ def test_training_split_preparation_fails_for_empty_or_leaking_splits():
 
 def test_training_split_preparation_rolls_back_stale_apply():
     service = _split_service()
-    replacement_dataset = _split(service)
     replacement_trainer = Trainer([])
-
-    def prepare_after_new_trainer_started():
-        service.study.training_manager.trainer = replacement_trainer
-        return [replacement_dataset]
-
-    generator = MagicMock()
-    generator.generate.side_effect = prepare_after_new_trainer_started
-    service.study.get_datasets_generator = MagicMock(return_value=generator)
 
     saved = service.execute(SaveDatasetSplitCommand())
 
     assert saved.ok is True
     candidate = service.dataset_generation.prepare_saved_split_candidate()
+    service.study.training_manager.trainer = replacement_trainer
     with pytest.raises(ApplicationError):
         service.dataset_generation.commit_prepared_split(candidate)
     state = service.get_state()
@@ -213,10 +197,6 @@ def test_training_split_preparation_rolls_back_stale_apply():
 
 def test_training_split_preparation_audits_custom_trial_protocol():
     service = _split_service()
-    dataset = _split(service, "trial_split")
-    generator = MagicMock()
-    generator.generate.return_value = [dataset]
-    service.study.get_datasets_generator = MagicMock(return_value=generator)
     saved = service.execute(
         SaveDatasetSplitCommand(
             split_config={

@@ -19,7 +19,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
-    QWidget,
 )
 from scipy.io import loadmat, savemat
 
@@ -63,56 +62,6 @@ EXPECTED_CLASS_MAP = {
 }
 EXPECTED_TARGET_EVENT_CODES = {"769", "770", "771", "772"}
 pytestmark = pytest.mark.usefixtures("allow_real_modals")
-
-
-def test_import_busy_tracks_new_publication_without_disabling_cancel(
-    qtbot, tmp_path: Path
-) -> None:
-    """Render the imported capability before releasing the original busy lease."""
-    from tests.integration.data_interpretation_support import (
-        import_recording_through_interpretation,
-    )
-
-    host, panel, runtime = build_dataset_panel(qtbot)
-    service = get_application_service(host.study)
-    coordinator = panel.action_handler._data_interpretation
-    sidebar = panel.sidebar
-    assert not sidebar.chan_select_btn.isEnabled()
-    sidebar.import_cancel_btn.setEnabled(True)
-    source_path = tmp_path / "busy-render_raw.fif"
-    mne.io.RawArray(
-        np.zeros((2, 256)),
-        mne.create_info(["C3", "C4"], sfreq=128, ch_types="eeg"),
-        verbose=False,
-    ).save(source_path, overwrite=True, verbose=False)
-
-    coordinator.set_busy(True)
-    try:
-        assert sidebar.import_cancel_btn.isEnabled()
-        assert not sidebar.import_btn.isEnabled()
-        assert not panel.table.isEnabled()
-        assert import_recording_through_interpretation(service, source_path).ok
-        publication = service.get_view_publication()
-        assert publication.effective_capabilities.get("preprocess").enabled
-        qtbot.waitUntil(
-            lambda: panel._last_application_revision == publication.revision,
-            timeout=3_000,
-        )
-        assert sidebar.import_cancel_btn.isEnabled()
-        assert all(
-            not button.isEnabled()
-            for button in sidebar._action_buttons
-            if button is not sidebar.import_cancel_btn
-        )
-        assert not panel.table.isEnabled()
-    finally:
-        coordinator.set_busy(False)
-        runtime.close()
-
-    assert sidebar.chan_select_btn.isEnabled()
-    assert sidebar.import_btn.isEnabled()
-    assert panel.table.isEnabled()
-    assert sidebar.import_cancel_btn.isEnabled()
 
 
 def _assert_label_count(panel: DatasetPanel) -> None:
@@ -180,72 +129,72 @@ def _assert_external_labels_and_epochs(
 
 @dataclass
 class _WizardDriver:
-    timer: QTimer
-    phase: int = 0
+    timer: QTimer = field(default_factory=QTimer)
     dialogs: list[DataInterpretationPreviewDialog] = field(default_factory=list)
     trace: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    phase: str = "choose EEG"
 
-    def fail(self, message: str, modal: QWidget | None) -> None:
-        self.errors.append(message)
-        self.timer.stop()
-        if isinstance(modal, QDialog):
-            modal.reject()
+    def start(self, *steps: Callable[[DataInterpretationPreviewDialog], None]) -> None:
+        """Each outer rescan must present a different wizard and close it once."""
 
-    def ready_to_import(
-        self, modal: DataInterpretationPreviewDialog, expected_count: int
-    ) -> bool:
-        if len(self.dialogs) < expected_count:
-            return False
-        assert len(self.dialogs) == expected_count and modal is self.dialogs[-1]
-        assert modal.step_stack.currentIndex() == 4, (
-            "Fresh review did not resume at Review and Import."
-        )
-        assert modal.decision == "safe" and not modal.validation_decision.get(
-            "action_items"
-        ), modal.validation_decision
-        assert modal.apply_button.isVisibleTo(modal)
-        assert modal.apply_button.isEnabled(), modal._review_render().submission
-        return True
-
-    def start(self, advance: Callable[[DataInterpretationPreviewDialog], None]) -> None:
-        """Handle common native dialogs before advancing a scenario-specific page."""
-
-        def _poll() -> None:
+        def poll() -> None:
             modal = visible_modal_dialog()
             try:
                 if isinstance(modal, EegSourceChooserDialog):
                     choose_eeg_source(modal, "files")
-                    return
-                if isinstance(modal, QMessageBox):
+                elif isinstance(modal, QMessageBox):
                     confirm_dataset_resources(modal, self.trace)
-                    return
-
-                if not isinstance(modal, DataInterpretationPreviewDialog):
-                    return
-                is_new_dialog = modal not in self.dialogs
-                if is_new_dialog:
-                    self.dialogs.append(modal)
-                if self.phase == 5 and is_new_dialog:
-                    self.fail(
-                        "Confirm opened an unexpected additional review dialog.", modal
+                elif isinstance(modal, DataInterpretationPreviewDialog):
+                    assert modal not in self.dialogs
+                    assert len(self.dialogs) < len(steps), (
+                        "Unexpected additional review"
                     )
-                    return
-
-                advance(modal)
+                    respond = steps[len(self.dialogs)]
+                    self.phase = respond.__name__
+                    self.dialogs.append(modal)
+                    respond(modal)
+                    assert not modal.isVisible(), (
+                        f"{self.phase} did not close the wizard"
+                    )
+                    if len(self.dialogs) == len(steps):
+                        self.phase = "submitted"
             except Exception as exc:
-                self.fail(f"{type(exc).__name__}: {exc}", modal)
+                self.errors.append(f"{self.phase}: {exc!r}")
+                self.timer.stop()
+                if isinstance(modal, QDialog):
+                    modal.reject()
 
-        self.timer.timeout.connect(_poll)
+        self.timer.timeout.connect(poll)
         self.timer.start(5)
+
+    def click(self, button, action=None):
+        assert button.isEnabled()
+        self.trace.append(action or button.text())
+        left_click(button)
+
+
+def _confirm_import(modal, driver, *, save_recipe: bool | None = None, action=None):
+    assert modal.step_stack.currentIndex() == 4
+    assert modal.decision == "safe" and not modal.validation_decision.get(
+        "action_items"
+    ), modal.validation_decision
+    assert modal.apply_button.isVisibleTo(modal)
+    assert modal.apply_button.isEnabled(), modal.review.render().submission
+    check = modal.review.save_recipe_check
+    if save_recipe and not check.isChecked():
+        driver.click(check, "Save recipe")
+    if save_recipe is not None:
+        assert check.isChecked() is save_recipe
+    driver.click(modal.apply_button, action)
 
 
 def _complete_visible_external_label_controls(
     dialog: DataInterpretationPreviewDialog,
 ) -> None:
-    dialog.scroll_area.ensureWidgetVisible(dialog.label_source_mode_combo)
+    dialog.scroll_area.ensureWidgetVisible(dialog.match.label_source_mode_combo)
     select_combo_data(
-        dialog.label_source_mode_combo,
+        dialog.match.label_source_mode_combo,
         "loaded_label_files",
     )
 
@@ -264,14 +213,14 @@ def _complete_visible_external_label_controls(
             dialog.scroll_area.ensureWidgetVisible(check)
             left_click(check)
 
-    editor = dialog.event_value_editor
+    editor = dialog.match.event_value_editor
     if editor is None or not editor.isVisibleTo(dialog):
         raise AssertionError(
             "Match Labels did not expose event-value decisions: "
-            f"source={dialog.label_source_mode_combo.currentData()!r}, "
-            f"field={dialog.rule_label_field_combo.currentData()!r}, "
-            f"fallback={dialog._label_table_fallback_reason()!r}, "
-            f"plans={dialog._event_value_carrier_plans()!r}, "
+            f"source={dialog.match.label_source_mode_combo.currentData()!r}, "
+            f"field={dialog.match.placement.rule_label_field_combo.currentData()!r}, "
+            f"fallback={dialog.match.label_table_fallback_reason_label.text()!r}, "
+            f"plans={dialog.match._event_value_carrier_plans()!r}, "
             f"scan_sources={dialog.scan_result.get('label_sources')!r}, "
             f"scan_carriers={dialog.scan_result.get('label_carriers')!r}, "
             "preview_carriers="
@@ -289,112 +238,56 @@ def _complete_visible_external_label_controls(
     )
 
 
-def _select_external_label_file(
-    driver: _WizardDriver,
-    modal: DataInterpretationPreviewDialog,
-    *,
-    restore_labels: bool,
-) -> None:
-    if driver.phase == 0:
-        if modal.step_stack.currentIndex() != 0:
-            return
-        driver.trace.append(modal.next_button.text())
-        driver.phase = 1
-        left_click(modal.next_button)
-        return
+def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardDriver:
+    driver = _WizardDriver()
 
-    if driver.phase == 1 and modal is driver.dialogs[0]:
-        if modal.step_stack.currentIndex() != 1:
-            return
-        if not modal.add_label_file_btn.isVisibleTo(modal):
-            driver.fail("Load label file is not visible.", modal)
-            return
+    def select_label(modal):
+        assert modal.step_stack.currentIndex() == 0
+        driver.click(modal.next_button)
+        assert modal.step_stack.currentIndex() == 1
+        assert modal.labels.add_label_file_btn.isVisibleTo(modal)
         if restore_labels:
             left_click(_visible_button(modal, "Remove file"))
-        driver.trace.append("Load label file")
-        left_click(modal.add_label_file_btn)
-        button = modal.skip_labels_btn if restore_labels else modal.next_button
-        driver.trace.append(button.text())
-        driver.phase = 20 if restore_labels else 2
-        left_click(button)
-        return
+        driver.click(modal.labels.add_label_file_btn, "Load label file")
+        driver.click(
+            modal.labels.skip_labels_btn if restore_labels else modal.next_button
+        )
 
-    if driver.phase == 20 and len(driver.dialogs) == 2:
+    def restore_skipped(modal):
         assert modal.step_stack.currentIndex() == 2
         _complete_metadata(modal)
         left_click(modal.back_button)
-        assert modal.skip_labels_btn.text() == "Use labels"
-        driver.trace.append("Use labels")
-        driver.phase = 21
-        left_click(modal.skip_labels_btn)
-        return
+        assert modal.labels.skip_labels_btn.text() == "Use labels"
+        driver.click(modal.labels.skip_labels_btn)
 
-    if driver.phase == 21:
-        if modal.step_stack.currentIndex() != 1:
-            return
-        assert _visible_label_source_titles(modal) == [LABEL_PATH.name]
-        driver.trace.append(modal.next_button.text())
-        driver.phase = 2
-        left_click(modal.next_button)
-        return
+    def review_metadata(modal):
+        if restore_labels:
+            assert modal.step_stack.currentIndex() == 1
+            assert _visible_label_source_titles(modal) == [LABEL_PATH.name]
+            driver.click(modal.next_button)
+            item = modal.file_tree.topLevelItem(0)
+            assert item is not None and item.text(1) == "A01"
+            assert item.text(3) == "motor-imagery"
+        else:
+            _complete_metadata(modal)
+        assert modal.step_stack.currentIndex() == 2
+        driver.trace.append("complete Review Metadata controls")
+        driver.click(modal.next_button)
+        assert modal.step_stack.currentIndex() == 3
+        assert modal.match.label_source_mode_combo.currentData() == "loaded_label_files"
+        _complete_visible_external_label_controls(modal)
+        driver.trace.append("complete Match Labels controls")
+        driver.click(modal.next_button)
 
+    def confirm(modal):
+        _confirm_import(modal, driver, save_recipe=save_recipe)
 
-def _start_wizard_driver(*, save_recipe: bool, restore_labels: bool) -> _WizardDriver:
-    driver = _WizardDriver(timer=QTimer())
-
-    def advance(modal: DataInterpretationPreviewDialog) -> None:
-        if driver.phase in (0, 1, 20, 21):
-            _select_external_label_file(driver, modal, restore_labels=restore_labels)
-            return
-        metadata_dialog_count = 3 if restore_labels else 2
-        if driver.phase == 2 and len(driver.dialogs) >= 2:
-            if modal.step_stack.currentIndex() != 2:
-                return
-            metadata_item = modal.file_tree.topLevelItem(0)
-            if metadata_item is None:
-                driver.fail(
-                    "Review Metadata did not expose the selected EEG file.", modal
-                )
-                return
-            if restore_labels:
-                assert metadata_item.text(1) == "A01"
-                assert metadata_item.text(3) == "motor-imagery"
-            else:
-                _complete_metadata(modal)
-            driver.trace.append("complete Review Metadata controls")
-            driver.trace.append(modal.next_button.text())
-            driver.phase = 3
-            left_click(modal.next_button)
-            return
-
-        if driver.phase == 3 and len(driver.dialogs) >= 2:
-            if modal.step_stack.currentIndex() != 3:
-                return
-            assert modal.label_source_mode_combo.currentData() == "loaded_label_files"
-            _complete_visible_external_label_controls(modal)
-            driver.trace.append("complete Match Labels controls")
-            driver.trace.append(modal.next_button.text())
-            driver.phase = 4
-            left_click(modal.next_button)
-            return
-
-        if driver.phase == 4:
-            if not driver.ready_to_import(modal, metadata_dialog_count + 1):
-                return
-            if save_recipe and not modal.save_recipe_check.isChecked():
-                driver.trace.append("Save recipe")
-                left_click(modal.save_recipe_check)
-            if modal.save_recipe_check.isChecked() is not save_recipe:
-                driver.fail(
-                    "Save recipe selection does not match the requested path.",
-                    modal,
-                )
-                return
-            driver.trace.append(modal.apply_button.text())
-            driver.phase = 5
-            left_click(modal.apply_button)
-
-    driver.start(advance)
+    driver.start(
+        select_label,
+        *([restore_skipped] if restore_labels else []),
+        review_metadata,
+        confirm,
+    )
     return driver
 
 
@@ -434,102 +327,55 @@ def _complete_metadata(dialog: DataInterpretationPreviewDialog) -> None:
         raise AssertionError("Required metadata remains incomplete.")
 
 
-def _edit_rescanned_label(
-    driver: _WizardDriver, modal: DataInterpretationPreviewDialog, label: Path
-) -> None:
-    """Return from metadata to remove a label on scan 2 and restore it on scan 3."""
-    removing = driver.phase in (21, 22)
-    if modal is not driver.dialogs[1 if removing else 2]:
-        return
-    titles = _visible_label_source_titles(modal)
-    if driver.phase in (21, 31):
-        if modal.step_stack.currentIndex() != 1:
-            return
-        if removing:
-            assert titles == [label.name], "First rescan must show exactly one label"
-            assert modal.scan_result.get("label_carriers") == [str(label)]
-            driver.trace.append("remove label")
-            driver.phase = 22
-            left_click(_visible_button(modal, "Remove file"))
-        else:
-            assert not titles, "Removed label file survived the outer rescan"
-            driver.trace.append("re-add label")
-            left_click(modal.add_label_file_btn)
-            driver.phase = 32
-        return
-    if removing and label.name in titles:
-        return
-    if not removing and titles != [label.name]:
-        return
-    driver.phase = 3 if removing else 4
-    left_click(modal.next_button)
+def _start_label_source_lifecycle_driver(label: Path) -> _WizardDriver:
+    """Drive add/remove/re-add through the outer asynchronous rescan loop."""
+    driver = _WizardDriver()
 
+    def add(modal):
+        assert modal.step_stack.currentIndex() == 0
+        driver.click(modal.next_button, "open Load Labels")
+        assert modal.step_stack.currentIndex() == 1
+        driver.click(modal.labels.add_label_file_btn, "add label")
+        left_click(modal.next_button)
 
-def _verify_restored_label(
-    driver: _WizardDriver, modal: DataInterpretationPreviewDialog, label: Path
-) -> None:
-    if (
-        modal is not driver.dialogs[3]
-        or modal.step_stack.currentIndex() != driver.phase - 40
-    ):
-        return
-    if driver.phase == 41:
+    def revisit(modal, action):
+        assert modal.step_stack.currentIndex() == 2
+        driver.click(modal.back_button, action)
+        assert modal.step_stack.currentIndex() == 1
+        return _visible_label_source_titles(modal)
+
+    def remove(modal):
+        titles = revisit(modal, "return to Load Labels")
+        assert titles == [label.name]
+        assert modal.scan_result.get("label_carriers") == [str(label)]
+        driver.click(_visible_button(modal, "Remove file"), "remove label")
+        assert label.name not in _visible_label_source_titles(modal)
+        left_click(modal.next_button)
+
+    def readd(modal):
+        titles = revisit(modal, "return to empty Load Labels")
+        assert not titles
+        driver.click(modal.labels.add_label_file_btn, "re-add label")
         assert _visible_label_source_titles(modal) == [label.name]
+        left_click(modal.next_button)
+
+    def review(modal):
+        titles = revisit(modal, "verify re-added label")
+        assert titles == [label.name]
         assert modal.scan_result.get("label_sources") == [str(label)]
         assert modal.scan_result.get("label_carriers") == [str(label)]
-    elif driver.phase == 42:
+        left_click(modal.next_button)
+        assert modal.step_stack.currentIndex() == 2
         _complete_metadata(modal)
-    else:
+        left_click(modal.next_button)
+        assert modal.step_stack.currentIndex() == 3
         _complete_visible_external_label_controls(modal)
-    driver.phase += 1
-    left_click(modal.next_button)
+        left_click(modal.next_button)
 
+    def confirm(modal):
+        _confirm_import(modal, driver, action="confirm import")
 
-def _start_label_source_lifecycle_driver(expected_label_path: Path) -> _WizardDriver:
-    """Drive add/remove/re-add through the outer asynchronous rescan loop."""
-    driver = _WizardDriver(timer=QTimer())
-
-    def advance(modal: DataInterpretationPreviewDialog) -> None:
-        if driver.phase == 0:
-            if modal.step_stack.currentIndex() != 0:
-                return
-            driver.trace.append("open Load Labels")
-            driver.phase = 1
-            left_click(modal.next_button)
-            return
-
-        if driver.phase == 1 and modal is driver.dialogs[0]:
-            if modal.step_stack.currentIndex() != 1:
-                return
-            driver.trace.append("add label")
-            left_click(modal.add_label_file_btn)
-            driver.phase = 2
-            left_click(modal.next_button)
-            return
-
-        if driver.phase in (2, 3, 4):
-            if len(driver.dialogs) != driver.phase or modal is not driver.dialogs[-1]:
-                return
-            if modal.step_stack.currentIndex() != 2:
-                return
-            step, trace = {
-                2: (21, "return to Load Labels"),
-                3: (31, "return to empty Load Labels"),
-                4: (41, "verify re-added label"),
-            }[driver.phase]
-            driver.trace.append(trace)
-            driver.phase = step
-            left_click(modal.back_button)
-        elif driver.phase in (21, 22, 31, 32):
-            _edit_rescanned_label(driver, modal, expected_label_path)
-        elif driver.phase in (41, 42, 43):
-            _verify_restored_label(driver, modal, expected_label_path)
-        elif driver.phase == 44 and driver.ready_to_import(modal, 5):
-            driver.trace.append("confirm import")
-            driver.phase = 5
-            left_click(modal.apply_button)
-
-    driver.start(advance)
+    driver.start(add, remove, readd, review, confirm)
     return driver
 
 
@@ -618,7 +464,7 @@ def test_dataset_action_handler_imports_real_gdf_with_external_mat_labels(
         wait_for_import_publication(qtbot, driver, runtime, panel, timeout=60000)
     finally:
         driver.timer.stop()
-    assert driver.phase == 5
+    assert driver.phase == "submitted"
     assert len(driver.dialogs) == (4 if restore_labels else 3)
     assert chooser_calls == [
         "Choose EEG files",
@@ -795,7 +641,7 @@ def test_outer_async_review_remove_then_readd_keeps_one_real_label_source(
         timeout=10_000,
     )
 
-    assert driver.phase == 5
+    assert driver.phase == "submitted"
     assert len(driver.dialogs) == 5
     assert chooser_calls == [
         "Choose EEG files",

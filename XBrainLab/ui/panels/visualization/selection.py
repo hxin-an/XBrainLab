@@ -12,6 +12,7 @@ from XBrainLab.backend.application.saliency_render import (
 )
 from XBrainLab.backend.application.state import (
     SaliencyClassCoverageSnapshot,
+    SaliencyMethodCoverageSnapshot,
     SaliencyRunCoverageSnapshot,
 )
 from XBrainLab.backend.evaluation.results import EvaluationCrossFoldIdentity
@@ -23,6 +24,10 @@ from XBrainLab.ui.product_language import fold_display_label, run_display_label
 class FoldGroup:
     plan_indexes: tuple[int, ...]
 
+    @classmethod
+    def from_run(cls, run: SaliencyCrossFoldIdentity) -> FoldGroup:
+        return cls(tuple(member.plan.plan_index for member in run.members))
+
 
 @dataclass(frozen=True, slots=True)
 class _FoldSummary:
@@ -32,6 +37,16 @@ class _FoldSummary:
     methods: tuple[str, ...]
     classes: tuple[SaliencyClassCoverageSnapshot, ...]
 
+    @property
+    def coverage(self) -> dict[str, SaliencyMethodCoverageSnapshot]:
+        """Expand class coverage only for the selected cross-fold run."""
+        return {
+            method: SaliencyMethodCoverageSnapshot(
+                method=method, available=True, complete=True, classes=list(self.classes)
+            )
+            for method in self.methods
+        }
+
     @classmethod
     def read(cls, choice: dict) -> _FoldSummary:
         identity = SaliencyCrossFoldIdentity.from_evaluation(
@@ -40,6 +55,17 @@ class _FoldSummary:
         methods, classes = choice.get("methods", []), choice.get("classes", [])
         if not isinstance(methods, list) or not isinstance(classes, list):
             raise ValueError("Invalid saliency methods or classes")
+        available = tuple(
+            SaliencyClassCoverageSnapshot(
+                class_index=int(item["class_index"]),
+                display_name=str(item["display_name"]),
+                event_code=item.get("event_code"),
+                store_key=item.get("store_key"),
+                available=True,
+            )
+            for item in classes
+            if isinstance(item, dict)
+        )
         return cls(
             identity,
             str(choice.get("display_name") or "All Folds"),
@@ -51,17 +77,7 @@ class _FoldSummary:
                 for method in methods
                 if isinstance(method, str) and method in ALL_SALIENCY_METHODS
             ),
-            tuple(
-                SaliencyClassCoverageSnapshot(
-                    class_index=int(item["class_index"]),
-                    display_name=str(item["display_name"]),
-                    event_code=item.get("event_code"),
-                    store_key=item.get("store_key"),
-                    available=True,
-                )
-                for item in classes
-                if isinstance(item, dict)
-            ),
+            available,
         )
 
 
@@ -86,7 +102,7 @@ class SaliencyChoices:
         if not added:
             return None
         newest = max(added, key=lambda run: run.members[-1].plan.plan_index)
-        return FoldGroup(tuple(member.plan.plan_index for member in newest.members))
+        return FoldGroup.from_run(newest)
 
     @classmethod
     def from_publication(
@@ -124,8 +140,7 @@ class SaliencyChoices:
             # The computed result replaces the placeholder for exactly the same run.
             choices.update(summaries(saliency))
         for cohort, summary in choices.items():
-            indexes = tuple(member.plan.plan_index for member in cohort.members)
-            group = FoldGroup(indexes)
+            group = FoldGroup.from_run(cohort)
             labels[group] = summary.display_name
             runs.setdefault(group, []).append((cohort, summary.run_label))
         for options in runs.values():

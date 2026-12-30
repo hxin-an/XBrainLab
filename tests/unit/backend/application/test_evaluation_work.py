@@ -6,6 +6,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
+from XBrainLab.backend.application import evaluation_work
 from XBrainLab.backend.application.evaluation_render import (
     EvaluationPlanIdentity,
     EvaluationRenderData,
@@ -13,7 +14,6 @@ from XBrainLab.backend.application.evaluation_render import (
     EvaluationRenderRequest,
     EvaluationSummaryIdentity,
 )
-from XBrainLab.backend.application.evaluation_work import EvaluationWorkController
 from XBrainLab.backend.application.owned_work import (
     OwnedOperationCancelledError,
     OwnedOperationClaimError,
@@ -71,10 +71,11 @@ def test_evaluation_work_uses_injected_registry_and_terminal_identity() -> None:
         observed["progress"] = registry.snapshot(operation_id)
         return _publication(request)
 
-    controller = EvaluationWorkController(registry=registry, render=render)
-    scheduled = controller.begin(_request())
+    scheduled = evaluation_work.begin(registry, _request())
 
-    publication = controller.run(scheduled.operation_id, _request())
+    publication = evaluation_work.run(
+        registry, render, scheduled.operation_id, _request()
+    )
 
     terminal = registry.snapshot(scheduled.operation_id)
     assert publication.request == _request()
@@ -102,12 +103,13 @@ def test_evaluation_work_cancel_is_lock_independent_and_retryable() -> None:
         owned_work_checkpoint("Pooling evaluation folds", completed=1, total=2)
         return _publication(request)
 
-    controller = EvaluationWorkController(registry=registry, render=blocking_render)
-    scheduled = controller.begin(_request())
+    scheduled = evaluation_work.begin(registry, _request())
 
     def run() -> None:
         try:
-            controller.run(scheduled.operation_id, _request())
+            evaluation_work.run(
+                registry, blocking_render, scheduled.operation_id, _request()
+            )
         except BaseException as exc:  # pragma: no branch - asserted below
             failures.append(exc)
 
@@ -125,14 +127,10 @@ def test_evaluation_work_cancel_is_lock_independent_and_retryable() -> None:
     assert isinstance(failures[0], OwnedOperationCancelledError)
     assert registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.CANCELLED
 
-    retry = controller.begin(_request(generation=4))
-    controller = EvaluationWorkController(
-        registry=registry,
-        render=_publication,
-    )
-    assert controller.run(retry.operation_id, _request(generation=4)).request == (
-        _request(generation=4)
-    )
+    retry = evaluation_work.begin(registry, _request(generation=4))
+    assert evaluation_work.run(
+        registry, _publication, retry.operation_id, _request(generation=4)
+    ).request == (_request(generation=4))
     assert registry.snapshot(retry.operation_id).phase is OwnedWorkPhase.COMPLETED
 
 
@@ -151,11 +149,10 @@ def test_evaluation_work_keeps_indeterminate_stage_without_unowned_heartbeat_thr
         release.wait(timeout=1.0)
         return _publication(request)
 
-    controller = EvaluationWorkController(registry=registry, render=blocking_render)
-    scheduled = controller.begin(_request())
+    scheduled = evaluation_work.begin(registry, _request())
     worker = Thread(
-        target=controller.run,
-        args=(scheduled.operation_id, _request()),
+        target=evaluation_work.run,
+        args=(registry, blocking_render, scheduled.operation_id, _request()),
         name="test-evaluation-heartbeat",
     )
     worker.start()
@@ -173,30 +170,24 @@ def test_evaluation_work_keeps_indeterminate_stage_without_unowned_heartbeat_thr
 
 def test_evaluation_work_operation_id_is_single_claim() -> None:
     registry = OwnedWorkRegistry()
-    controller = EvaluationWorkController(
-        registry=registry,
-        render=_publication,
-    )
     request = _request()
-    scheduled = controller.begin(request)
+    scheduled = evaluation_work.begin(registry, request)
 
-    controller.run(scheduled.operation_id, request)
+    evaluation_work.run(registry, _publication, scheduled.operation_id, request)
 
     with pytest.raises(OwnedOperationClaimError) as exc_info:
-        controller.run(scheduled.operation_id, request)
+        evaluation_work.run(registry, _publication, scheduled.operation_id, request)
     assert exc_info.value.reason == "terminal_replay"
 
 
 def test_evaluation_work_rejects_an_operation_for_a_different_request() -> None:
     registry = OwnedWorkRegistry()
-    controller = EvaluationWorkController(
-        registry=registry,
-        render=_publication,
-    )
-    scheduled = controller.begin(_request(generation=3))
+    scheduled = evaluation_work.begin(registry, _request(generation=3))
 
     with pytest.raises(OwnedOperationClaimError) as exc_info:
-        controller.run(scheduled.operation_id, _request(generation=4))
+        evaluation_work.run(
+            registry, _publication, scheduled.operation_id, _request(generation=4)
+        )
 
     assert exc_info.value.reason == "command_mismatch"
     assert registry.snapshot(scheduled.operation_id).phase is OwnedWorkPhase.FAILED

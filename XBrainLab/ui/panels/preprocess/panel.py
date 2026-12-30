@@ -36,8 +36,9 @@ class PreprocessPanel(BasePanel):
         parent=None,
         *,
         publication_port: ApplicationViewPublicationPort | None = None,
+        desktop_dispatch: bool = False,
     ):
-        super().__init__(parent=parent)
+        super().__init__(parent=parent, publication_port=publication_port)
         self._publication_port = resolve_application_port(self, publication_port)
 
         self.preview_widget = PreviewWidget(self)
@@ -48,7 +49,9 @@ class PreprocessPanel(BasePanel):
 
         self.preview_widget.request_plot_update.connect(self.update_plot_only)
 
-        self._subscribe_to_publications(self._publication_port)
+        self._subscribe_to_publications(
+            self._publication_port, desktop_dispatch=desktop_dispatch
+        )
         self.init_ui()
 
     def _application_publication_for_controls(
@@ -62,15 +65,12 @@ class PreprocessPanel(BasePanel):
 
     def import_is_finishing(self) -> bool:
         """Return whether Data Import still owns review or apply work."""
-        port = self._publication_port
-        if port is None:
-            return False
-        active_operation = getattr(port, "get_active_owned_operation", None)
-        if not callable(active_operation):
+        runtime = self.application_runtime
+        if runtime is None:
             return False
         try:
             return any(
-                active_operation(kind) is not None
+                runtime.get_active_owned_operation(kind) is not None
                 for kind in (OwnedWorkKind.IMPORT_REVIEW, OwnedWorkKind.IMPORT_APPLY)
             )
         except Exception:

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -19,7 +18,10 @@ from scripts.dev.pytest_completion_attestation import (
     build_attestation,
     write_attestation,
 )
-from scripts.dev.test_runtime_paths import windows_shard_basetemp
+from scripts.dev.test_runtime_paths import (
+    default_pytest_result_path,
+    windows_shard_basetemp,
+)
 
 OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER = "optional_public_fixture"
 _CONFIGURABLE_SKIP_MARKERS = (OPTIONAL_PUBLIC_FIXTURE_SKIP_MARKER,)
@@ -140,7 +142,9 @@ def _parse_args(
     argv: Sequence[str],
 ) -> tuple[Path | None, list[str], set[str], float | None]:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--result-json", type=Path)
+    parser.add_argument(
+        "--result-json", type=Path, default=default_pytest_result_path()
+    )
     parser.add_argument("--faulthandler-timeout", type=float)
     parser.add_argument(
         "--allow-skip-marker",
@@ -149,17 +153,11 @@ def _parse_args(
         default=[],
     )
     parser.add_argument("pytest_args", nargs=argparse.REMAINDER)
-    parsed = parser.parse_args(list(argv))
-    result_path = parsed.result_json
-    if result_path is None:
-        environment_path = os.environ.get("XBL_PYTEST_RESULT_JSON", "").strip()
-        result_path = Path(environment_path) if environment_path else None
-    pytest_args = list(parsed.pytest_args)
-    if pytest_args[:1] == ["--"]:
-        pytest_args = pytest_args[1:]
+    parsed = parser.parse_args(argv)
+    args = parsed.pytest_args
     return (
-        result_path,
-        pytest_args,
+        parsed.result_json,
+        args[1:] if args[:1] == ["--"] else args,
         set(parsed.allow_skip_marker),
         parsed.faulthandler_timeout,
     )

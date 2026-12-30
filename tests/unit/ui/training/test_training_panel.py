@@ -1,18 +1,19 @@
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from tests.unit.ui.panel_support import table_item
 from tests.unit.ui.publication_support import PublicationPort
 from XBrainLab.backend.application import (
-    ApplicationStateSnapshot,
-    ApplicationViewPublication,
     CapabilityPolicy,
     CommandCapability,
     CommandName,
     ErrorType,
+    QueryStateCommand,
+    get_application_service,
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.training.state import (
@@ -22,32 +23,31 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.backend.utils.observer import Observable
 from XBrainLab.ui.application_capabilities import (
     TRAINING_PROGRESS_UPDATED_EVENT,
-    TrainingQueryPort,
+    ApplicationUiRuntime,
 )
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 
 
 @pytest.fixture
-def training_panel(qtbot):
-    train = CommandName.TRAIN.value
-    publication = ApplicationViewPublication(
-        generation=1,
-        state=ApplicationStateSnapshot.empty(),
-        capabilities=CapabilityPolicy(
-            {
-                train: CommandCapability(
-                    command_name=train,
-                    enabled=False,
-                    reasons=["Training is not ready."],
-                )
-            }
-        ),
+def history_query():
+    """Use the real query unless a test supplies an unavailable or delayed history."""
+    with closing(get_application_service()) as service:
+        runtime = ApplicationUiRuntime(service.study)
+        with patch.object(service, "execute", wraps=service.execute) as query:
+            yield runtime, query
+
+
+@pytest.fixture
+def training_panel(qtbot, history_query):
+    runtime, query = history_query
+    publication = runtime.get_view_publication()
+    assert not publication.effective_capabilities.get(CommandName.TRAIN).enabled
+    port = PublicationPort(replace(publication, training_history=None))
+    panel = TrainingPanel(
+        query_port=runtime, publication_port=port, transient_port=port
     )
-    port = PublicationPort(publication)
-    query = MagicMock(spec_set=TrainingQueryPort)
-    panel = TrainingPanel(query_port=query, publication_port=port, transient_port=port)
     qtbot.addWidget(panel)
-    return panel, port, query.query_training_history
+    return panel, port, query
 
 
 def _history_failure(message):
@@ -86,15 +86,6 @@ def _terminal(publication, history, outcome, detail=None):
     )
 
 
-def _fail_without_history(training_panel, previous, detail):
-    panel, ports, query = training_panel
-    ports.publication = previous
-    panel.update_loop()
-    ports.publication = _terminal(previous, None, TrainingOutcomeState.FAILED, detail)
-    query.return_value = _history_failure("busy")
-    panel.update_panel()
-
-
 def _history_row(
     *, status="Running", epochs=(0.7,), run_index=0, losses=None, max_epochs=None
 ):
@@ -119,18 +110,17 @@ def _history_row(
     }
 
 
-def test_training_history_requires_a_publication(qtbot):
-    query = MagicMock()
+def test_training_history_requires_a_publication(qtbot, history_query):
+    runtime, query = history_query
     panel = TrainingPanel(
-        query_port=query,
+        query_port=runtime,
         publication_port=None,
-        action_port=MagicMock(),
+        action_port=runtime,
         transient_port=Observable(),
     )
     qtbot.addWidget(panel)
-
     assert panel._history_for_render() is None
-    query.query_training_history.assert_not_called()
+    query.assert_not_called()
 
 
 def test_history_button_tracks_its_own_decision_and_publication_loss(
@@ -164,6 +154,26 @@ def test_history_button_tracks_its_own_decision_and_publication_loss(
         assert not panel.sidebar.btn_start.isEnabled()
 
 
+def test_inline_controls_supersede_an_unrendered_history_update(training_panel):
+    panel, ports, _ = training_panel
+    initial = replace(ports.publication, training_history=())
+    ports.publication = initial
+    panel.update_panel()
+    assert not panel.sidebar.btn_start.isEnabled()
+    train = CommandName.TRAIN.value
+    ready = replace(
+        initial,
+        revision=3,
+        capabilities=CapabilityPolicy({train: CommandCapability(train, True)}),
+    )
+    ports.publish(replace(ready, revision=2, training_history=(_history_row(),)))
+    assert not panel.sidebar.btn_start.isEnabled()
+    ports.publish(ready)
+    assert panel._last_application_revision == 3
+    assert panel.sidebar.btn_start.isEnabled()
+    assert panel.history_table.rowCount() == 0
+
+
 def test_training_panel_acknowledges_unrelated_publication_without_redraw(
     qtbot, training_panel
 ):
@@ -192,6 +202,24 @@ def test_training_panel_acknowledges_unrelated_publication_without_redraw(
         update_panel.assert_not_called()
 
 
+def test_direct_refresh_uses_one_publication_for_controls_history_and_commit(
+    training_panel,
+):
+    panel, ports, query = training_panel
+    first = replace(ports.publication, training_history=(_history_row(),))
+    next_revision = _terminal(first, (), TrainingOutcomeState.COMPLETED)
+    with patch.object(
+        ports, "get_view_publication", side_effect=[first, next_revision]
+    ):
+        panel.update_panel()
+        assert table_item(panel.history_table, 0, 3).text() == "Running"
+        assert panel._last_application_revision == first.revision
+        panel.update_panel()
+        assert panel.history_table.rowCount() == 0
+        assert panel._last_application_revision == next_revision.revision
+    query.assert_not_called()
+
+
 def test_training_panel_reads_history_from_matching_publication(training_panel):
     panel, ports, query_history = training_panel
     query_history.side_effect = AssertionError("must not read mutable state")
@@ -202,7 +230,6 @@ def test_training_panel_reads_history_from_matching_publication(training_panel):
         ),
     )
     ports.publication = publication
-    panel._application_view_publication = publication
 
     rows = panel._history_for_render()
 
@@ -213,9 +240,10 @@ def test_training_panel_reads_history_from_matching_publication(training_panel):
 
 def test_training_panel_queries_history_at_matching_generation(training_panel):
     panel, _, query = training_panel
-    query.return_value = _history_result()
     assert panel._history_for_render() == []
-    query.assert_called_once_with(expected_publication_generation=1)
+    query.assert_called_once_with(
+        QueryStateCommand(query="training_history"), expected_publication_generation=1
+    )
 
 
 def test_training_panel_progress_event_refreshes_without_controller(
@@ -233,31 +261,20 @@ def test_training_panel_progress_event_refreshes_without_controller(
     assert panel.log_text.toPlainText().count("Training epoch 1:") == 1
 
 
+def _running(publication, history=None):
+    state = publication.state
+    training = replace(state.training, is_running=True)
+    return replace(
+        publication, state=replace(state, training=training), training_history=history
+    )
+
+
 def test_training_panel_renders_running_and_terminal_publication(training_panel):
     panel, ports, _ = training_panel
-    initial = ports.publication
-    started = replace(
-        initial,
-        state=replace(
-            initial.state, training=replace(initial.state.training, is_running=True)
-        ),
-    )
+    started = _running(ports.publication)
     panel._render_training_publication(started)
     assert panel.sidebar.btn_stop.isEnabled()
-
-    completed = replace(
-        started,
-        state=replace(
-            started.state,
-            training=replace(
-                started.state.training,
-                is_running=False,
-                terminal_outcome=TrainingTerminalOutcome(
-                    TrainingOutcomeState.COMPLETED
-                ),
-            ),
-        ),
-    )
+    completed = _terminal(started, None, TrainingOutcomeState.COMPLETED)
     panel._render_training_publication(completed)
     assert not panel.sidebar.btn_stop.isEnabled()
 
@@ -270,7 +287,6 @@ def test_training_panel_preserves_rendered_history_plots_and_logs_until_query_re
     row = _history_row(epochs=(0.7, 0.8))
     published = replace(initial, training_history=(deepcopy(row),))
     ports.publication = published
-    panel._application_view_publication = published
     panel.update_loop()
     before_log = panel.log_text.toPlainText()
     assert panel.history_table.rowCount() == 1
@@ -278,7 +294,6 @@ def test_training_panel_preserves_rendered_history_plots_and_logs_until_query_re
 
     unavailable = replace(published, generation=2, revision=2, training_history=None)
     ports.publication = unavailable
-    panel._application_view_publication = unavailable
     query.return_value = _history_failure("unavailable")
     panel.update_loop()
     assert panel.history_table.rowCount() == 1
@@ -298,13 +313,11 @@ def test_training_panel_clears_render_only_for_a_verified_empty_history(training
         ports.publication, training_history=(deepcopy(_history_row()),)
     )
     ports.publication = publication
-    panel._application_view_publication = publication
     panel.update_loop()
     assert panel.history_table.rowCount() == 1
 
     empty = replace(publication, generation=2, revision=2, training_history=())
     ports.publication = empty
-    panel._application_view_publication = empty
     panel.update_loop()
     assert panel.history_table.rowCount() == 0
     assert panel.current_plotting_identity is None
@@ -320,7 +333,6 @@ def test_training_panel_preserves_manual_history_selection_across_publication_up
     active = _history_row(run_index=1, epochs=(0.75,), losses=(0.55,), max_epochs=3)
     publication = replace(initial, training_history=(old, active))
     ports.publication = publication
-    panel._application_view_publication = publication
     panel.update_loop()
     assert panel.current_plotting_identity == (0, 1)
     panel.on_history_selection_changed({"plan_index": 0, "run_index": 0})
@@ -331,10 +343,41 @@ def test_training_panel_preserves_manual_history_selection_across_publication_up
         publication, generation=2, revision=2, training_history=(old, active)
     )
     ports.publication = refreshed
-    panel._application_view_publication = refreshed
     panel.update_loop()
     assert panel.current_plotting_identity == (0, 0)
     assert panel.tab_acc.train_vals == [0.7, 0.8]
+
+
+def test_log_only_updates_preserve_plots_and_changed_series_redraw(
+    qtbot, training_panel
+):
+    panel, ports, _ = training_panel
+    row = _history_row(epochs=(0.7, 0.8))
+    row["metrics"]["validation"] = {"loss": [0.5, None], "auc": [None, None]}
+
+    def publish(revision):
+        ports.publication = replace(
+            ports.publication,
+            revision=revision,
+            generation=revision,
+            training_history=(deepcopy(row),),
+        )
+        assert panel._on_application_view_publication_changed(ports.publication)
+        qtbot.waitUntil(lambda: panel._last_application_revision == revision)
+
+    publish(1)
+    original = panel.tab_loss.val_vals
+    assert original == [0.5, None]
+
+    row["metrics"]["validation"]["auc"][0] = 0.93
+    publish(2)
+    assert "auc=0.93" in panel.log_text.toPlainText()
+    assert panel.tab_loss.val_vals is original
+
+    row["metrics"]["validation"]["loss"][0] = 0.4
+    publish(3)
+    assert panel.tab_loss.val_vals == [0.4, None]
+    assert panel.current_plotting_identity == (0, 0)
 
 
 def test_training_panel_close_releases_metric_canvases(qtbot, training_panel):
@@ -364,7 +407,6 @@ def test_training_panel_delayed_transient_tick_keeps_terminal_render_idempotent(
         initial, (deepcopy(completed_row),), TrainingOutcomeState.COMPLETED
     )
     ports.publication = terminal
-    panel._application_view_publication = terminal
     panel._render_training_publication(terminal)
     panel.update_loop()
     before_log = panel.log_text.toPlainText()
@@ -380,32 +422,51 @@ def test_training_panel_delayed_transient_tick_keeps_terminal_render_idempotent(
     assert panel.sidebar.btn_stop.isEnabled() is False
 
 
-def test_training_panel_terminal_fallback_only_applies_while_history_is_unavailable(
-    training_panel,
-):
-    panel, ports, _ = training_panel
-    running = replace(ports.publication, training_history=(_history_row(),))
-    _fail_without_history(training_panel, running, "Final artifact export failed")
+@pytest.mark.parametrize("embedded", [True, False], ids=["published", "queried"])
+def test_history_fallback_preserves_detached_metrics(training_panel, embedded):
+    panel, ports, query = training_panel
+    row = _history_row()
+    if embedded:
+        ports.publication = replace(ports.publication, training_history=(row,))
+    else:
+        query.return_value = _history_result(row)
+    panel.update_panel()
 
-    assert table_item(panel.history_table, 0, 3).text() == "Failed"
-    assert "Final artifact export failed" in panel.log_text.toPlainText()
-    assert panel.tab_acc.train_vals == [0.7]
-    panel.close()
-
-
-@pytest.mark.parametrize("previous_status", ["Completed early", "Completed", "Pending"])
-def test_training_panel_terminal_fallback_does_not_guess_a_noncurrent_row(
-    training_panel, previous_status
-):
-    panel, ports, _ = training_panel
-    previous = replace(
-        ports.publication,
-        training_history=(_history_row(status=previous_status),),
+    row["metrics"]["train"]["accuracy"][0] = 0.19
+    ports.publication = _terminal(
+        ports.publication, None, TrainingOutcomeState.CANCELLED
     )
-    _fail_without_history(training_panel, previous, "New attempt failed")
+    query.return_value = _history_failure("busy")
+    panel.update_panel()
 
-    assert table_item(panel.history_table, 0, 3).text() == previous_status
-    assert panel._last_verified_history_rows[0]["status"] == previous_status
+    assert table_item(panel.history_table, 0, 3).text() == "Stopped"
+    assert table_item(panel.history_table, 0, 6).text() == "0.70%"
+    assert panel.tab_acc.train_vals == [0.7]
+    assert row["status"] == "Running"
+
+
+@pytest.mark.parametrize(
+    "status", ["Running", "Completed early", "Completed", "Pending"]
+)
+def test_failed_history_fallback_only_updates_the_current_run(training_panel, status):
+    panel, ports, query = training_panel
+    row = _history_row(status=status)
+    ports.publication = replace(ports.publication, training_history=(row,))
+    panel.update_loop()
+    detail = (
+        "Final artifact export failed" if status == "Running" else "New attempt failed"
+    )
+    ports.publication = _terminal(
+        ports.publication, None, TrainingOutcomeState.FAILED, detail
+    )
+    query.return_value = _history_failure("busy")
+    panel.update_panel()
+    expected = "Failed" if status == "Running" else status
+    assert table_item(panel.history_table, 0, 3).text() == expected
+    assert panel._last_verified_history_rows[0]["status"] == status
+    assert panel.tab_acc.train_vals == [0.7]
+    if status == "Running":
+        assert detail in panel.log_text.toPlainText()
     panel.close()
 
 
@@ -425,14 +486,7 @@ def test_zero_epoch_terminal_log_preserves_row_truth_and_historical_selection(
     old = _history_row(status="Completed early", epochs=(0.6,), run_index=0)
     old["status_detail"] = "Earlier run stopped early at epoch 1."
     active = _history_row(status="Running", epochs=(), run_index=1)
-    initial = ports.publication
-    running = replace(
-        initial,
-        state=replace(
-            initial.state, training=replace(initial.state.training, is_running=True)
-        ),
-        training_history=(old, active),
-    )
+    running = _running(ports.publication, (old, active))
     ports.publication = running
     panel.update_panel()
     if selection != "automatic":

@@ -2,20 +2,162 @@
 
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pytest
 
+from scripts.validation.training_evidence_fixture import write_training_ready_raw_fif
 from tests.integration import script_study as scripts
+from tests.integration.data_interpretation_support import embedded_left_right_choices
 from XBrainLab import Session
 from XBrainLab.backend.application.commands import (
     ApplyMontageCommand,
     ApplySmartParseCommand,
+    CreateEpochCommand,
     PreprocessCommand,
     RemoveFilesCommand,
+    ResetPreprocessCommand,
+    ScanSourceCommand,
     UpdateMetadataCommand,
 )
 from XBrainLab.backend.application.errors import ApplicationError
+
+
+@pytest.mark.parametrize("edit", ["subject", "session", "parse", "remove"])
+def test_edited_recordings_still_epoch_and_replay(tmp_path, edit):
+    for i in range(3):
+        write_training_ready_raw_fif(tmp_path / f"subject-{i}_raw.fif", seed=i)
+    with scripts.analysis() as (session, service):
+        session.import_data(
+            tmp_path, choices=embedded_left_right_choices(), confirmed=True
+        )
+        if edit == "remove":
+            session.remove_recordings([1, 1])
+            session.remove_recordings([0])
+        elif edit == "parse":
+            path = session.study.loaded_data_list[0].get_filepath()
+            session.apply_filename_metadata({path: ["parsed", "visit"]})
+        else:
+            session.set_recording_metadata([{"index": 0, edit: "edited"}])
+
+        review = service.get_state().interpretation
+        assert not review.has_applied_interpretation
+        assert not review.has_recipe
+        service.get_epoch_dialog_context().require_usable()
+        session.create_epochs(start_s=0, end_s=1)
+        epochs = session.study.epoch_data
+        assert epochs is not None
+        assert len(epochs.label) == (12 if edit == "remove" else 36)
+        assert set(epochs.label_map.values()) == {"left", "right"}
+        assert service.wait_for_background_tasks(timeout=5)
+        with scripts.analysis(scripts.export(service)) as (copy, _):
+            replay = copy.study.epoch_data
+            assert replay is not None
+            for name in ("data", "label", "subject", "session"):
+                np.testing.assert_array_equal(
+                    getattr(replay, name), getattr(epochs, name)
+                )
+
+
+def test_only_non_bids_progress_can_intervene_between_edits(tmp_path, monkeypatch):
+    for i in range(3):
+        write_training_ready_raw_fif(tmp_path / f"subject-{i}_raw.fif", seed=i)
+    with scripts.analysis() as (session, service):
+        session.import_data(
+            tmp_path, choices=embedded_left_right_choices(), confirmed=True
+        )
+        montage = service.bids_montage_preparation
+        run = montage._run
+        release = Event()
+
+        def delayed(work):
+            assert release.wait(5)
+            return run(work)
+
+        monkeypatch.setattr(montage, "_run", delayed)
+
+        def capture_pending(command, generation):
+            release.clear()
+            try:
+                result = service.execute(
+                    command, expected_publication_generation=generation
+                )
+                assert result.ok, result.message
+                pending = service.get_view_publication()
+                assert (
+                    pending.state.visualization.montage_preparation_state == "pending"
+                )
+            finally:
+                release.set()
+            assert montage.wait_for_idle(timeout=5)
+            settled = service.get_view_publication()
+            assert settled.generation == pending.generation + 1
+            assert (
+                settled.state.visualization.montage_preparation_state
+                == "not_applicable"
+            )
+            return pending.generation
+
+        first = capture_pending(
+            RemoveFilesCommand([1, 1]), service.get_view_publication().generation
+        )
+        second = capture_pending(RemoveFilesCommand([0]), first)
+        reset = ResetPreprocessCommand(confirmed=True)
+        stale = service.execute(reset, expected_publication_generation=second)
+        assert stale.failed and stale.diagnostics["stale_publication"]
+        updated = service.execute(
+            UpdateMetadataCommand(index=0, subject="edited"),
+            expected_publication_generation=second,
+        )
+        assert updated.ok, updated.message
+        generation = capture_pending(reset, service.get_view_publication().generation)
+        settled = service.get_view_publication()
+        result = service.execute(
+            CreateEpochCommand(t_min=0, t_max=1),
+            expected_publication_generation=generation,
+        )
+        assert result.ok, result.message
+        assert len(session.study.epoch_data.label) == 12
+        stale = service.execute(
+            RemoveFilesCommand([0]), expected_publication_generation=settled.generation
+        )
+        assert stale.failed and stale.diagnostics["stale_publication"]
+        assert len(session.study.loaded_data_list) == 1
+
+
+def test_bids_row_removal_scopes_epoch_defaults_even_during_new_review(tmp_path):
+    root, first = scripts.bids_layout_files(tmp_path)
+    second = first.with_name("sub-01_task-other_eeg.fif")
+    scripts.write_eeg(second)
+    carriers = {}
+    for path, names in ((first, ("left", "right")), (second, ("feet", "hands"))):
+        events = path.with_name(path.name.replace("_eeg.fif", "_events.tsv"))
+        events.write_text(
+            f"onset\tduration\ttrial_type\n1\t1\t{names[0]}\n3\t1\t{names[1]}\n",
+            encoding="utf-8",
+        )
+        choices = scripts.bids_interval_choices(path, events, {k: k for k in names})
+        carriers.update(choices["label_carrier_choices"])
+    with scripts.analysis() as (session, service):
+        session.import_data(
+            root,
+            choices={"label_carrier_choices": carriers},
+            source_hint="bids",
+            confirmed=True,
+        )
+        assert service.wait_for_background_tasks(timeout=5)
+        rows = [Path(raw.get_filepath()) for raw in session.study.loaded_data_list]
+        session.remove_recordings([rows.index(second)])
+        scripts.execute(service, ScanSourceCommand(str(second), source_hint="file"))
+        handoff = service.get_epoch_dialog_context().require_usable().epoch_handoff
+        assert handoff is not None
+        assert handoff["default_epoch_events"] == ["left", "right"]
+        [plan] = handoff["label_carrier_plan"]
+        assert Path(plan["selected_target_file"]) == first
+        session.create_epochs(start_s=0, end_s=0.5)
+        assert session.study.epoch_data is not None
+        assert len(session.study.epoch_data.label) == 2
 
 
 def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
@@ -41,6 +183,7 @@ def test_table_edits_and_removed_recordings_survive_python_replay(tmp_path):
             scripts.analysis(source) as (replay, rebuilt),
             scripts.analysis() as (desktop, target),
         ):
+            assert not rebuilt.get_state().interpretation.epoch_handoff
             actual = replay.study.loaded_data_list
             assert [r.get_filepath() for r in actual] == expected
             assert actual[0].get_subject_name() == "Parsed"

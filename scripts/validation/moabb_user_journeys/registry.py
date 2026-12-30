@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -32,11 +31,6 @@ def load_registry(path: Path = DEFAULT_REGISTRY_PATH) -> JsonDocument:
     document = JsonDocument.read(path)
     validate_registry(document.payload, repo_root=REPO_ROOT)
     return document
-
-
-def registry_sha256(path: Path = DEFAULT_REGISTRY_PATH) -> str:
-    """Return the exact tracked registry digest."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def validate_registry(registry: dict[str, Any], *, repo_root: Path) -> None:

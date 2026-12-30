@@ -8,22 +8,18 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, ClassVar
 
-from PyQt6.QtCore import QEvent, QRect, QSignalBlocker, QSize, Qt, QTimer
+from PyQt6.QtCore import QEvent, QSignalBlocker, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialogButtonBox,
     QFileDialog,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
-    QScrollArea,
     QSizePolicy,
-    QStyle,
-    QStyleOptionComboBox,
     QVBoxLayout,
     QWidget,
 )
@@ -58,12 +54,14 @@ from XBrainLab.ui.components.user_error_presentation import (
 from XBrainLab.ui.core.base_dialog import BaseDialog
 from XBrainLab.ui.dialogs.common import (
     dark_dialog_stylesheet,
+    dialog_scroll_area,
     normalize_dialog_button_box,
 )
 from XBrainLab.ui.dialogs.preprocess.common import create_preprocess_switch
 from XBrainLab.ui.styles.theme import Theme
 
 from .optimizer_setting_dialog import OptimizerSettingDialog
+from .training_form import add_section, add_set_row, add_simple_row, evaluation_width
 
 
 class _DeviceComboBox(ElidingComboBox):
@@ -93,33 +91,8 @@ class _DeviceComboBox(ElidingComboBox):
 
 
 class TrainingSettingDialog(BaseDialog):
-    """Main configuration dialog for training parameters.
+    """Edit a local training draft and bind the latest device recommendation."""
 
-    Aggregates settings for epochs, batch size, learning rate, optimizer,
-    device, output directory, evaluation strategy, and repeat count.
-
-    Attributes:
-        training_option: Configured TrainingOption after acceptance.
-        output_dir: Path to the training output directory.
-        optim_classes: Dictionary of available optimizer classes.
-        optim: Currently selected optimizer class.
-        optim_params: Dictionary of optimizer parameters.
-        use_cpu: Whether to use CPU for training.
-        gpu_idx: Index of the selected GPU, or None.
-        epoch_entry: QLineEdit for number of training epochs.
-        bs_entry: QLineEdit for batch size.
-        lr_entry: QLineEdit for learning rate.
-        checkpoint_entry: QLineEdit for checkpoint save interval.
-        repeat_entry: QLineEdit for number of training repeats.
-        evaluation_combo: QComboBox for evaluation strategy selection.
-
-    """
-
-    # ``dark_dialog_stylesheet`` reserves 28 px for the combo arrow in
-    # addition to the shared horizontal input padding. Some native Windows
-    # styles report an edit-field rectangle that excludes only part of that
-    # stylesheet chrome, so keep a platform-independent lower bound too.
-    _COMBO_HORIZONTAL_CHROME_FALLBACK = 64
     _EVALUATION_DISPLAY_LABELS: ClassVar[dict[TrainingEvaluation, str]] = {
         TrainingEvaluation.VAL_LOSS: "Validation loss",
         TrainingEvaluation.VAL_AUC: "Validation AUC",
@@ -244,7 +217,7 @@ class TrainingSettingDialog(BaseDialog):
                     label.heightForWidth(label_column_width) + 4,
                 )
             )
-        input_column_width = self._evaluation_width(label_column_width)
+        input_column_width = evaluation_width(self.evaluation_combo, label_column_width)
         self.evaluation_combo.setMinimumWidth(input_column_width)
         for section_layout in self.section_layouts.values():
             section_layout.setColumnMinimumWidth(0, label_column_width)
@@ -279,71 +252,6 @@ class TrainingSettingDialog(BaseDialog):
                 target_width += scroll_bar.sizeHint().width()
         self.setMinimumSize(target_width, 390)
         self.resize(max(self.width(), target_width), max(self.height(), target_height))
-
-    def _evaluation_width(self, label_column_width: int) -> int:
-        combo = self.evaluation_combo
-        combo.ensurePolished()
-        metrics = combo.fontMetrics()
-        widest_item = max(
-            (
-                metrics.horizontalAdvance(combo.itemText(index))
-                for index in range(combo.count())
-            ),
-            default=0,
-        )
-        fixed_dialog_width = 36 + label_column_width + 12 + 12 + 72
-        screen = self.screen()
-        available_dialog_width = (
-            max(screen.availableGeometry().width() - 48, 1)
-            if screen is not None
-            else 800
-        )
-        input_width_ceiling = max(
-            min(available_dialog_width - fixed_dialog_width, 440),
-            240,
-        )
-        probe_width = max(
-            combo.width(),
-            combo.sizeHint().width(),
-            240,
-        )
-        option = QStyleOptionComboBox()
-        option.initFrom(combo)
-        option.rect = QRect(
-            0,
-            0,
-            probe_width,
-            max(combo.sizeHint().height(), 1),
-        )
-        option.currentText = combo.currentText()
-        style = combo.style()
-        native_chrome_width = 0
-        native_content_width = 0
-        if style is not None:
-            edit_rect = style.subControlRect(
-                QStyle.ComplexControl.CC_ComboBox,
-                option,
-                QStyle.SubControl.SC_ComboBoxEditField,
-                combo,
-            )
-            native_chrome_width = max(probe_width - edit_rect.width(), 0)
-            native_content_width = style.sizeFromContents(
-                QStyle.ContentsType.CT_ComboBox,
-                option,
-                QSize(widest_item, metrics.height()),
-                combo,
-            ).width()
-        evaluation_width = max(
-            combo.sizeHint().width(),
-            widest_item + native_chrome_width + 8,
-            native_content_width,
-            widest_item + self._COMBO_HORIZONTAL_CHROME_FALLBACK,
-        )
-        input_column_width = min(
-            max(240, evaluation_width),
-            input_width_ceiling,
-        )
-        return input_column_width
 
     def _set_evaluation_option(self, option: Any) -> None:
         """Select one backend strategy through its compact UI label."""
@@ -386,6 +294,11 @@ class TrainingSettingDialog(BaseDialog):
             if key in option:
                 entry.setText(str(option[key]))
 
+        self._restore_runtime(option)
+        self._restore_class_weights(option)
+        self._sync_early_stopping_inputs()
+
+    def _restore_runtime(self, option: dict[str, Any]) -> None:
         optimizer_name = option.get("optimizer")
         if optimizer_name:
             self.optim = self._find_optimizer(str(optimizer_name)) or self.optim
@@ -402,9 +315,6 @@ class TrainingSettingDialog(BaseDialog):
         if output_dir:
             self.output_dir = str(output_dir)
             self.output_dir_label.setText(self.output_dir)
-
-        self._restore_class_weights(option)
-        self._sync_early_stopping_inputs()
 
     def _restore_class_weights(self, option: dict[str, Any]) -> None:
         mode = option.get("class_weight_mode")
@@ -617,15 +527,8 @@ class TrainingSettingDialog(BaseDialog):
         layout.setContentsMargins(18, 16, 0, 14)
         layout.setSpacing(12)
 
-        content_scroll = QScrollArea(self)
+        content_scroll = dialog_scroll_area("TrainingSettingContentScroll", self)
         self.content_scroll = content_scroll
-        content_scroll.setObjectName("TrainingSettingContentScroll")
-        content_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        content_scroll.setWidgetResizable(True)
-        content_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
-        content_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         content_scroll.setStyleSheet(
             "QScrollArea#TrainingSettingContentScroll, "
             "QScrollArea#TrainingSettingContentScroll > QWidget > QWidget {"
@@ -655,114 +558,56 @@ class TrainingSettingDialog(BaseDialog):
         )
         content_layout.addWidget(page_subtitle)
 
-        def add_section(title: str, toggle: QCheckBox | None = None) -> QGridLayout:
-            section = QFrame()
-            section.setObjectName("TrainingSettingSectionCard")
-            section.setStyleSheet(
-                "QFrame#TrainingSettingSectionCard { "
-                f"background: {Theme.BACKGROUND_MID}; "
-                f"border: 1px solid {Theme.BACKGROUND_MID}; border-radius: 6px; "
-                "}"
-            )
-            section_box = QVBoxLayout(section)
-            section_box.setContentsMargins(12, 9, 12, 10)
-            section_box.setSpacing(8)
-            header = QLabel(title)
-            header.setObjectName("TrainingSettingSectionHeader")
-            header.setStyleSheet(
-                f"font-size: 14px; font-weight: 700; color: {Theme.TEXT_PRIMARY};"
-            )
-            header_row = QHBoxLayout()
-            header_row.addWidget(header)
-            header_row.addStretch()
-            if toggle is not None:
-                header_row.addWidget(toggle)
-            section_box.addLayout(header_row)
-            section_layout = QGridLayout()
-            section_layout.setContentsMargins(0, 0, 0, 0)
-            section_layout.setHorizontalSpacing(12)
-            section_layout.setVerticalSpacing(9)
-            section_layout.setColumnMinimumWidth(0, 128)
-            section_layout.setColumnStretch(1, 1)
-            section_box.addLayout(section_layout)
-            content_layout.addWidget(section)
-            self.section_layouts[title] = section_layout
-            return section_layout
+        def section(title: str, toggle: QCheckBox | None = None) -> QGridLayout:
+            grid = add_section(content_layout, title, toggle)
+            self.section_layouts[title] = grid
+            return grid
 
-        training_run_layout = add_section("Training Run")
-        optimization_layout = add_section("Optimization")
-        validation_layout = add_section("Validation & Checkpoints")
+        training_run_layout = section("Training Run")
+        optimization_layout = section("Optimization")
+        validation_layout = section("Validation & Checkpoints")
         early_stopping = create_preprocess_switch(checked=False)
         early_stopping.setAccessibleName("Early stopping")
         self.early_stopping_check = early_stopping
-        early_stopping_layout = add_section("Early stopping", early_stopping)
-        runtime_layout = add_section("Runtime & Output")
+        early_stopping_layout = section("Early stopping", early_stopping)
+        runtime_layout = section("Runtime & Output")
 
-        def add_simple_row(layout: QGridLayout, row: int, label: str, widget) -> QLabel:
-            lbl = QLabel(label)
-            lbl.setObjectName("TrainingSettingLabel")
-            lbl.setBuddy(widget)
-            lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            layout.addWidget(lbl, row, 0)
-            widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            layout.addWidget(widget, row, 1)
-            return lbl
+        self._add_training_inputs(
+            training_run_layout, runtime_layout, optimization_layout
+        )
+        self._add_device_and_output(runtime_layout)
+        self._add_validation(validation_layout, early_stopping_layout)
+        self._add_class_weights(optimization_layout)
+        self._add_repeat_and_resource_note(training_run_layout, runtime_layout)
 
-        def add_set_row(
-            layout: QGridLayout,
-            row: int,
-            label: str,
-            value_label: QLineEdit,
-            button: QPushButton,
-        ) -> None:
-            lbl = QLabel(label)
-            lbl.setObjectName("TrainingSettingLabel")
-            lbl.setBuddy(value_label)
-            lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            value_label.setReadOnly(True)
-            value_label.setAccessibleName(label)
-            value_label.textChanged.connect(value_label.setToolTip)
-            value_label.setMinimumWidth(0)
-            value_label.setSizePolicy(
-                QSizePolicy.Policy.Ignored,
-                QSizePolicy.Policy.Fixed,
-            )
-            button.setText("…")
-            button.setAccessibleName(button.toolTip())
-            button.setFixedWidth(36)
-            button.setAutoDefault(False)
-            button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
-            field = QFrame()
-            field.setObjectName("TrainingSelectionField")
-            field.setStyleSheet(
-                f"""
-                QFrame#TrainingSelectionField {{
-                    background: {Theme.METRICS_TABLE_BG};
-                    border: 1px solid {Theme.METRICS_TABLE_BORDER};
-                    border-radius: 4px;
-                }}
-                QLineEdit {{ background: transparent; border: none; }}
-                QPushButton {{
-                    background: transparent;
-                    border: 1px solid transparent;
-                    padding: 0;
-                    color: {Theme.TEXT_SECONDARY};
-                }}
-                QPushButton:hover, QPushButton:focus {{
-                    background: {Theme.BACKGROUND_LIGHT};
-                    color: {Theme.TEXT_PRIMARY};
-                }}
-                QPushButton:focus {{ border-color: {Theme.BLUE_FOCUS_BORDER}; }}
-                """
-            )
-            field_layout = QHBoxLayout(field)
-            field_layout.setContentsMargins(1, 1, 1, 1)
-            field_layout.setSpacing(0)
-            field_layout.addWidget(value_label, stretch=1)
-            field_layout.addWidget(button)
-            layout.addWidget(lbl, row, 0)
-            layout.addWidget(field, row, 1)
+        content_layout.addStretch(1)
+        content_scroll.setWidget(content_widget)
+        layout.addWidget(content_scroll, stretch=1)
 
+        # Buttons
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 18, 0)
+        footer.addStretch(1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+        )
+        normalize_dialog_button_box(buttons)
+        save_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if save_button is not None:
+            save_button.setText("Save Settings")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
+        self._sync_class_weight_rows()
+        self._sync_early_stopping_inputs()
+
+    def _add_training_inputs(
+        self,
+        training_run_layout: QGridLayout,
+        runtime_layout: QGridLayout,
+        optimization_layout: QGridLayout,
+    ) -> None:
         epoch_entry = QLineEdit("10")
         self.epoch_entry = epoch_entry
         epoch_entry.setObjectName("TrainingEpochsInput")
@@ -793,6 +638,7 @@ class TrainingSettingDialog(BaseDialog):
         self.opt_btn.clicked.connect(self.set_optimizer)
         add_set_row(optimization_layout, 1, "Optimizer", opt_label, self.opt_btn)
 
+    def _add_device_and_output(self, runtime_layout: QGridLayout) -> None:
         # Device
         device_combo = _DeviceComboBox()
         self.device_combo = device_combo
@@ -817,6 +663,11 @@ class TrainingSettingDialog(BaseDialog):
             runtime_layout, 2, "Output directory", output_dir_label, self.out_btn
         )
 
+    def _add_validation(
+        self,
+        validation_layout: QGridLayout,
+        early_stopping_layout: QGridLayout,
+    ) -> None:
         self.checkpoint_entry = QLineEdit("0")
         add_simple_row(
             validation_layout,
@@ -838,7 +689,7 @@ class TrainingSettingDialog(BaseDialog):
         evaluation_combo.currentIndexChanged.connect(self._sync_early_stopping_inputs)
         add_simple_row(validation_layout, 0, "Evaluation", evaluation_combo)
 
-        early_stopping.toggled.connect(self._sync_early_stopping_inputs)
+        self.early_stopping_check.toggled.connect(self._sync_early_stopping_inputs)
         patience = QLineEdit("3")
         self.early_stopping_patience_entry = patience
         patience_label = add_simple_row(early_stopping_layout, 1, "Patience", patience)
@@ -857,6 +708,7 @@ class TrainingSettingDialog(BaseDialog):
         self.validation_status_label = validation_status
         early_stopping_layout.addWidget(validation_status, 0, 0, 1, 2)
 
+    def _add_class_weights(self, optimization_layout: QGridLayout) -> None:
         class_weight_combo = QComboBox()
         self.class_weight_combo = class_weight_combo
         for mode, label in (
@@ -884,6 +736,9 @@ class TrainingSettingDialog(BaseDialog):
                 self._class_weight_row_widgets.extend((multiplier_label, entry))
                 row += 1
 
+    def _add_repeat_and_resource_note(
+        self, training_run_layout: QGridLayout, runtime_layout: QGridLayout
+    ) -> None:
         repeat_entry = QLineEdit("1")
         self.repeat_entry = repeat_entry
         repeat_entry.setObjectName("TrainingRepeatsInput")
@@ -900,28 +755,6 @@ class TrainingSettingDialog(BaseDialog):
         )
         resource_preview_note.hide()
         runtime_layout.addWidget(resource_preview_note, 3, 0, 1, 3)
-
-        content_layout.addStretch(1)
-        content_scroll.setWidget(content_widget)
-        layout.addWidget(content_scroll, stretch=1)
-
-        # Buttons
-        footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 18, 0)
-        footer.addStretch(1)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-        )
-        normalize_dialog_button_box(buttons)
-        save_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if save_button is not None:
-            save_button.setText("Save Settings")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        footer.addWidget(buttons)
-        layout.addLayout(footer)
-        self._sync_class_weight_rows()
-        self._sync_early_stopping_inputs()
 
     def _sync_class_weight_rows(self, _index: int | None = None) -> None:
         """Show class multipliers only when their Custom policy uses them."""
@@ -1022,7 +855,15 @@ class TrainingSettingDialog(BaseDialog):
         preview_timer.setSingleShot(True)
         preview_timer.setInterval(150)
         preview_timer.timeout.connect(self._dispatch_resource_preview)
+        self.finished.connect(self._retire_resource_preview)
         preview_timer.start(0)
+
+    def _retire_resource_preview(self) -> None:
+        """Reject queued and late estimates while preserving the accepted receipt."""
+        if self._resource_preview_timer is not None:
+            self._resource_preview_timer.stop()
+        self._resource_preview_request_template = None
+        self._resource_preview_dispatcher = None
 
     def _schedule_resource_preview(self) -> None:
         if self._resource_preview_timer is not None:

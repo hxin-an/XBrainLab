@@ -170,7 +170,8 @@ def test_braindecode_family_real_workflow(
     assert persisted_evaluation.evaluation_split == "test"
     assert np.isfinite(persisted_evaluation.output).all()
 
-    prepared = plan.prepare_saliency_update({"_methods": ["Gradient"]})
+    selection = plan.prepare_saliency_update_plan({"_methods": ["Gradient"]})
+    prepared = plan.compute_saliency_update(selection)
     publish_prepared_saliency_updates([prepared])
     saliency_record = record.get_saliency_eval_record()
     assert saliency_record is not None

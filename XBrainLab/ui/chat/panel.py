@@ -205,24 +205,39 @@ class ChatPanel(QWidget):
         control_layout.setContentsMargins(12, 10, 12, 11)
         control_layout.setSpacing(8)
 
-        self.workflow_run_status_label = QLabel("")
-        self.workflow_run_status_label.setObjectName("AssistantWorkflowRunStatus")
-        self.workflow_run_status_label.setStyleSheet(WORKFLOW_RUN_STATUS_STYLE)
+        self.workflow_run_status_label = self._add_status_label(
+            control_layout, "AssistantWorkflowRunStatus", WORKFLOW_RUN_STATUS_STYLE
+        )
         self.workflow_run_status_label.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
-        self.workflow_run_status_label.setWordWrap(True)
         self.workflow_run_status_label.setContentsMargins(4, 0, 4, 0)
         self.workflow_run_status_label.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Minimum,
         )
         self.workflow_run_status_label.setVisible(False)
-        control_layout.addWidget(self.workflow_run_status_label)
 
-        # Composer: Input Field and Send / Stop Button
+        self.input_widget = self._build_composer()
+        self.composer_host = self._build_centered_control_host(self.input_widget)
+        control_layout.addWidget(self.composer_host)
+        self.notice_label = self._add_status_label(
+            control_layout, "AssistantNotice", NOTICE_LABEL_STYLE
+        )
+        self.notice_label.hide()
+        layout.addWidget(control_panel, 0)
+        self.transcript_view.surface_fit_requested.connect(
+            self._fit_chat_surfaces_to_viewport
+        )
+        self.transcript_view.content_changed.connect(
+            self._on_transcript_content_changed
+        )
+        self.transcript_view.history_replacement_started.connect(
+            self._on_history_replacement_started
+        )
+
+    def _build_composer(self) -> QWidget:
         input_widget = QWidget()
-        self.input_widget = input_widget
         input_widget.setObjectName("AssistantComposerSurface")
         input_widget.setProperty("inputFocused", False)
         input_widget.setStyleSheet(COMPOSER_SURFACE_STYLE)
@@ -285,28 +300,10 @@ class ChatPanel(QWidget):
         input_layout.addWidget(
             self.composer_actions,
             0,
-            Qt.AlignmentFlag.AlignBottom,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
         )
 
-        self.composer_host = self._build_centered_control_host(input_widget)
-        control_layout.addWidget(self.composer_host)
-
-        self.notice_label = QLabel("")
-        self.notice_label.setObjectName("AssistantNotice")
-        self.notice_label.setStyleSheet(NOTICE_LABEL_STYLE)
-        self.notice_label.setWordWrap(True)
-        self.notice_label.setVisible(False)
-        control_layout.addWidget(self.notice_label)
-        layout.addWidget(control_panel, 0)
-        self.transcript_view.surface_fit_requested.connect(
-            self._fit_chat_surfaces_to_viewport
-        )
-        self.transcript_view.content_changed.connect(
-            self._on_transcript_content_changed
-        )
-        self.transcript_view.history_replacement_started.connect(
-            self._on_history_replacement_started
-        )
+        return input_widget
 
     @staticmethod
     def _build_centered_control_host(control: QWidget) -> QWidget:
@@ -350,7 +347,7 @@ class ChatPanel(QWidget):
         state = QFrame()
         state.setObjectName("AssistantRuntimeState")
         state.setStyleSheet(RUNTIME_STATE_STYLE)
-        state_layout = QVBoxLayout(state)
+        self.runtime_state_layout = state_layout = QVBoxLayout(state)
         state_layout.setContentsMargins(14, 12, 14, 12)
         state_layout.setSpacing(7)
 
@@ -763,12 +760,11 @@ class ChatPanel(QWidget):
 
     def reject_debug_step(self, message: str) -> None:
         """Release a step rejected before controller ownership was established."""
-        if self.debug_mode is None:
-            return
-        self.debug_mode.reject_pending()
+        if self.debug_mode is not None:
+            self.debug_mode.reject_pending()
+            self._refresh_debug_walkthrough_ui()
         if message:
             self.show_notice(message)
-        self._refresh_debug_walkthrough_ui()
 
     def complete_debug_step(self, outcome: str) -> None:
         """Commit one diagnostic step only after its correlated terminal."""
@@ -1043,26 +1039,41 @@ class ChatPanel(QWidget):
         """Return the latest UI-only compact runtime status."""
         return self._header_status_text
 
-    def _fit_runtime_state_to_contents(self) -> None:
-        """Synchronize recovery-card geometry before the next Qt paint cycle."""
-        action_layout = self.runtime_actions.layout()
-        if action_layout is not None:
-            for button in (self.retry_runtime_btn, self.setup_btn):
-                button.setText(str(button.property("assistantFullLabel")))
-                button.ensurePolished()
-                button.setMinimumWidth(0)
-            action_layout.invalidate()
-            action_layout.activate()
-            for button in (self.retry_runtime_btn, self.setup_btn):
-                self._fit_button_label(button)
-            action_layout.activate()
-            self.runtime_actions.setMinimumHeight(action_layout.sizeHint().height())
-        state_layout = self.runtime_state_widget.layout()
-        if state_layout is not None:
-            state_layout.activate()
-            self.runtime_state_widget.setMinimumHeight(
-                state_layout.sizeHint().height() + 4
+    def _fit_runtime_state_to_contents(
+        self, container_width: int | None = None
+    ) -> None:
+        """Measure full action labels before choosing orientation and eliding."""
+        buttons = (self.retry_runtime_btn, self.setup_btn)
+        actions = self.runtime_action_layout
+        layout = self.runtime_state_layout
+        for button in buttons:
+            button.setText(str(button.property("assistantFullLabel")))
+            button.ensurePolished()
+            button.setMinimumWidth(0)
+        if container_width is not None:
+            margins = layout.contentsMargins()
+            available = max(
+                1, self.runtime_state_widget.width() - margins.left() - margins.right()
             )
+            widths = [
+                button.sizeHint().width() for button in buttons if not button.isHidden()
+            ]
+            required = sum(widths) + actions.spacing() * max(len(widths) - 1, 0)
+            actions.setDirection(
+                QBoxLayout.Direction.TopToBottom
+                if container_width < 360 or required > available
+                else QBoxLayout.Direction.LeftToRight
+            )
+            for label in (self.runtime_state_title, self.runtime_state_detail):
+                self._fit_wrapped_label_height(label)
+        actions.invalidate()
+        actions.activate()
+        for button in buttons:
+            self._fit_button_label(button)
+        actions.activate()
+        self.runtime_actions.setMinimumHeight(actions.sizeHint().height())
+        layout.activate()
+        self.runtime_state_widget.setMinimumHeight(layout.sizeHint().height() + 4)
         self.runtime_actions.updateGeometry()
         self.runtime_state_widget.updateGeometry()
 
@@ -1189,15 +1200,9 @@ class ChatPanel(QWidget):
 
     def _fit_chat_surfaces_to_viewport(self, container_width: int) -> None:
         """Fit non-transcript surfaces without scanning every message bubble."""
-        transcript_surface_width = max(
-            min(
-                container_width
-                - self.transcript_view.content_layout.contentsMargins().left()
-                - self.transcript_view.content_layout.contentsMargins().right(),
-                CHAT_SURFACE_MAX_WIDTH,
-            ),
-            1,
-        )
+        margins = self.transcript_view.content_layout.contentsMargins()
+        available = container_width - margins.left() - margins.right()
+        transcript_surface_width = max(1, min(available, CHAT_SURFACE_MAX_WIDTH))
         for surface, maximum_width in self._surface_widths:
             target_width = min(transcript_surface_width, maximum_width)
             if surface.width() != target_width:
@@ -1250,48 +1255,7 @@ class ChatPanel(QWidget):
             self.empty_state_widget.updateGeometry()
 
         if not self.runtime_state_widget.isHidden():
-            for button in (self.retry_runtime_btn, self.setup_btn):
-                full_label = button.property("assistantFullLabel")
-                if isinstance(full_label, str) and full_label:
-                    button.setText(full_label)
-                    button.ensurePolished()
-            runtime_state_layout = self.runtime_state_widget.layout()
-            runtime_action_width = self.runtime_state_widget.width()
-            if runtime_state_layout is not None:
-                runtime_margins = runtime_state_layout.contentsMargins()
-                runtime_action_width -= runtime_margins.left() + runtime_margins.right()
-            runtime_action_width = max(runtime_action_width, 1)
-            visible_runtime_actions = [
-                button
-                for button in (self.retry_runtime_btn, self.setup_btn)
-                if not button.isHidden()
-            ]
-            required_runtime_action_width = sum(
-                button.sizeHint().width() for button in visible_runtime_actions
-            ) + self.runtime_action_layout.spacing() * max(
-                len(visible_runtime_actions) - 1,
-                0,
-            )
-            self.runtime_action_layout.setDirection(
-                QBoxLayout.Direction.TopToBottom
-                if (
-                    container_width < 360
-                    or required_runtime_action_width > runtime_action_width
-                )
-                else QBoxLayout.Direction.LeftToRight
-            )
-            for label in (
-                self.runtime_state_title,
-                self.runtime_state_detail,
-            ):
-                self._fit_wrapped_label_height(label)
-            self._fit_runtime_state_to_contents()
-
-        self.input_layout.setDirection(QBoxLayout.Direction.LeftToRight)
-        self.input_layout.setAlignment(
-            self.composer_actions,
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
-        )
+            self._fit_runtime_state_to_contents(container_width)
         if not self.turn_activity_widget.isHidden():
             for label in (
                 self.turn_activity_title,

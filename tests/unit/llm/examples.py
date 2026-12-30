@@ -65,3 +65,12 @@ def generation_request(
         [{"role": "user", "content": text}]
     )
     return request.correlated(generation_id)
+
+
+def turn_request(text: str, *, generation: int = 1, turn_id: int = 1):
+    from XBrainLab.llm.agent.turn import AssistantTurnCorrelation, AssistantTurnRequest
+
+    return AssistantTurnRequest(
+        correlation=AssistantTurnCorrelation(generation=generation, turn_id=turn_id),
+        text=text,
+    )

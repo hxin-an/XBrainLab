@@ -12,7 +12,9 @@ For each disputed test, name a realistic defect and the assertion that would fai
 data, mocks and setup back to the supported entry and its preconditions. For important side
 effects, look for a workflow that observes the result with the real owner in place.
 
-Recommend removing checks that only pin private structure or a retired contract. For a gap,
+For replacement tests, introduce the same plausible fault in isolated copies where feasible.
+Check that both fail on the promised observation. A deleted private attribute breaking a fixture
+says nothing about regression detection. Preserve external dependency isolation. For a gap,
 propose the smallest check that observes the failure. Explain what protection would be lost.
 
 Use the [test audit workflow](../../workflows/test-audit.md) for a suite-level review.

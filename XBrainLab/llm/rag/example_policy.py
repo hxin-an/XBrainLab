@@ -48,7 +48,7 @@ def _is_strict_json_value(value: Any) -> bool:
     return False
 
 
-def validated_example(item: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+def validated_example(item: dict[str, Any]) -> dict[str, Any] | None:
     """Validate once for both indexes. Only the dense index stores the decision."""
     if "prior_turn" in item:
         return None
@@ -59,7 +59,10 @@ def validated_example(item: dict[str, Any]) -> tuple[dict[str, Any], str] | None
         "source_text": item.get("input", ""),
     }
     name = example_decision_name(metadata)
-    return (metadata, name) if name is not None else None
+    if name is None:
+        return None
+    metadata["decision_name"] = name
+    return metadata
 
 
 def prompt_proposal_from_metadata(

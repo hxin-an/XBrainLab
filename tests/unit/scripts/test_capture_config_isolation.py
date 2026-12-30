@@ -117,9 +117,6 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
         fixture.write_bytes(b"pre-GUI identity probe")
         argv.extend(["--fixture", str(fixture)])
     if module_name == "moabb_ui_evidence.cli":
-        from PyQt6 import QtWidgets
-
-        gui_owner = QtWidgets
         argv = [
             "--output-dir",
             str(tmp_path / "build" / "outputs"),
@@ -128,8 +125,10 @@ def test_main_isolates_preferences_before_gui_and_restores_host_on_failure(
             "--plan",
             str(tmp_path / "plan.json"),
         ]
-    else:
-        gui_owner = module
+    from PyQt6 import QtWidgets
+
+    # The visual baseline owns a standalone process with a dedicated style probe.
+    gui_owner = module if module_name == "capture_ui_baseline" else QtWidgets
     monkeypatch.setattr(gui_owner, "QApplication", BeforeGuiApplication)
     if module_name == "capture_visualization_render_walkthrough":
         argv.extend(["--training-output-dir", str(tmp_path / "training")])

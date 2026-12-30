@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+import pytest
 from PyQt6.QtCore import QEvent
 
 from XBrainLab.ui.qt_runtime import (
@@ -10,54 +11,28 @@ from XBrainLab.ui.qt_runtime import (
 )
 
 
-def test_configure_qt_platform_defaults_wslg_to_xcb():
+@pytest.mark.parametrize(
+    ("settings", "applied", "platform"),
+    [
+        ({"WSL_INTEROP": "/run/WSL/123_interop"}, "xcb", "xcb"),
+        ({"QT_QPA_PLATFORM": "offscreen"}, None, "offscreen"),
+        ({"XBRAINLAB_QT_PLATFORM": "minimal"}, "minimal", "minimal"),
+    ],
+)
+def test_wslg_platform_selection(settings, applied, platform):
     env = {
-        "WSL_DISTRO_NAME": "Ubuntu-24.04",
-        "WSL_INTEROP": "/run/WSL/123_interop",
         "DISPLAY": ":0",
         "WAYLAND_DISPLAY": "wayland-0",
-    }
-
-    applied = configure_qt_platform_for_runtime(env)
-
-    assert applied == "xcb"
-    assert env["QT_QPA_PLATFORM"] == "xcb"
-
-
-def test_configure_qt_platform_respects_explicit_platform():
-    env = {
-        "QT_QPA_PLATFORM": "offscreen",
         "WSL_DISTRO_NAME": "Ubuntu-24.04",
-        "DISPLAY": ":0",
-        "WAYLAND_DISPLAY": "wayland-0",
+        **settings,
     }
-
-    applied = configure_qt_platform_for_runtime(env)
-
-    assert applied is None
-    assert env["QT_QPA_PLATFORM"] == "offscreen"
-
-
-def test_configure_qt_platform_uses_xbrainlab_override():
-    env = {
-        "XBRAINLAB_QT_PLATFORM": "minimal",
-        "WSL_DISTRO_NAME": "Ubuntu-24.04",
-        "DISPLAY": ":0",
-        "WAYLAND_DISPLAY": "wayland-0",
-    }
-
-    applied = configure_qt_platform_for_runtime(env)
-
-    assert applied == "minimal"
-    assert env["QT_QPA_PLATFORM"] == "minimal"
+    assert configure_qt_platform_for_runtime(env) == applied
+    assert env["QT_QPA_PLATFORM"] == platform
 
 
 def test_configure_qt_platform_leaves_non_wslg_runtime_unset():
     env = {"DISPLAY": ":0"}
-
-    applied = configure_qt_platform_for_runtime(env)
-
-    assert applied is None
+    assert configure_qt_platform_for_runtime(env) is None
     assert "QT_QPA_PLATFORM" not in env
 
 

@@ -47,31 +47,28 @@ from XBrainLab.backend.training.state import (
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
 from XBrainLab.llm.agent.assembler import ContextAssembler, PromptToolPublication
 from XBrainLab.llm.agent.context_encoding import decode_untrusted_context
-from XBrainLab.llm.agent.controller import LLMController
 from XBrainLab.llm.agent.conversation import ConversationHistory
 from XBrainLab.llm.agent.parser import (
     CommandParser,
     ToolCommand,
-    ToolEnvelopeParseResult,
     ToolEnvelopeStatus,
 )
-from XBrainLab.llm.agent.pending_interaction import PendingInteractionCoordinator
 from XBrainLab.llm.agent.rag_process_lifecycle import (
     RAG_INITIALIZATION_TIMEOUT_SECONDS,
     RAG_RETRIEVAL_TIMEOUT_SECONDS,
     ProcessRAGRetrieverLifecycle,
 )
+from XBrainLab.llm.agent.response_dispatch import dispatch_response
 from XBrainLab.llm.agent.strict_envelope_recovery import (
     DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY,
     STRICT_ENVELOPE_EXHAUSTED_MESSAGE,
     StrictEnvelopeRecoveryAction,
-    StrictEnvelopeRecoveryDecision,
-    StrictEnvelopeRecoveryRequest,
 )
 from XBrainLab.llm.agent.tool_attempt_coordinator import (
     ToolAttemptCoordinator,
     ToolAttemptDecision,
 )
+from XBrainLab.llm.agent.turn import AssistantGenerationEventPhase
 from XBrainLab.llm.agent.turn_orchestrator import (
     AssistantToolAttemptSession,
     AssistantTurnOrchestrator,
@@ -134,14 +131,6 @@ _CAPTURE_CHECKS: tuple[str, ...] = (
     "trace_raw_identity",
 )
 _CAPTURE_FILE_NAMES = ("prompt.txt", "raw-output.txt", "metadata.json")
-MISSING_PARAMETER_HOST_TOOLS = {
-    "missing_bandpass_bounds_01": "apply_bandpass_filter",
-    "missing_notch_frequency_01": "apply_notch_filter",
-    "missing_resample_rate_01": "resample_data",
-    "missing_reference_method_01": "set_reference",
-    "missing_normalization_method_01": "normalize_data",
-}
-DIRECT_PARAMETER_TOOLS = frozenset(MISSING_PARAMETER_HOST_TOOLS.values())
 _MISSING_PARAMETER_CONCEPTS = {
     "apply_bandpass_filter": (("bandpass",), ("low", "lower"), ("high", "upper")),
     "apply_notch_filter": (("notch",), ("frequency", "freq", "hz")),
@@ -254,34 +243,6 @@ class ProductRAGContextEvidence:
     assembled_context_item_ids: tuple[str, ...]
     context_sha256: str | None
     elapsed_seconds: float = 0.0
-
-
-class _ProductRAGCaseMessages:
-    """Retrieve once per case turn. Keep report evidence in retrieval order."""
-
-    def __init__(self, lifecycle: ProcessRAGRetrieverLifecycle) -> None:
-        self._lifecycle = lifecycle
-        self._contexts: dict[
-            tuple[str, str, str], tuple[str, ProductRAGContextEvidence]
-        ] = {}
-
-    def attach(
-        self, case: _EvalCase, assembler: ContextAssembler, trace_case_id: str
-    ) -> ProductRAGContextEvidence:
-        query = ContextAssembler.retrieval_query(case.user_input)
-        key = (case.case_id, query, trace_case_id)
-        if key not in self._contexts:
-            self._contexts[key] = _retrieve_product_rag_context(
-                assembler,
-                query,
-                lifecycle=self._lifecycle,
-                turn_id=len(self._contexts) + 1,
-                trajectory_case_id=trace_case_id,
-            )
-        context, evidence = self._contexts[key]
-        if context:
-            assembler.add_context(context)
-        return evidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,45 +552,6 @@ class _EvaluatorApplicationRuntime:
         return get_application_context(None, tool_name, runtime=self)
 
 
-def _proposed_command(envelope: ToolEnvelopeParseResult) -> ToolCommand:
-    """Project raw parameters for scoring, never authorize execution."""
-    if envelope.command is None:
-        raise ValueError("An executable response requires a command.")
-    return envelope.command
-
-
-class _ReplayDisplay:
-    """Sink for the product's status signal and timing callbacks during replay."""
-
-    def emit(self, _status: str) -> None:
-        pass
-
-    def finish_turn(self) -> None:
-        pass
-
-
-class _ObservedRecovery:
-    """Record the production decision that the controller actually consumes."""
-
-    def __init__(self, attempts_used: int) -> None:
-        self.attempts_used = attempts_used
-        self.envelope: ToolEnvelopeParseResult | None = None
-        self.decision: StrictEnvelopeRecoveryDecision | None = None
-
-    def decide(
-        self, request: StrictEnvelopeRecoveryRequest
-    ) -> StrictEnvelopeRecoveryDecision:
-        if self.decision is not None:
-            raise RuntimeError("Duplicate recovery decision for one generation.")
-        if request.recovery_attempts_used != self.attempts_used:
-            raise RuntimeError(
-                "Controller retry count disagrees with actual generations."
-            )
-        self.envelope = request.envelope
-        self.decision = DEFAULT_STRICT_ENVELOPE_RECOVERY_POLICY.decide(request)
-        return self.decision
-
-
 class _EvaluatorControllerHarness:
     """Replay the controller's proposal policy without live Qt or RAG execution."""
 
@@ -642,11 +564,8 @@ class _EvaluatorControllerHarness:
         # Replay must not inherit a desktop user's approval preference.
         self._action_confirmation = ActionConfirmation.STANDARD
         self._turn_orchestrator = AssistantTurnOrchestrator()
-        self._turn_orchestrator.active_publication = PromptToolPublication.empty()
         self._tool_attempt_session = AssistantToolAttemptSession()
-        self.pending_interactions = PendingInteractionCoordinator()
         self._conversation = ConversationHistory()
-        self.metrics = self.status_update = _ReplayDisplay()
         self._observed_decision: ToolAttemptDecision | None = None
         self._observed_terminal: dict[str, Any] | None = None
         self._tool_attempt_coordinator = ToolAttemptCoordinator(
@@ -657,51 +576,20 @@ class _EvaluatorControllerHarness:
             context_source=runtime,
         )
 
-    def _append_history(self, role: str, content: str) -> None:
-        self._conversation.append(role, content)
-
-    def _publish_response(self, text: str, **_kwargs: Any) -> None:
-        """Record a trusted controller presentation without creating a Qt event."""
-        self._message = text
-
-    def _publish_activity(self, *_args: Any, **_kwargs: Any) -> None:
-        """The evaluator intentionally has no activity presentation surface."""
-
     def _observe_decision(self, kind: str, **details: Any) -> None:
-        """Replay records the actual admission result instead of forwarding telemetry."""
-
-    def _emit_processing_finished(self, _outcome: str = "completed") -> None:
-        pass
-
-    # Bind only the product's decision path. Inheriting LLMController would
-    # also expose live tools, Qt workers and the real execution callbacks.
-    _on_generation_finished = LLMController._on_generation_finished
-    _handle_tool_envelope_failure = LLMController._handle_tool_envelope_failure
-    _process_tool_call = LLMController._process_tool_call
-    _evaluate_tool_proposal = LLMController._evaluate_tool_proposal
-    _reset_user_turn_state = LLMController._reset_user_turn_state
-    _finish_ready_turn = LLMController._finish_ready_turn
-    _finish_error_activity = LLMController._finish_error_activity
-    _controller_finalize = LLMController._finalize_turn
-    _controller_boundary = LLMController._present_tool_attempt_boundary
+        """Admission is recorded from dispatch itself, not its optional diagnostics."""
 
     def _finalize_turn(self, response_text: str) -> None:
-        self._controller_finalize(response_text)
-        self._observed_terminal = self._terminal("respond", self._message)
+        self._conversation.append("assistant", response_text)
+        self._record_terminal("respond", response_text)
 
-    def _arbitrate_generation_terminal(self, generation_id: int, _phase: Any) -> bool:
-        """Keep controller generation correlation without a Qt event surface."""
-        return self._turn_orchestrator.accept_generation_terminal(
-            generation_id,
-            _phase,
-        )
+    def _format_exhausted(self, message: str) -> None:
+        self._record_terminal("format_recovery_exhausted", message)
 
-    def _generate_response(self) -> bool:
-        """Record a controller-requested retry; the evaluator owns model I/O."""
+    def _retry_format(self, error: str | None) -> None:
         if self._requested_retry is not None:
             raise RuntimeError("Controller requested two retries for one generation.")
         self._requested_retry = self._tool_attempt_session.retry_count
-        return True
 
     def replay_controller_generation(
         self, response: str, attempt_number: int
@@ -711,18 +599,17 @@ class _EvaluatorControllerHarness:
             raise ValueError("Empty model output has no envelope decision to verify.")
         self._observed_decision = None
         self._observed_terminal = None
-        self._message: str | None = None
         self._requested_retry: int | None = None
-        self.current_response = response
-        self.is_processing = True
-        observed = self._strict_envelope_recovery_policy = _ObservedRecovery(
-            attempt_number - 1
-        )
+        if self._tool_attempt_session.retry_count != attempt_number - 1:
+            raise RuntimeError(
+                "Controller retry count disagrees with actual generations."
+            )
         generation_id = self._turn_orchestrator.begin_generation()
-        self._on_generation_finished(generation_id, [])
-        decision = observed.decision
-        if decision is None or observed.envelope is None:
+        if not self._turn_orchestrator.accept_generation_terminal(
+            generation_id, AssistantGenerationEventPhase.FINISHED
+        ):
             raise RuntimeError("Missing controller envelope decision.")
+        envelope, decision, self._observed_decision = dispatch_response(self, response)
         retry = decision.action is StrictEnvelopeRecoveryAction.RETRY_FORMAT
         if self._requested_retry != (attempt_number if retry else None) or (
             retry
@@ -733,31 +620,36 @@ class _EvaluatorControllerHarness:
             )
         ):
             raise RuntimeError("Controller retry disagrees with its recovery decision.")
-        if decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED:
-            if self.is_processing or self._observed_terminal is not None:
-                raise RuntimeError("Controller failed to finish exhausted recovery.")
-            self._observed_terminal = self._terminal(
-                "format_recovery_exhausted", self._message
+        terminal = self._observed_terminal
+        exhausted = decision.action is StrictEnvelopeRecoveryAction.EXHAUSTED
+        if retry != (terminal is None) or (
+            terminal is not None
+            and exhausted != (terminal["kind"] == "format_recovery_exhausted")
+        ):
+            raise RuntimeError(
+                "Controller terminal disagrees with its recovery decision."
             )
         return ModelGenerationAttempt(
             attempt_number=attempt_number,
             response_preview=response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
-            envelope_status=observed.envelope.status.value,
+            envelope_status=envelope.status.value,
             recovery_action=decision.action.value,
             taxonomy=decision.taxonomy.value,
             recovery_attempts_after=decision.recovery_attempts_after,
         )
 
-    @staticmethod
-    def _terminal(
+    def _record_terminal(
+        self,
         kind: str,
         message: str | None = None,
         *,
         confirmation: bool = False,
         execution: bool = False,
-    ) -> dict[str, Any]:
-        """Report the callback reached while keeping all execution suppressed."""
-        return {
+    ) -> None:
+        """Each replay generation can reach only one terminal callback."""
+        if self._observed_terminal is not None:
+            raise RuntimeError("Duplicate controller terminal for one generation.")
+        self._observed_terminal = {
             "kind": kind,
             "message": message,
             "confirmation_observed": confirmation,
@@ -774,33 +666,24 @@ class _EvaluatorControllerHarness:
         user_text: str,
         publication: PromptToolPublication,
     ) -> None:
-        self._append_history("user", user_text)
-        self._reset_user_turn_state()
+        self._conversation.append("user", user_text)
         self._turn_orchestrator.active_publication = publication
 
     def _handle_tool_attempt_blocked(self, *_args: Any, **_kwargs: Any) -> None:
-        self._observed_terminal = self._terminal("blocked", self._message)
-
-    def _present_tool_attempt_boundary(self, decision: ToolAttemptDecision) -> bool:
-        self._observed_decision = decision
-        return self._controller_boundary(decision)
+        self._record_terminal("blocked")
 
     def _request_tool_confirmation(
         self,
         decision: ToolAttemptDecision,
     ) -> None:
-        self._observed_terminal = self._terminal("confirmation", confirmation=True)
+        self._record_terminal("confirmation", confirmation=True)
 
-    def _execute_tool_attempt(
-        self, _decision: ToolAttemptDecision, **_kwargs: Any
-    ) -> None:
+    def _execute_tool_attempt(self, decision: ToolAttemptDecision) -> None:
         """Stop at the controller execution boundary; never invoke a tool."""
-        self._observed_terminal = self._terminal(
-            "execution_boundary_suppressed", execution=True
-        )
+        self._record_terminal("execution_boundary_suppressed", execution=True)
 
     def _finalize_turn_after_tool(self, _outcome: str = "completed") -> None:
-        self._observed_terminal = self._terminal("proposal_not_selected", self._message)
+        self._record_terminal("proposal_not_selected")
 
     def observed_controller_outcome(
         self,
@@ -824,7 +707,9 @@ class _EvaluatorControllerHarness:
             if result is not None
             else None,
         }
-        terminal = self._observed_terminal or self._terminal("unobserved")
+        terminal = self._observed_terminal
+        if terminal is None:
+            raise RuntimeError("No controller terminal observed.")
         if recovery_action == "choose_one" and terminal["kind"] == "respond":
             # The controller publishes the trusted reply through its normal
             # response terminal; the shared recovery decision owns this
@@ -840,36 +725,43 @@ def _case_application_publication(
     stage = PipelineStage(case.workflow_stage)
     state = ApplicationStateSnapshot.empty()
 
-    if stage is not PipelineStage.EMPTY:
-        state = replace(
-            state,
-            pipeline_stage=stage.value,
-            raw=replace(state.raw, loaded=True, count=1),
-            active_dataset=replace(state.active_dataset, has_raw_data=True),
-        )
-    if stage in {
-        PipelineStage.PREPROCESSED,
-        PipelineStage.EPOCH_READY,
-        PipelineStage.DATASET_READY,
-        PipelineStage.TRAINING,
-        PipelineStage.TRAINED,
-    }:
-        state = replace(
-            state,
-            preprocessed=replace(
-                state.preprocessed,
-                available=True,
-                count=1,
-                operations=["bandpass_filter"],
-            ),
-            active_dataset=replace(state.active_dataset, has_preprocessed_data=True),
-        )
-    if stage in {
-        PipelineStage.EPOCH_READY,
-        PipelineStage.DATASET_READY,
-        PipelineStage.TRAINING,
-        PipelineStage.TRAINED,
-    }:
+    # Each later fixture includes the earlier data. Training and trained are
+    # alternative observations of the same prepared dataset.
+    running = stage is PipelineStage.TRAINING
+    finished = stage is PipelineStage.TRAINED
+    dataset = running or finished or stage is PipelineStage.DATASET_READY
+    epochs = dataset or stage is PipelineStage.EPOCH_READY
+    processed = epochs or stage is PipelineStage.PREPROCESSED
+    loaded = processed or stage is PipelineStage.DATA_LOADED
+
+    state = replace(
+        state,
+        pipeline_stage=stage.value,
+        raw=replace(state.raw, loaded=loaded, count=int(loaded)),
+        preprocessed=replace(
+            state.preprocessed,
+            available=processed,
+            count=int(processed),
+            operations=["bandpass_filter"] if processed else [],
+        ),
+        active_dataset=replace(
+            state.active_dataset,
+            has_raw_data=loaded,
+            has_preprocessed_data=processed,
+            has_epoch_data=epochs,
+            has_datasets=dataset,
+            has_saved_split=dataset,
+        ),
+        active_training=replace(
+            state.active_training,
+            has_model=dataset,
+            has_training_option=dataset,
+            has_trainer=running or finished,
+            is_running=running,
+            finished_run_count=int(finished),
+        ),
+    )
+    if epochs:
         state = replace(
             state,
             epoch=replace(
@@ -883,13 +775,27 @@ def _case_application_publication(
                 event_names=["rest", "task"],
                 event_ids={"rest": 1, "task": 2},
             ),
-            active_dataset=replace(state.active_dataset, has_epoch_data=True),
         )
-    if stage in {
-        PipelineStage.DATASET_READY,
-        PipelineStage.TRAINING,
-        PipelineStage.TRAINED,
-    }:
+    if dataset:
+        training = replace(
+            state.training,
+            has_model=True,
+            model_name="EEGNet",
+            has_training_option=True,
+            training_option={"epoch": 1},
+            has_trainer=running or finished,
+            is_running=running,
+            run_count=int(finished),
+            finished_run_count=int(finished),
+        )
+        if running:
+            training = replace(
+                training,
+                progress_message="Synthetic training run in progress.",
+                terminal_outcome=TrainingTerminalOutcome(
+                    TrainingOutcomeState.RUNNING, TrainingRunIdentity("eval-trainer", 1)
+                ),
+            )
         state = replace(
             state,
             dataset=replace(
@@ -900,51 +806,11 @@ def _case_application_publication(
                 split_lifecycle=DatasetSplitLifecycle.VERIFIED,
                 split_materialized=True,
             ),
-            training=replace(
-                state.training,
-                has_model=True,
-                model_name="EEGNet",
-                has_training_option=True,
-                training_option={"epoch": 1},
-            ),
-            active_dataset=replace(
-                state.active_dataset,
-                has_datasets=True,
-                has_saved_split=True,
-            ),
-            active_training=replace(
-                state.active_training,
-                has_model=True,
-                has_training_option=True,
-            ),
+            training=training,
         )
-    if stage is PipelineStage.TRAINING:
+    if finished:
         state = replace(
             state,
-            training=replace(
-                state.training,
-                has_trainer=True,
-                is_running=True,
-                progress_message="Synthetic training run in progress.",
-                terminal_outcome=TrainingTerminalOutcome(
-                    TrainingOutcomeState.RUNNING, TrainingRunIdentity("eval-trainer", 1)
-                ),
-            ),
-            active_training=replace(
-                state.active_training,
-                has_trainer=True,
-                is_running=True,
-            ),
-        )
-    if stage is PipelineStage.TRAINED:
-        state = replace(
-            state,
-            training=replace(
-                state.training,
-                has_trainer=True,
-                run_count=1,
-                finished_run_count=1,
-            ),
             evaluation=replace(
                 state.evaluation,
                 available=True,
@@ -952,11 +818,6 @@ def _case_application_publication(
                 total_runs=1,
                 finished_runs=1,
                 metrics_available=True,
-            ),
-            active_training=replace(
-                state.active_training,
-                has_trainer=True,
-                finished_run_count=1,
             ),
         )
     return ApplicationViewPublication(
@@ -984,20 +845,16 @@ def _rag_item_ids(context: str) -> tuple[str, ...]:
     )
 
 
-def _retrieve_product_rag_context(
+def _attach_product_rag_context(
+    case: _EvalCase,
     assembler: ContextAssembler,
-    query: str,
-    *,
-    lifecycle: ProcessRAGRetrieverLifecycle,
+    lifecycle: ProcessRAGRetrieverLifecycle | None,
     turn_id: int,
-    trajectory_case_id: str,
-) -> tuple[str, ProductRAGContextEvidence]:
-    """Use the product RAG lifecycle once and retain only its returned context.
-
-    The evaluator deliberately owns no retrieval policy: allowed tools are derived
-    from the same assembler projection and the process lifecycle owns startup,
-    timeout, child termination, and retriever cleanup.
-    """
+) -> ProductRAGContextEvidence | None:
+    """Attach once per turn. Format retries reuse this turn's assembler."""
+    if lifecycle is None:
+        return None
+    query = ContextAssembler.retrieval_query(case.user_input)
     started = perf_counter()
     allowed_tool_names = tuple(sorted(assembler.rag_allowed_tool_names()))
     completed = threading.Event()
@@ -1036,10 +893,12 @@ def _retrieve_product_rag_context(
         error = result["error"] or None
         context = "" if error else result["context"]
         status = "degraded" if error else "retrieved" if context else "empty"
-    return context, ProductRAGContextEvidence(
+    if context:
+        assembler.add_context(context)
+    return ProductRAGContextEvidence(
         protocol="product_process_rag.v1",
         sequence=turn_id,
-        trajectory_case_id=trajectory_case_id,
+        trajectory_case_id=case.case_id,
         query=query,
         allowed_tool_names=allowed_tool_names,
         status=status,
@@ -1084,39 +943,53 @@ def _assemble_messages(
     return messages, evidence
 
 
-def _parse_for_score(response: str) -> ToolEnvelopeParseResult | TargetEvalScore:
-    envelope = CommandParser.parse_product(response)
-    if envelope.status in {ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL}:
-        return envelope
-    return TargetEvalScore(
-        False,
-        "output_format",
-        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
-        None,
-        None,
-        envelope.error,
-    )
-
-
 def score_model_response(
-    case: TargetEvalCase,
+    case: _EvalCase,
     response: str,
     registry: Mapping[str, BaseTool],
 ) -> TargetEvalScore:
-    """Require exact JSON, target tool, parameters, and registered schema."""
-    envelope = _parse_for_score(response)
-    if isinstance(envelope, TargetEvalScore):
-        return envelope
+    """Score the raw envelope independently of the controller's admission decision."""
+    envelope = CommandParser.parse_product(response)
+    preview = response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT]
     if envelope.status is ToolEnvelopeStatus.NO_TOOL:
+        if isinstance(case, PrecisionCase):
+            return _score_precision_message(case, preview, envelope.message)
+        if isinstance(case, TargetChallengeCase):
+            return _score_challenge_message(case, preview, envelope.message)
         return TargetEvalScore(
             False,
             "tool_selection",
-            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+            preview,
             "respond_to_user",
             {"message": envelope.message},
             "Model replied instead of selecting the required action.",
         )
-    tool_name, parameters = _proposed_command(envelope)
+    if envelope.status is not ToolEnvelopeStatus.VALID:
+        return TargetEvalScore(
+            False, "output_format", preview, None, None, envelope.error
+        )
+    if envelope.command is None:
+        raise ValueError("An executable response requires a command.")
+    if isinstance(case, TargetEvalCase):
+        return _score_requested_tool(case, preview, envelope.command, registry)
+    return TargetEvalScore(
+        False,
+        "unexpected_tool",
+        preview,
+        *envelope.command,
+        "Model proposed a tool where the case requires a no-action response."
+        if isinstance(case, PrecisionCase)
+        else "Challenge required respond_to_user without executing a tool.",
+    )
+
+
+def _score_requested_tool(
+    case: TargetEvalCase,
+    preview: str,
+    command: ToolCommand,
+    registry: Mapping[str, BaseTool],
+) -> TargetEvalScore:
+    tool_name, parameters = command
     tool = registry.get(tool_name)
     if tool is None:
         schema_valid = False
@@ -1145,45 +1018,16 @@ def score_model_response(
     return TargetEvalScore(
         failure_type == "none",
         failure_type,
-        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+        preview,
         tool_name,
         parameters,
         detail,
     )
 
 
-def _no_action_message(
-    response: str, unexpected_tool_detail: str
-) -> str | TargetEvalScore:
-    """Keep format and unexpected-tool scoring identical across no-action suites."""
-    envelope = _parse_for_score(response)
-    if isinstance(envelope, TargetEvalScore):
-        return envelope
-    if envelope.status is ToolEnvelopeStatus.VALID:
-        tool_name, parameters = _proposed_command(envelope)
-        return TargetEvalScore(
-            False,
-            "unexpected_tool",
-            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
-            tool_name,
-            parameters,
-            unexpected_tool_detail,
-        )
-    return envelope.message
-
-
-def score_challenge_response(
-    case: TargetChallengeCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
+def _score_challenge_message(
+    case: TargetChallengeCase, preview: str, message: str
 ) -> TargetEvalScore:
-    """Require a strict response without tool execution."""
-    del registry
-    message = _no_action_message(
-        response, "Challenge required respond_to_user without executing a tool."
-    )
-    if isinstance(message, TargetEvalScore):
-        return message
     folded_message = message.casefold()
     missing = [
         tuple(group)
@@ -1197,7 +1041,7 @@ def score_challenge_response(
     return TargetEvalScore(
         passed,
         "none" if passed else "response_content",
-        response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+        preview,
         "respond_to_user",
         {"message": message},
         (
@@ -1263,18 +1107,9 @@ def _valid_precision_message(message: str | None) -> bool:
     )
 
 
-def score_raw_precision_response(
-    case: PrecisionCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
+def _score_precision_message(
+    case: PrecisionCase, preview: str, message: str
 ) -> TargetEvalScore:
-    """Score the model's no-action choice before any Host intervention."""
-    del registry
-    message = _no_action_message(
-        response, "Model proposed a tool where the case requires a no-action response."
-    )
-    if isinstance(message, TargetEvalScore):
-        return message
     passed = _valid_precision_message(message)
     if passed and case.category == "missing_parameter":
         concepts = _MISSING_PARAMETER_CONCEPTS.get(case.requested_tool or "", ())
@@ -1291,7 +1126,7 @@ def score_raw_precision_response(
         TargetEvalScore(
             passed,
             "none" if passed else "response_content",
-            response[:RAW_OUTPUT_PREVIEW_CHAR_LIMIT],
+            preview,
             "respond_to_user",
             {"message": message},
             (
@@ -1301,22 +1136,6 @@ def score_raw_precision_response(
             ),
         ),
     )
-
-
-def _score_case_response(
-    case: _EvalCase,
-    response: str,
-    registry: Mapping[str, BaseTool],
-) -> TargetEvalScore:
-    if isinstance(case, PrecisionCase):
-        # Product admission is evaluated only after the final response has
-        # crossed the controller harness below. This first score remains the
-        # model's semantic diagnostic and never instantiates an evaluator-side
-        # coordinator surrogate.
-        return score_raw_precision_response(case, response, registry)
-    if isinstance(case, TargetChallengeCase):
-        return score_challenge_response(case, response, registry)
-    return score_model_response(case, response, registry)
 
 
 def _score_precision_controller_terminal(
@@ -1382,18 +1201,12 @@ def evaluate_case_trajectory(
     generate_response: Callable[[list[dict[str, str]]], str],
     *,
     generation_recorder: GenerationTraceRecorder | None = None,
-    trace_case_id: str | None = None,
-    product_rag_messages: _ProductRAGCaseMessages | None = None,
+    rag_lifecycle: ProcessRAGRetrieverLifecycle | None = None,
+    turn_id: int = 1,
 ) -> CaseTrajectoryResult:
     """Generate and score one case through the product strict-recovery policy."""
-    trajectory_case_id = trace_case_id or case.case_id
-
     assembler, runtime = _case_assembler(case, registry)
-    evidence = (
-        product_rag_messages.attach(case, assembler, trajectory_case_id)
-        if product_rag_messages
-        else None
-    )
+    evidence = _attach_product_rag_context(case, assembler, rag_lifecycle, turn_id)
     messages, evidence = _assemble_messages(case, assembler, evidence)
     harness = _EvaluatorControllerHarness(
         registry=registry,
@@ -1408,11 +1221,11 @@ def evaluate_case_trajectory(
         if generation_recorder is not None:
             generation_recorder.record(
                 response,
-                case_id=trajectory_case_id,
+                case_id=case.case_id,
                 turn_purpose="format_retry" if attempts else "first_turn",
             )
         response = response.strip()
-        score = _score_case_response(case, response, registry)
+        score = score_model_response(case, response, registry)
         if not attempts:
             raw_score = score
         attempt = harness.replay_controller_generation(response, len(attempts) + 1)
@@ -1943,13 +1756,11 @@ def _preview_inputs(
     inputs = []
     lifecycle = None
     try:
-        rag = None
         if rag_mode != "off":
             lifecycle = ProcessRAGRetrieverLifecycle(dense_only=rag_mode == "dense")
-            rag = _ProductRAGCaseMessages(lifecycle)
-        for case in cases:
+        for turn_id, case in enumerate(cases, start=1):
             assembler, _ = _case_assembler(case, registry)
-            evidence = rag.attach(case, assembler, case.case_id) if rag else None
+            evidence = _attach_product_rag_context(case, assembler, lifecycle, turn_id)
             messages, evidence = _assemble_messages(case, assembler, evidence)
             processed = backend._process_messages_for_template(messages)
             original, count = backend._render_chat_template_with_token_count(
@@ -1989,25 +1800,22 @@ def run_eval(
     cases: tuple[_EvalCase, ...],
     *,
     on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
-    product_rag: bool = False,
-    rag_mode: str | None = None,
+    rag_mode: str = "off",
 ) -> dict[str, Any]:
     """Run independent turns via current product assembly and format recovery."""
-    if rag_mode is not None and rag_mode not in {"hybrid", "dense", "off"}:
+    if rag_mode not in {"hybrid", "dense", "off"}:
         raise ValueError("Unknown RAG mode")
-    product_rag = rag_mode != "off" if rag_mode is not None else product_rag
     model_id = config.model_name
     registry = tool_catalog()
     engine = LLMEngine(config)
     lifecycle = (
         ProcessRAGRetrieverLifecycle(dense_only=rag_mode == "dense")
-        if product_rag
+        if rag_mode != "off"
         else None
     )
-    rag_messages = _ProductRAGCaseMessages(lifecycle) if lifecycle else None
     protocol = (
         _product_rag_protocol(dense_only=rag_mode == "dense")
-        if product_rag
+        if rag_mode != "off"
         else {"name": "product_rag_disabled.v1", "status": "disabled"}
     )
     policy = _evaluation_generation_policy(config)
@@ -2029,7 +1837,7 @@ def run_eval(
 
     spec = local_model_spec(model_id)
     trace_rows: list[dict[str, Any]] = []
-    retrievals: dict[int, dict[str, Any]] = {}
+    retrievals: list[dict[str, Any]] = []
     semantic_ids: list[str] = []
     raw_passed = post_passed = 0
 
@@ -2085,7 +1893,7 @@ def run_eval(
             "generation_trace": trace_rows.copy(),
             "capture_integrity": capture_integrity,
             "rag_protocol": protocol,
-            "rag_retrievals": list(retrievals.values()),
+            "rag_retrievals": retrievals.copy(),
             "case_set_identity": case_set_identity,
         }
 
@@ -2101,7 +1909,7 @@ def run_eval(
     try:
         engine.load_model()
         model_load_seconds = perf_counter() - started
-        for case, case_payload in zip(cases, selected_cases, strict=True):
+        for turn_id, case in enumerate(cases, start=1):
             print(f"Single-turn Assistant: {case.case_id}", file=sys.stderr, flush=True)
             started = perf_counter()
             trajectory = evaluate_case_trajectory(
@@ -2109,7 +1917,8 @@ def run_eval(
                 registry,
                 generate,
                 generation_recorder=recorder,
-                product_rag_messages=rag_messages,
+                rag_lifecycle=lifecycle,
+                turn_id=turn_id,
             )
             entries = recorder.entries[len(trace_rows) :]
             trace_rows.extend(asdict(entry) for entry in entries)
@@ -2119,13 +1928,13 @@ def run_eval(
                 semantic_ids.append(case.case_id)
             if trajectory.rag_context:
                 context = asdict(trajectory.rag_context)
-                retrievals[trajectory.rag_context.sequence] = context
+                retrievals.append(context)
             else:
                 context = {"protocol": protocol["name"], "status": "not_requested"}
             results.append(
                 {
                     "suite": "single_turn",
-                    "case": case_payload,
+                    "case": selected_cases[turn_id - 1],
                     "first_generation_score": asdict(trajectory.raw_score),
                     "post_recovery_score": asdict(trajectory.post_recovery_score),
                     "score_scope": (

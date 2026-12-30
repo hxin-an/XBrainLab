@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -107,12 +106,6 @@ def _trial_split_specification() -> DatasetSplitSpecification:
             ],
         }
     )
-
-
-@pytest.fixture
-def service():
-    with closing(ApplicationService()) as instance:
-        yield instance
 
 
 def _assert_selected_scope(scan, subjects):

@@ -49,17 +49,8 @@ def test_source_entry_resolution_rewrites_only_repo_public_fixture_prefix(
 
 
 @pytest.fixture
-def report_services(monkeypatch):
-    created = []
-    get_service = format_matrix.get_application_service
-
-    def observe(*args, **kwargs):
-        service = get_service(*args, **kwargs)
-        created.append(service)
-        return service
-
-    monkeypatch.setattr(format_matrix, "get_application_service", observe)
-    return created
+def report_services(observe_services):
+    return observe_services(format_matrix)
 
 
 def test_build_format_capability_snapshot_covers_import_boundary_formats(

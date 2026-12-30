@@ -96,7 +96,7 @@ def test_reset_approval_cannot_cross_service_replacement(tmp_path):
 
 
 def _bids_import(tmp_path):
-    from tests.integration.backend.test_application_service_workflow import (
+    from tests.integration.backend.interpretation_inputs import (
         _write_bids_eeg_motor_imagery_fixture,
     )
 
@@ -220,14 +220,15 @@ def test_reload_with_concurrent_electrode_publication(
             service.interpretation, "prepare_apply_interpretation", concurrent_prepare
         )
     else:
-        execute = service._execute_at_command_boundary
+        execute = service.execute
 
-        def concurrent_apply(command, **kwargs):
-            if isinstance(command, ApplyInterpretationCommand):
+        def publish_after_review(command, **kwargs):
+            result = execute(command, **kwargs)
+            if isinstance(command, ReloadInterpretationRecipeCommand) and result.ok:
                 publish_geometry()
-            return execute(command, **kwargs)
+            return result
 
-        monkeypatch.setattr(service, "_execute_at_command_boundary", concurrent_apply)
+        monkeypatch.setattr(service, "execute", publish_after_review)
 
     if phase == "unconfirmed":
         with pytest.raises(ApplicationError) as exc:
@@ -279,7 +280,7 @@ def test_reload_preserves_concurrent_manual_layout_after_review(
     assert session.study.loaded_data_list[0] is old
 
 
-def test_reload_preserves_new_eeg_mutation_after_advisory_publication(
+def test_reload_rejects_nested_resample_after_advisory_publication(
     pending_bids_reload, monkeypatch
 ):
     session, service, recipe, publish_geometry = pending_bids_reload
@@ -289,16 +290,19 @@ def test_reload_preserves_new_eeg_mutation_after_advisory_publication(
     def mutate_during_prepare(plan):
         prepared = prepare(plan)
         publish_geometry()
-        session.resample(64)
+        with pytest.raises(ApplicationError) as exc:
+            session.resample(64)
+        assert exc.value.diagnostics["application_busy"] is True
+        assert session.study.loaded_data_list[0] is old
         return prepared
 
     monkeypatch.setattr(
         service.interpretation, "prepare_apply_interpretation", mutate_during_prepare
     )
-    with pytest.raises(ApplicationError) as exc:
-        session.load_recipe(recipe, confirmed=True)
-    assert exc.value.diagnostics["stale_prepared_interpretation_apply"] is True
-    assert session.study.loaded_data_list[0] is old
+    session.load_recipe(recipe, confirmed=True)
+    assert session.study.loaded_data_list[0] is not old
+    assert session.study.preprocessed_data_list[0].get_sfreq() != 64
+    session.resample(64)
     assert session.study.preprocessed_data_list[0].get_sfreq() == 64
 
 

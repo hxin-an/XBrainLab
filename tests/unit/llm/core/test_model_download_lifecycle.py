@@ -10,7 +10,12 @@ import pytest
 from PyQt6 import sip
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 
-from XBrainLab.llm.core import downloader as download_module
+from tests.unit.llm.core.model_cache import (
+    PRIMARY_MODEL_ID,
+    PRIMARY_MODEL_REVISION,
+    VALID_TEST_WEIGHT_BYTES,
+    write_model_cache,
+)
 from XBrainLab.llm.core import model_catalog
 from XBrainLab.llm.core import model_download_lifecycle as lifecycle_module
 from XBrainLab.llm.core.config import LLMConfig
@@ -21,48 +26,22 @@ from XBrainLab.llm.core.downloader import (
 )
 from XBrainLab.llm.core.model_download_lifecycle import (
     ModelCacheCleanupReason,
-    ModelCacheCleanupRequest,
     ModelCacheCleanupResult,
     ModelDownloadLifecycle,
     ModelStatusInspectionRequest,
     ModelStatusInspectionResult,
-    _ModelCacheCleanupWorker,
     inspect_model_status,
 )
 from XBrainLab.llm.core.runtime_selection import AssistantRuntimeLaunchResolver
 
-PRIMARY_MODEL_ID = "ibm-granite/granite-4.0-micro"
-PRIMARY_MODEL_REVISION = (
-    "56111ae135df9c53a78c99028e7bc24035a9e979"  # pragma: allowlist secret
-)
-VALID_TEST_WEIGHT_BYTES = 1024
 BACKGROUND_WORK_WAIT_SECONDS = 5.0
-
-
-@pytest.fixture
-def small_weight_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Use tiny real cache artifacts without bypassing admission inspection."""
-    monkeypatch.setattr(
-        "XBrainLab.llm.core.model_catalog.MIN_MODEL_WEIGHT_BYTES",
-        VALID_TEST_WEIGHT_BYTES,
-    )
-
-
-def _write_complete_model_cache(cache_dir: Path) -> Path:
-    model_root = cache_dir / f"models--{PRIMARY_MODEL_ID.replace('/', '--')}"
-    snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
-    snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-    (snapshot / "model.safetensors").write_bytes(b"x" * VALID_TEST_WEIGHT_BYTES)
-    return model_root
 
 
 @pytest.mark.parametrize("operation", ["launch", "settings", "settings_disk_error"])
 def test_runtime_readiness_inspects_each_dependency_once(
     operation, tmp_path, small_weight_limit, monkeypatch
 ):
-    _write_complete_model_cache(tmp_path)
+    write_model_cache(tmp_path)
     config = LLMConfig(
         model_name=PRIMARY_MODEL_ID, cache_dir=str(tmp_path), device="cuda"
     )
@@ -166,16 +145,24 @@ class _FakeDownloader(QObject):
         return outcome
 
 
-@pytest.mark.parametrize("request_cancel", [True, False], ids=["requested", "external"])
-def test_cancel_preserves_partial_target_and_unrelated_cache(
-    qtbot, tmp_path, request_cancel
+@pytest.mark.parametrize(
+    "status,request_cancel",
+    [
+        (ModelDownloadStatus.CANCELLED, True),
+        (ModelDownloadStatus.CANCELLED, False),
+        (ModelDownloadStatus.FAILED, False),
+    ],
+    ids=["requested", "external", "failed"],
+)
+def test_unsuccessful_download_preserves_partial_target_for_retry(
+    qtbot, tmp_path, status, request_cancel
 ):
-    downloader = _FakeDownloader()
-    lifecycle = ModelDownloadLifecycle(downloader=downloader)
-    repo = "repo/id" if request_cancel else "vendor/model-a"
-    assert lifecycle.start_download(repo, str(tmp_path)) is True
-    assert downloader.target is not None
-    partial = Path(downloader.target.cache_candidates[0]) / "partial.bin"
+    downloader, lifecycle, terminals, _ = _observe_download()
+    cleanups = []
+    lifecycle.cache_cleanup_finished.connect(cleanups.append)
+    assert lifecycle.start_download(PRIMARY_MODEL_ID, str(tmp_path))
+    target = downloader.target
+    partial = Path(target.cache_candidates[0]) / "model.safetensors.incomplete"
     partial.parent.mkdir()
     partial.write_bytes(b"partial")
     other = ModelDownloadTarget.create("vendor/model-b", str(tmp_path))
@@ -183,17 +170,29 @@ def test_cancel_preserves_partial_target_and_unrelated_cache(
     installed.parent.mkdir()
     installed.write_bytes(b"installed")
     if request_cancel:
-        assert lifecycle.request_cancel() is False
-        assert lifecycle.is_idle() is False
+        assert not lifecycle.request_cancel()
+        assert not lifecycle.is_idle()
         assert downloader.cancel_requests == 1
-    with qtbot.waitSignal(lifecycle.terminal, timeout=2000) as blocker:
+    message = (
+        "Cancelled by user"
+        if status is ModelDownloadStatus.CANCELLED
+        else "Model download failed."
+    )
+    with qtbot.waitSignal(lifecycle.terminal, timeout=2000):
+        downloader.complete(status=status, message=message)
+    assert terminals == [(False, message)]
+    assert lifecycle.is_idle()
+    assert not cleanups
+    assert partial.read_bytes() == b"partial"
+    assert installed.read_bytes() == b"installed"
+
+    assert lifecycle.start_download(PRIMARY_MODEL_ID, str(tmp_path))
+    assert downloader.target == target
+    assert partial.read_bytes() == b"partial"
+    with qtbot.waitSignal(lifecycle.terminal, timeout=1000):
         downloader.complete(
             status=ModelDownloadStatus.CANCELLED, message="Cancelled by user"
         )
-    assert blocker.args[0] is False
-    assert lifecycle.is_idle() is True
-    assert partial.read_bytes() == b"partial"
-    assert installed.read_bytes() == b"installed"
 
 
 def _observe_download():
@@ -229,8 +228,8 @@ def test_success_path_forwards_one_target_aware_terminal_outcome(qtbot) -> None:
 def test_ensure_download_reuses_complete_pinned_cache_without_worker(
     tmp_path,
 ) -> None:
-    model_root = _write_complete_model_cache(tmp_path)
-    snapshot = model_root / "snapshots" / PRIMARY_MODEL_REVISION
+    model_root = write_model_cache(tmp_path)
+    snapshot = tmp_path / model_root.name / "snapshots" / PRIMARY_MODEL_REVISION
     downloader, lifecycle, terminal_events, finished_outcomes = _observe_download()
 
     assert lifecycle.ensure_download(PRIMARY_MODEL_ID, str(tmp_path)) is True
@@ -285,7 +284,7 @@ def test_recursive_cache_cleanup_is_background_owned_and_in_close_fence(
     heartbeat: list[bool] = []
 
     def slow_rmtree(path: str) -> None:
-        assert Path(path) == partial_path
+        assert Path(path).samefile(partial_path)
         entered_cleanup.set()
         if not release_cleanup.wait(timeout=BACKGROUND_WORK_WAIT_SECONDS):
             cleanup_timed_out.set()
@@ -315,47 +314,6 @@ def test_recursive_cache_cleanup_is_background_owned_and_in_close_fence(
         qtbot.waitUntil(lifecycle.is_idle, timeout=2000)
 
 
-def test_failed_download_preserves_partial_target_for_retry(
-    qtbot,
-    tmp_path,
-) -> None:
-    downloader = _FakeDownloader()
-    lifecycle = ModelDownloadLifecycle(downloader=downloader)
-    terminals: list[tuple[bool, str]] = []
-    cleanup_results: list[ModelCacheCleanupResult] = []
-    lifecycle.terminal.connect(lambda ok, message: terminals.append((ok, message)))
-    lifecycle.cache_cleanup_finished.connect(cleanup_results.append)
-    assert lifecycle.start_download(PRIMARY_MODEL_ID, str(tmp_path)) is True
-    assert downloader.target is not None
-    target_path = Path(downloader.target.cache_candidates[0])
-    target_path.mkdir()
-    (target_path / "model.safetensors.incomplete").write_bytes(b"partial")
-    unrelated_path = tmp_path / "models--vendor--other"
-    unrelated_path.mkdir()
-    (unrelated_path / "keep.bin").write_bytes(b"keep")
-
-    with qtbot.waitSignal(lifecycle.terminal, timeout=1000):
-        downloader.complete(
-            status=ModelDownloadStatus.FAILED,
-            message="Model download failed.",
-        )
-
-    assert terminals == [(False, "Model download failed.")]
-    assert cleanup_results == []
-    assert target_path.exists() is True
-    assert (unrelated_path / "keep.bin").read_bytes() == b"keep"
-
-    assert lifecycle.start_download(PRIMARY_MODEL_ID, str(tmp_path)) is True
-    assert downloader.target is not None
-    assert Path(downloader.target.cache_candidates[0]) == target_path
-    assert target_path.exists() is True
-    with qtbot.waitSignal(lifecycle.terminal, timeout=1000):
-        downloader.complete(
-            status=ModelDownloadStatus.CANCELLED,
-            message="Cancelled by user",
-        )
-
-
 @pytest.mark.usefixtures("small_weight_limit")
 @pytest.mark.parametrize(
     "status",
@@ -366,7 +324,7 @@ def test_unsuccessful_download_preserves_complete_cache_present_at_admission(
     tmp_path,
     status: ModelDownloadStatus,
 ) -> None:
-    model_root = _write_complete_model_cache(tmp_path)
+    model_root = write_model_cache(tmp_path)
     downloader = _FakeDownloader()
     lifecycle = ModelDownloadLifecycle(downloader=downloader)
     cleanup_results: list[ModelCacheCleanupResult] = []
@@ -409,7 +367,7 @@ def test_cache_root_resolve_failure_emits_exactly_once_and_thread_terminates(
         path: Path,
         strict: bool = False,
     ) -> Path:
-        if path == tmp_path:
+        if path == model_catalog.cache_io_path(tmp_path):
             raise RuntimeError(sensitive)
         return original_resolve(path, strict=strict)
 
@@ -436,56 +394,21 @@ def test_cache_root_resolve_failure_emits_exactly_once_and_thread_terminates(
     assert lifecycle.is_idle() is True
 
 
-def test_cleanup_worker_preloop_failure_emits_one_result() -> None:
-    target = ModelDownloadTarget.create("repo/id", "/cache")
-    request = ModelCacheCleanupRequest(
-        target=target,
-        reason=ModelCacheCleanupReason.USER_DELETE,
-    )
-    worker = _ModelCacheCleanupWorker(request)
-    results: list[ModelCacheCleanupResult] = []
-    worker.completed.connect(results.append)
-
-    with patch.object(Path, "resolve", side_effect=RuntimeError("symlink loop")):
-        worker.run()
-
-    assert len(results) == 1
-    assert results[0].ok is False
-
-
-@pytest.mark.parametrize(
-    "operation,worker_name",
-    [
-        ("cleanup", "_ModelCacheCleanupWorker"),
-        ("download", "DownloadWorker"),
-        ("inspection", "_ModelStatusInspectionWorker"),
-    ],
-)
+@pytest.mark.parametrize("operation", ["cleanup", "download", "inspection"])
 def test_thread_start_failure_releases_worker_and_reports_once(
-    qtbot, tmp_path, monkeypatch, operation, worker_name
+    qtbot, tmp_path, monkeypatch, operation
 ):
+    lifecycle = ModelDownloadLifecycle()
     threads = []
     workers = []
 
-    class FailingThread(QThread):
-        def __init__(self, parent=None):
-            super().__init__(parent)
-            threads.append(self)
+    def fail_start(thread):
+        threads.append(thread)
+        if operation == "download":
+            workers.append(lifecycle._downloader.worker)
+        raise RuntimeError(f"fault injection: {operation} QThread.start failed")
 
-        def start(self, priority=QThread.Priority.InheritPriority):
-            raise RuntimeError(f"fault injection: {operation} QThread.start failed")
-
-    module = download_module if operation == "download" else lifecycle_module
-    worker_type = getattr(module, worker_name)
-
-    def capture_worker(*args, **kwargs):
-        worker = worker_type(*args, **kwargs)
-        workers.append(worker)
-        return worker
-
-    lifecycle = ModelDownloadLifecycle()
-    monkeypatch.setattr(module, "QThread", FailingThread)
-    monkeypatch.setattr(module, worker_name, capture_worker)
+    monkeypatch.setattr(QThread, "start", fail_start)
     if operation == "inspection":
         request = ModelStatusInspectionRequest(
             request_id=11,
@@ -518,41 +441,53 @@ def test_thread_start_failure_releases_worker_and_reports_once(
                 )
             ]
             assert lifecycle._cleanup_thread is None
-            assert lifecycle._cleanup_worker is None
         else:
             assert lifecycle.start_download("repo/id", str(tmp_path)) is False
         assert lifecycle.active_target is None
         assert len(terminals) == 1 and terminals[0][0] is False
     assert lifecycle.is_idle() is True
-    (worker,) = workers
+    if operation == "download":
+        (worker,) = workers
+        assert sip.isdeleted(worker)
     (thread,) = threads
-    assert sip.isdeleted(worker)
     assert sip.isdeleted(thread)
     qtbot.wait(0)
 
 
-def test_cleanup_unlinks_broken_cache_symlink_without_following_target(
-    tmp_path,
-) -> None:
+def test_cleanup_unlinks_broken_cache_symlink_without_following_target(qtbot, tmp_path):
     target = ModelDownloadTarget.create("repo/id", str(tmp_path))
     cache_link = Path(target.cache_candidates[0])
     outside_target = tmp_path.parent / "missing-external-model-cache"
     cache_link.symlink_to(outside_target, target_is_directory=True)
-    request = ModelCacheCleanupRequest(
-        target=target,
-        reason=ModelCacheCleanupReason.USER_DELETE,
-    )
-    worker = _ModelCacheCleanupWorker(request)
+    lifecycle = ModelDownloadLifecycle()
     results: list[ModelCacheCleanupResult] = []
-    worker.completed.connect(results.append)
-
-    worker.run()
-
+    lifecycle.cache_cleanup_finished.connect(results.append)
+    assert lifecycle.request_cache_removal(
+        target.repo_id, target.cache_dir, reason=ModelCacheCleanupReason.USER_DELETE
+    )
+    qtbot.waitUntil(lifecycle.is_idle, timeout=2000)
     assert len(results) == 1
     assert results[0].ok is True
     assert results[0].removed_paths == (str(cache_link),)
     assert cache_link.is_symlink() is False
     assert outside_target.exists() is False
+
+
+def test_inspection_missing_result_releases_owner_and_reports_original_request(
+    qtbot, tmp_path, monkeypatch
+):
+    lifecycle = ModelDownloadLifecycle()
+    request = ModelStatusInspectionRequest(
+        7, PRIMARY_MODEL_ID, str(tmp_path), "cpu", False
+    )
+    monkeypatch.setattr(lifecycle_module, "inspect_model_status", lambda _: None)
+    with qtbot.waitSignal(lifecycle.inspection_finished, timeout=2000) as signal:
+        assert lifecycle.request_model_inspection(request)
+    [result] = signal.args
+    assert result.request == request
+    assert not result.runtime_ready
+    assert "without a result" in result.diagnostic_message
+    assert lifecycle.is_idle()
 
 
 def test_model_status_inspection_runs_outside_gui_thread(
@@ -670,3 +605,21 @@ def test_cleanup_failure_releases_target_before_reentrant_removal(qtbot, tmp_pat
         qtbot.waitUntil(lifecycle.is_idle, timeout=3000)
     assert deliveries == [(first, None), (second, None)]
     assert terminals == [(False, second), (True, None)]
+
+
+def test_cleanup_removes_only_selected_deep_snapshot(qtbot, tmp_path):
+    cache = tmp_path / ("nested-" * 15 + "models") / ("deep-" * 20 + "cache")
+    root = write_model_cache(cache)
+    sentinel = root.parent / "unrelated"
+    sentinel.write_bytes(b"keep")
+    lifecycle = ModelDownloadLifecycle()
+    results = []
+    lifecycle.cache_cleanup_finished.connect(results.append)
+    assert lifecycle.request_cache_removal(
+        PRIMARY_MODEL_ID, str(cache), reason=ModelCacheCleanupReason.USER_DELETE
+    )
+    qtbot.waitUntil(lifecycle.is_idle, timeout=2000)
+    (result,) = results
+    assert result.ok and result.removed_paths == (str(cache / root.name),)
+    assert not root.exists()
+    assert sentinel.read_bytes() == b"keep"

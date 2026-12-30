@@ -18,6 +18,13 @@ DEFAULT_PREPROCESS_PREVIEW_SECONDS = 5.0
 MAX_PREPROCESS_PREVIEW_SECONDS = 30.0
 
 
+def _positive_rate(value: float) -> float:
+    rate = float(value)
+    if not isfinite(rate) or rate <= 0:
+        raise ValueError("sampling_frequency must be positive and finite")
+    return rate
+
+
 class PreprocessSignalState(str, Enum):
     """Presentation state for the signal preview."""
 
@@ -84,9 +91,7 @@ class SignalSeries:
             raise ValueError("Signal series arrays must be one-dimensional")
         if time_seconds.size == 0 or time_seconds.shape != values_volts.shape:
             raise ValueError("Signal series arrays must have matching samples")
-        sampling_frequency = float(self.sampling_frequency)
-        if not isfinite(sampling_frequency) or sampling_frequency <= 0:
-            raise ValueError("sampling_frequency must be positive and finite")
+        sampling_frequency = _positive_rate(self.sampling_frequency)
         if not np.all(np.isfinite(time_seconds)):
             raise ValueError("Signal time values must be finite")
         object.__setattr__(self, "time_seconds", time_seconds)
@@ -147,9 +152,21 @@ class PreprocessRenderData:
             raise ValueError("cursor_max_seconds must be non-negative and finite")
         sampling_frequency = self.sampling_frequency
         if sampling_frequency is not None:
-            sampling_frequency = float(sampling_frequency)
-            if not isfinite(sampling_frequency) or sampling_frequency <= 0:
-                raise ValueError("sampling_frequency must be positive and finite")
+            sampling_frequency = _positive_rate(sampling_frequency)
+        self._validate_signal(channels, events, sampling_frequency)
+
+        object.__setattr__(self, "channels", channels)
+        object.__setattr__(self, "history", history)
+        object.__setattr__(self, "events", events)
+        object.__setattr__(self, "cursor_max_seconds", cursor_max)
+        object.__setattr__(self, "sampling_frequency", sampling_frequency)
+
+    def _validate_signal(
+        self,
+        channels: tuple[str, ...],
+        events: tuple[SignalEvent, ...],
+        sampling_frequency: float | None,
+    ) -> None:
         if self.current is not None and not isinstance(self.current, SignalSeries):
             raise TypeError("current must be a SignalSeries or None")
         if self.original is not None and not isinstance(self.original, SignalSeries):
@@ -171,12 +188,6 @@ class PreprocessRenderData:
                 raise ValueError("RAW render data requires signal samples and a rate")
         elif self.current is not None or self.original is not None or events:
             raise ValueError("Only RAW render data may contain signal payloads")
-
-        object.__setattr__(self, "channels", channels)
-        object.__setattr__(self, "history", history)
-        object.__setattr__(self, "events", events)
-        object.__setattr__(self, "cursor_max_seconds", cursor_max)
-        object.__setattr__(self, "sampling_frequency", sampling_frequency)
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,99 +256,80 @@ class PreprocessRenderPublisher:
         self,
         request: PreprocessRenderRequest,
     ) -> PreprocessRenderData:
-        current_items = list(self._dataset.get_preprocessed_data_list() or [])
-        if not current_items:
+        recordings = list(self._dataset.get_preprocessed_data_list() or [])
+        if not recordings:
             return PreprocessRenderData(state=PreprocessSignalState.NO_DATA)
 
-        current_data = current_items[0]
-        current_signal = self._mne_signal(current_data)
-        channels = self._channels(current_signal)
-        history = self._history(current_data)
-        if not self._is_raw(current_data):
+        recording = recordings[0]
+        signal = recording.get_mne()
+        channels = tuple(map(str, signal.ch_names))
+        history = self._history(recording)
+        if not self._is_raw(recording):
             return PreprocessRenderData(
                 state=PreprocessSignalState.LOCKED,
                 channels=channels,
-                sampling_frequency=self._sampling_frequency(
-                    current_data,
-                    current_signal,
-                ),
+                sampling_frequency=self._sampling_frequency(recording, signal),
                 history=history,
             )
         if not channels:
             raise self._target_error("The selected EEG data has no channels")
 
-        channel_index = (
-            request.channel_index if request.channel_index < len(channels) else 0
-        )
-        channel_name = channels[channel_index]
-        sampling_frequency = self._sampling_frequency(current_data, current_signal)
-        n_times = self._sample_count(current_signal)
-        if n_times <= 0:
+        index = request.channel_index if request.channel_index < len(channels) else 0
+        rate = self._sampling_frequency(recording, signal)
+        samples = self._sample_count(signal)
+        if not samples:
             raise self._target_error("The selected EEG data has no signal samples")
-        cursor_max = max(0.0, (n_times - 1) / sampling_frequency)
-        start_seconds = min(float(request.start_seconds), cursor_max)
+
+        # Multiplying the last cursor by the rate may round down one sample.
+        cursor_max = (samples - 1) / rate
+        start = min(float(request.start_seconds), cursor_max)
+        duration = float(request.duration_seconds)
+        first = int(start * rate)
+        if start == cursor_max or first >= samples:
+            first = samples - 1
         current = self._copy_signal_window(
-            current_signal,
-            channel_index=channel_index,
-            sampling_frequency=sampling_frequency,
-            start_seconds=start_seconds,
-            duration_seconds=float(request.duration_seconds),
-            clamp_start=True,
+            signal, index, rate, first=first, samples=samples, duration=duration
         )
         original = self._copy_original_window(
-            current_data=current_data,
-            channel_name=channel_name,
-            start_seconds=start_seconds,
-            duration_seconds=float(request.duration_seconds),
-        )
-        events = self._copy_events(
-            current_signal,
-            start_seconds=float(current.time_seconds[0]),
-            end_seconds=float(current.time_seconds[-1]),
+            recording, channels[index], start, duration
         )
         return PreprocessRenderData(
             state=PreprocessSignalState.RAW,
             channels=channels,
-            sampling_frequency=sampling_frequency,
+            sampling_frequency=rate,
             cursor_max_seconds=cursor_max,
-            selected_channel_index=channel_index,
-            selected_channel_name=channel_name,
+            selected_channel_index=index,
+            selected_channel_name=channels[index],
             history=history,
             current=current,
             original=original,
-            events=events,
+            events=self._copy_events(
+                signal,
+                start_seconds=float(current.time_seconds[0]),
+                end_seconds=float(current.time_seconds[-1]),
+            ),
         )
 
     def _copy_original_window(
-        self,
-        *,
-        current_data: Any,
-        channel_name: str,
-        start_seconds: float,
-        duration_seconds: float,
+        self, current_data: Any, channel_name: str, start: float, duration: float
     ) -> SignalSeries | None:
-        original_items = list(self._dataset.get_loaded_data_list() or [])
-        if not original_items or original_items[0] is current_data:
+        """The original trace is optional and may have a different sample grid."""
+        loaded = list(self._dataset.get_loaded_data_list() or [])
+        if not loaded or loaded[0] is current_data:
             return None
-        original_data = original_items[0]
+        original = loaded[0]
         try:
-            if not self._is_raw(original_data):
+            if not self._is_raw(original):
                 return None
-            original_signal = self._mne_signal(original_data)
-            original_channels = self._channels(original_signal)
-            if channel_name not in original_channels:
+            signal = original.get_mne()
+            index = tuple(map(str, signal.ch_names)).index(channel_name)
+            rate = self._sampling_frequency(original, signal)
+            first = int(start * rate)
+            samples = self._sample_count(signal)
+            if first >= samples:
                 return None
-            original_rate = self._sampling_frequency(
-                original_data,
-                original_signal,
-            )
             return self._copy_signal_window(
-                original_signal,
-                channel_index=original_channels.index(channel_name),
-                sampling_frequency=original_rate,
-                start_seconds=start_seconds,
-                duration_seconds=duration_seconds,
-                clamp_start=False,
+                signal, index, rate, first=first, samples=samples, duration=duration
             )
         except Exception:
             return None
@@ -345,43 +337,21 @@ class PreprocessRenderPublisher:
     @staticmethod
     def _copy_signal_window(
         signal: Any,
+        channel: int,
+        rate: float,
         *,
-        channel_index: int,
-        sampling_frequency: float,
-        start_seconds: float,
-        duration_seconds: float,
-        clamp_start: bool,
+        first: int,
+        samples: int,
+        duration: float,
     ) -> SignalSeries:
-        n_times = PreprocessRenderPublisher._sample_count(signal)
-        start_sample = int(start_seconds * sampling_frequency)
-        if clamp_start and start_seconds >= (n_times - 1) / sampling_frequency:
-            # The final cursor is already a sample boundary. Multiplying its
-            # seconds by the rate can round down to the preceding sample.
-            start_sample = max(0, n_times - 1)
-        if start_sample >= n_times:
-            if not clamp_start:
-                raise ValueError("Original signal does not cover the requested window")
-            start_sample = max(0, n_times - 1)
-        sample_count = max(1, int(duration_seconds * sampling_frequency))
-        stop_sample = min(n_times, start_sample + sample_count)
-        values = np.asarray(
-            signal.get_data(
-                start=start_sample,
-                stop=stop_sample,
-                picks=[channel_index],
-            )
-        )
+        stop = min(samples, first + max(1, int(duration * rate)))
+        values = np.asarray(signal.get_data(start=first, stop=stop, picks=[channel]))
         if values.ndim != 2 or values.shape[0] != 1 or values.shape[1] == 0:
             raise ValueError("Signal reader returned an invalid channel window")
-        one_channel = values[0]
-        times = (
-            np.arange(start_sample, start_sample + one_channel.shape[0])
-            / sampling_frequency
-        )
         return SignalSeries(
-            time_seconds=times,
-            values_volts=one_channel,
-            sampling_frequency=sampling_frequency,
+            time_seconds=np.arange(first, first + values.shape[1]) / rate,
+            values_volts=values[0],
+            sampling_frequency=rate,
         )
 
     @staticmethod
@@ -417,28 +387,11 @@ class PreprocessRenderPublisher:
             return ()
 
     @staticmethod
-    def _mne_signal(data: Any) -> Any:
-        get_mne = getattr(data, "get_mne", None)
-        if not callable(get_mne):
-            raise ValueError("EEG data does not expose its signal")
-        signal = get_mne()
-        if signal is None:
-            raise ValueError("EEG signal is unavailable")
-        return signal
-
-    @staticmethod
     def _is_raw(data: Any) -> bool:
-        is_raw = getattr(data, "is_raw", None)
-        if not callable(is_raw):
-            raise ValueError("EEG data does not expose its signal state")
-        value = is_raw()
+        value = data.is_raw()
         if type(value) is not bool:
             raise ValueError("EEG signal state is invalid")
         return value
-
-    @staticmethod
-    def _channels(signal: Any) -> tuple[str, ...]:
-        return tuple(str(channel) for channel in list(signal.ch_names))
 
     @staticmethod
     def _history(data: Any) -> tuple[str, ...]:
@@ -446,8 +399,6 @@ class PreprocessRenderPublisher:
         if not callable(get_history):
             return ()
         value = get_history()
-        if value is None:
-            return ()
         if isinstance(value, (str, bytes)) or not isinstance(value, Iterable):
             return ()
         return tuple(str(item) for item in value)
@@ -456,10 +407,7 @@ class PreprocessRenderPublisher:
     def _sampling_frequency(data: Any, signal: Any) -> float:
         get_sfreq = getattr(data, "get_sfreq", None)
         value = get_sfreq() if callable(get_sfreq) else signal.info["sfreq"]
-        sampling_frequency = float(np.asarray(value).item())
-        if not isfinite(sampling_frequency) or sampling_frequency <= 0:
-            raise ValueError("EEG sampling frequency is invalid")
-        return sampling_frequency
+        return _positive_rate(np.asarray(value).item())
 
     @staticmethod
     def _sample_count(signal: Any) -> int:

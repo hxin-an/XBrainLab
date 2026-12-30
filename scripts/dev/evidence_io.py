@@ -32,6 +32,11 @@ class JsonDocument:
         return hashlib.sha256(self.content).hexdigest()
 
 
+def same_json(actual: object, expected: object) -> bool:
+    # JSON equality must distinguish boolean decisions from numeric 0 and 1.
+    return json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
 def write_text_atomic(
     path: Path, encoded: str, *, newline: str | None = "", sync: bool = True
 ) -> None:
@@ -73,6 +78,12 @@ def write_json_atomic(
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     write_text_atomic(path, encoded + "\n", newline=None, sync=sync)
+
+
+def file_sha256(path: Path) -> str:
+    """Stream one file when only the digest is required for evidence."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def source_file_digests(path: Path, source_algorithm: str) -> tuple[int, str, str]:

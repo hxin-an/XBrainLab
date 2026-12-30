@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -20,7 +22,8 @@ from XBrainLab.backend.application import (
     ReviewInterpretationCommand,
     ScanSourceCommand,
 )
-from XBrainLab.backend.application import data_interpretation_service as service_module
+from XBrainLab.backend.application import data_interpretation_resources as resources
+from XBrainLab.backend.application import data_interpretation_review as review_module
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import (
     ResourcePreflightResult,
@@ -55,34 +58,9 @@ def _write_left_level(sidecar: Path) -> None:
     )
 
 
-def _safe_preflight(paths: list[str]) -> ResourcePreflightResult:
-    return ResourcePreflightResult(
-        (),
-        {
-            "risk_level": "safe",
-            "files": [
-                {
-                    "path": path,
-                    "file_bytes": Path(path).stat().st_size,
-                    "resource_kind": "scan_metadata",
-                }
-                for path in paths
-            ],
-        },
-    )
-
-
-def _review_with_sidecar_tracking(
-    root: Path, observed_sidecars: set[Path], monkeypatch: pytest.MonkeyPatch
-) -> tuple[CommandResult, set[Path], Counter[Path]]:
-    checked_scopes: list[list[str]] = []
-    real_preflight = service_module.check_import_resource_preflight
-
-    def _capture_preflight(paths: list[str]) -> ResourcePreflightResult:
-        scope = list(paths)
-        checked_scopes.append(scope)
-        return real_preflight(scope)
-
+def _track_opens(
+    monkeypatch: pytest.MonkeyPatch, observed_sidecars: set[Path]
+) -> Counter[Path]:
     opened: Counter[Path] = Counter()
     real_path_open = Path.open
 
@@ -92,24 +70,29 @@ def _review_with_sidecar_tracking(
             opened[resolved] += 1
         return real_path_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _capture_preflight,
-    )
-    stub_system_ram(monkeypatch)
     monkeypatch.setattr(Path, "open", _observed_open)
+    return opened
 
-    result = ApplicationService().execute(
-        ReviewInterpretationCommand(
-            source_path=str(root),
-            source_hint="bids",
-        ),
-    )
+
+def _review_bids(root):
+    with closing(ApplicationService()) as service:
+        return service.execute(
+            ReviewInterpretationCommand(str(root), source_hint="bids")
+        )
+
+
+def _review_with_sidecar_tracking(
+    root: Path, observed_sidecars: set[Path], monkeypatch: pytest.MonkeyPatch
+) -> tuple[CommandResult, set[Path], Counter[Path]]:
+    stub_system_ram(monkeypatch)
+    opened = _track_opens(monkeypatch, observed_sidecars)
+    result = _review_bids(root)
 
     assert result.failed is False
-    assert checked_scopes
-    admitted = {Path(path).resolve() for path in checked_scopes[0]}
+    admitted = {
+        Path(row["path"]).resolve()
+        for row in result.diagnostics["resource_preflight"]["files"]
+    }
     return result, admitted, opened
 
 
@@ -156,6 +139,29 @@ def test_events_json_inheritance_stops_at_dataset_root(
     assert (
         "OUTSIDE DATASET" not in result.diagnostics["candidate"]["class_map"].values()
     )
+
+
+def test_shared_directory_keeps_run_specific_inheritance_and_refreshes_per_scan(
+    tmp_path,
+):
+    root = tmp_path / "bids"
+    _, first = _write_bids_run(root)
+    _, second = _write_bids_run(root, run=2)
+    inherited = root / "events.json"
+    local = second.with_suffix(".json")
+    _write_left_level(inherited)
+    _write_left_level(local)
+    carriers = [str(first), str(second)]
+    assert bids_resources.bids_events_json_resources_by_carrier(carriers) == {
+        str(first): (str(inherited),),
+        str(second): (str(local), str(inherited)),
+    }
+
+    local.rename(first.with_suffix(".json"))
+    assert bids_resources.bids_events_json_resources_by_carrier(carriers) == {
+        str(first): (str(first.with_suffix(".json")), str(inherited)),
+        str(second): (str(inherited),),
+    }
 
 
 @pytest.mark.parametrize(
@@ -255,7 +261,7 @@ def test_non_bids_events_carrier_limits_sidecars_to_local_directory(
 def test_fallback_json_discovery_cannot_return_an_incomplete_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    from XBrainLab.backend.load_data import scan as scan_module
+    from XBrainLab.backend.load_data import scan_walk as scan_module
 
     root = tmp_path / "bids"
     carrier = root / "sub-01" / "eeg" / "sub-01_task-mi_events.tsv"
@@ -263,35 +269,33 @@ def test_fallback_json_discovery_cannot_return_an_incomplete_scope(
     carrier.write_text("onset\tduration\n0\t1\n", encoding="utf-8")
     (root / "dataset_description.json").write_text("{}", encoding="utf-8")
     (root / "task-mi_events.json").write_text("{}", encoding="utf-8")
-    budget = scan_module._ScanBudget(max_entries=1 if failure == "entry_limit" else 100)
-    monkeypatch.setattr(scan_module, "_ScanBudget", lambda: budget)
-    if failure == "unreadable":
+    if failure == "entry_limit":
+        budget = scan_module._ScanBudget(max_entries=1)
+        monkeypatch.setattr(scan_module, "_ScanBudget", lambda: budget)
+    else:
         original_iterdir = Path.iterdir
 
-        def denied_root(path):
-            if path == root:
+        def list_ancestor(path: Path):
+            if path == root and failure == "unreadable":
                 raise PermissionError("Injected unreadable metadata ancestor")
-            return original_iterdir(path)
-
-        monkeypatch.setattr(Path, "iterdir", denied_root)
-    elif failure == "replaced_ancestor":
-        original_entries = budget.directory_entries
-
-        def replace_after_listing(path):
-            entries = original_entries(path)
-            if path == root:
+            yield from original_iterdir(path)
+            if path == root and failure == "replaced_ancestor":
                 moved = tmp_path / "original-bids"
                 root.rename(moved)
                 shutil.copytree(moved, root)
-            return entries
 
-        monkeypatch.setattr(budget, "directory_entries", replace_after_listing)
+        monkeypatch.setattr(Path, "iterdir", list_ancestor)
 
     with pytest.raises(PreconditionError) as raised:
         bids_resources.bids_events_json_candidates(carrier)
 
-    assert budget.warnings
     diagnostics = raised.value.diagnostics["bids_events_json"]
+    reason = {
+        "entry_limit": "directory entries",
+        "unreadable": "Injected unreadable metadata ancestor",
+        "replaced_ancestor": "directory contents changed",
+    }[failure]
+    assert any(reason in warning for warning in diagnostics["warnings"])
     assert diagnostics["code"] == "events_json_discovery_incomplete"
     assert diagnostics["json_parsing_started"] is False
 
@@ -371,29 +375,32 @@ def test_strict_bids_review_matches_equivalent_lexical_path_spellings(
     )
 
 
-def _preview_bids(
-    root: Path,
-) -> tuple[ApplicationService, PreviewInterpretationCommand]:
-    service = ApplicationService()
-    scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
+@pytest.fixture
+def bids_service(monkeypatch):
+    stub_system_ram(monkeypatch)
+    with closing(ApplicationService()) as service:
+        yield service
+
+
+def _preview_bids(service, root, **choices):
+    scan = service.execute(ScanSourceCommand(str(root), source_hint="bids"))
     assert scan.ok
     command = PreviewInterpretationCommand(
-        scan_id=scan.diagnostics["scan_result"]["scan_id"]
+        scan_id=scan.diagnostics["scan_result"]["scan_id"], choices=choices
     )
-    assert service.execute(command).ok
-    return service, command
+    first = service.execute(command)
+    assert first.ok
+    return command, first
 
 
 def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path, bids_service, monkeypatch
 ) -> None:
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
     sidecar = events_path.with_suffix(".json")
     _write_left_level(sidecar)
-    stub_system_ram(monkeypatch)
-    service, command = _preview_bids(root)
+    command, _ = _preview_bids(bids_service, root)
 
     fixture_root = root.absolute()
     # Delegate to real readers so the counters cover actual OS work.
@@ -415,7 +422,7 @@ def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
     count_calls(data_interpretation_content_identity, "_stable_stream_sha256")
     count_calls(bids_resources, "retain_directory_identity")
 
-    repeated = service.execute(command)
+    repeated = bids_service.execute(command)
 
     assert repeated.ok
     assert repeated.diagnostics["resource_preflight"]["admission_cache_reused"]
@@ -428,71 +435,52 @@ def test_repeated_bids_preview_bounds_canonicalization_and_freshness_calls(
         "parser_admission"
     ]["admitted_path_count"]
     assert calls["_current_identity"] <= max(24, admitted_path_count * 16)
-    if service_module._stat_change_time_is_reliable():
+    if resources.stat_change_time_is_reliable():
         assert calls["_stable_stream_sha256"] == 0
     else:
         assert calls["_stable_stream_sha256"] > 0
 
 
 def test_repeated_subset_preview_reuses_materialized_scan_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path, bids_service, monkeypatch
 ) -> None:
     root = tmp_path / "bids"
-    selected_eeg, _selected_events = _write_bids_run(root, run=1)
-    _other_eeg, _other_events = _write_bids_run(root, run=2)
-    stub_system_ram(monkeypatch)
-    service = ApplicationService()
-    scan = service.execute(ScanSourceCommand(source_path=str(root), source_hint="bids"))
-    command = PreviewInterpretationCommand(
-        scan_id=scan.diagnostics["scan_result"]["scan_id"],
-        choices={"selected_eeg_files": [str(selected_eeg)]},
+    selected_eeg, selected_events = _write_bids_run(root, run=1)
+    other_eeg, other_events = _write_bids_run(root, run=2)
+    command, first = _preview_bids(
+        bids_service, root, selected_eeg_files=[str(selected_eeg)]
     )
-
-    first = service.execute(command)
-    assert first.ok
-    original_resolve_scope = service_module.resolve_interpretation_resource_scope
-    scope_resolutions = 0
-
-    def _counted_resolve_scope(*args, **kwargs):
-        nonlocal scope_resolutions
-        scope_resolutions += 1
-        return original_resolve_scope(*args, **kwargs)
-
     monkeypatch.setattr(
-        service_module,
+        review_module,
         "discover_source_preflight_scope",
         lambda **_kwargs: pytest.fail("cached subset scope was rediscovered"),
     )
-    monkeypatch.setattr(
-        service_module,
-        "resolve_interpretation_resource_scope",
-        _counted_resolve_scope,
-    )
 
-    repeated = service.execute(command)
+    repeated = bids_service.execute(command)
 
     assert repeated.ok
     assert repeated.diagnostics["resource_preflight"]["admission_cache_reused"]
     assert repeated.diagnostics["candidate"]["selected_eeg_files"] == [
         str(selected_eeg)
     ]
-    assert scope_resolutions == 2
+    for result in (first, repeated):
+        files = result.diagnostics["candidate"]["content_identity"]["files"]
+        names = {Path(row["path"]).name for row in files}
+        assert {selected_eeg.name, selected_events.name} <= names
+        assert names.isdisjoint({other_eeg.name, other_events.name})
 
 
 def test_new_run_sidecar_after_scan_is_discovered_before_repeated_preview(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path, bids_service
 ) -> None:
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
-    stub_system_ram(monkeypatch)
-    service, command = _preview_bids(root)
+    command, _ = _preview_bids(bids_service, root)
 
     sidecar = events_path.with_suffix(".json")
     _write_left_level(sidecar)
 
-    repeated = service.execute(command)
+    repeated = bids_service.execute(command)
 
     assert repeated.ok
     assert repeated.diagnostics["resource_preflight"]["admission_cache_reused"] is False
@@ -525,63 +513,30 @@ def test_cached_events_json_rechecks_same_size_content_for_each_command(
 
 
 def test_repeated_preview_rehashes_same_size_carrier_after_stat_identity_change(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path, bids_service
 ) -> None:
     root = tmp_path / "bids"
     _eeg_path, events_path = _write_bids_run(root)
-    stub_system_ram(monkeypatch)
-    service, command = _preview_bids(root)
-    interpretation = service.interpretation
-    first_candidate = interpretation.state.resolve_candidate(None)
-    first_row = next(
-        row
-        for row in first_candidate.content_identity["files"]
-        if row["path"] == str(events_path)
-    )
+    command, first = _preview_bids(bids_service, root)
     original_bytes = events_path.read_bytes()
     changed_bytes = original_bytes.replace(b"left", b"foot")
     assert len(changed_bytes) == len(original_bytes)
     events_path.write_bytes(changed_bytes)
 
-    fingerprinted: list[Path] = []
-    from XBrainLab.backend.load_data import (
-        content_identity as data_interpretation_content_identity,
-    )
-
-    original_fingerprint = data_interpretation_content_identity._stable_stream_sha256
-
-    def _observed_fingerprint(path: Path) -> tuple[int, str]:
-        fingerprinted.append(path)
-        return original_fingerprint(path)
-
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "_stable_stream_sha256",
-        _observed_fingerprint,
-    )
-
-    repeated = service.execute(command)
-
+    repeated = bids_service.execute(command)
     assert repeated.ok
     assert repeated.diagnostics["resource_preflight"]["admission_cache_reused"] is False
-    second_candidate = interpretation.state.resolve_candidate(None)
-    second_row = next(
-        row
-        for row in second_candidate.content_identity["files"]
-        if row["path"] == str(events_path)
-    )
-    assert events_path in fingerprinted
-    assert second_row["sha256"] != first_row["sha256"]
+    assert changed_bytes != original_bytes
+    for result, expected in ((first, original_bytes), (repeated, changed_bytes)):
+        identity = result.diagnostics["candidate"]["content_identity"]
+        [row] = [
+            entry for entry in identity["files"] if entry["path"] == str(events_path)
+        ]
+        assert row["sha256"] == hashlib.sha256(expected).hexdigest()
 
 
 def _assert_sidecar_rejected_before_parse(root: Path, sidecar: Path):
-    result = ApplicationService().execute(
-        ReviewInterpretationCommand(
-            source_path=str(root),
-            source_hint="bids",
-        ),
-    )
+    result = _review_bids(root)
 
     assert result.failed is True
     diagnostics = result.diagnostics["bids_events_json"]
@@ -605,11 +560,7 @@ def test_oversized_events_json_fails_before_parse_or_state_mutation(
         + (b"x" * bids_resources.BIDS_EVENTS_JSON_READ_BUDGET_BYTES)
         + b'"}',
     )
-    monkeypatch.setattr(
-        service_module,
-        "check_import_resource_preflight",
-        _safe_preflight,
-    )
+    stub_system_ram(monkeypatch)
 
     diagnostics = _assert_sidecar_rejected_before_parse(root, sidecar)
     assert diagnostics["code"] == "events_json_sidecar_too_large"
@@ -627,14 +578,16 @@ def test_events_json_growth_after_admission_fails_closed_before_parse(
     _write_left_level(sidecar)
     admitted_bytes = sidecar.stat().st_size
 
+    real_preflight = resources.check_import_resource_preflight
+
     def _admit_then_grow(paths: list[str]) -> ResourcePreflightResult:
-        preflight = _safe_preflight(paths)
+        preflight = real_preflight(paths)
         with sidecar.open("ab") as handle:
             handle.write(b" ")
         return preflight
 
     monkeypatch.setattr(
-        service_module,
+        resources,
         "check_import_resource_preflight",
         _admit_then_grow,
     )
@@ -661,17 +614,30 @@ def test_events_json_is_accounted_as_scan_metadata_by_ram_preflight(
     assert details["resource_kind"] == "scan_metadata"
 
 
+@pytest.mark.parametrize("lookup", ["direct", "cached-levels"])
 def test_admitted_events_json_disappearance_does_not_fall_back_silently(
-    tmp_path: Path,
-) -> None:
-    sidecar = tmp_path / "task-mi_events.json"
+    tmp_path, lookup
+):
+    from XBrainLab.backend.load_data.bids_label_fields import bids_event_level_labels
+
+    carrier = tmp_path / "task-mi_events.tsv"
+    sidecar = carrier.with_suffix(".json")
     _write_left_level(sidecar)
     admitted_bytes = sidecar.stat().st_size
     reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
+    if lookup == "cached-levels":
+        carrier.write_text(
+            "onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8"
+        )
+        assert bids_event_level_labels(
+            carrier, "trial_type", sidecar_reader=reader
+        ) == {"left": "Left hand"}
     sidecar.unlink()
-
     with pytest.raises(PreconditionError) as raised:
-        reader.read_object(sidecar)
+        if lookup == "cached-levels":
+            bids_event_level_labels(carrier, "trial_type", sidecar_reader=reader)
+        else:
+            reader.read_object(sidecar)
 
     diagnostics = raised.value.diagnostics["bids_events_json"]
     assert diagnostics["code"] == "events_json_sidecar_changed_after_admission"
@@ -680,32 +646,7 @@ def test_admitted_events_json_disappearance_does_not_fall_back_silently(
     assert diagnostics["json_parsing_started"] is False
 
 
-def test_standalone_level_lookup_rejects_disappeared_admitted_json(
-    tmp_path: Path,
-) -> None:
-    from XBrainLab.backend.load_data.label_carriers import (
-        _bids_event_level_labels,
-    )
-
-    carrier = tmp_path / "task-mi_events.tsv"
-    carrier.write_text("onset\tduration\ttrial_type\n0\t1\tleft\n", encoding="utf-8")
-    sidecar = carrier.with_suffix(".json")
-    _write_left_level(sidecar)
-    reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
-    assert _bids_event_level_labels(carrier, "trial_type", sidecar_reader=reader) == {
-        "left": "Left hand"
-    }
-    sidecar.unlink()
-
-    with pytest.raises(PreconditionError) as raised:
-        _bids_event_level_labels(carrier, "trial_type", sidecar_reader=reader)
-
-    diagnostics = raised.value.diagnostics["bids_events_json"]
-    assert diagnostics["code"] == "events_json_sidecar_changed_after_admission"
-    assert diagnostics["json_parsing_started"] is False
-
-
-@pytest.mark.parametrize("mutation", ["atomic", "in_place"])
+@pytest.mark.parametrize("mutation", ["atomic", "in_place", "rewrite"])
 def test_reader_rejects_same_size_replacement_after_admission(
     tmp_path: Path,
     mutation: str,
@@ -719,6 +660,8 @@ def test_reader_rejects_same_size_replacement_after_admission(
         replacement.write_bytes(b'{"b":2}')
         assert replacement.stat().st_size == sidecar.stat().st_size
         replacement.replace(sidecar)
+    elif mutation == "rewrite":
+        sidecar.write_bytes(b'{"b":2}')
     else:
         with sidecar.open("r+b") as handle:
             handle.write(b'{"b":2}')
@@ -735,6 +678,7 @@ def test_reader_rejects_same_size_replacement_after_admission(
 
     diagnostics = raised.value.diagnostics["bids_events_json"]
     assert diagnostics["code"] == "events_json_sidecar_changed_after_admission"
+    assert diagnostics["changed_identity_fields"] == ["content_sha256"]
     assert diagnostics["admitted_bytes"] == len(b'{"a":1}')
     assert diagnostics["observed_bytes"] == len(b'{"b":2}')
     assert diagnostics["bytes_read"] == 0
@@ -757,23 +701,6 @@ def test_reader_allows_same_content_when_path_and_handle_metadata_differ(
     assert reader.read_object(sidecar) == {"a": 1}
 
 
-def test_reader_content_hash_rejects_same_size_change_after_admission(
-    tmp_path: Path,
-) -> None:
-    sidecar = tmp_path / "task-mi_events.json"
-    sidecar.write_bytes(b'{"a":1}')
-    reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
-    sidecar.write_bytes(b'{"b":2}')
-
-    with pytest.raises(PreconditionError) as raised:
-        reader.read_object(sidecar)
-
-    diagnostics = raised.value.diagnostics["bids_events_json"]
-    assert diagnostics["code"] == "events_json_sidecar_changed_after_admission"
-    assert diagnostics["changed_identity_fields"] == ["content_sha256"]
-    assert diagnostics["json_parsing_started"] is False
-
-
 def test_reader_reads_unchanged_admitted_object_once_within_shared_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -781,17 +708,10 @@ def test_reader_reads_unchanged_admitted_object_once_within_shared_budget(
     sidecar = tmp_path / "task-mi_events.json"
     encoded = b'{"trial_type":{"Description":"Movement class"}}'
     sidecar.write_bytes(encoded)
-    reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)])
-    real_open = Path.open
-    opens = 0
-
-    def _counted_open(path: Path, *args, **kwargs):
-        nonlocal opens
-        if path.resolve() == sidecar.resolve():
-            opens += 1
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", _counted_open)
+    opened = _track_opens(monkeypatch, {sidecar.resolve()})
+    reader = bids_resources.BidsEventsJsonReader.from_paths([str(sidecar)] * 2)
+    assert opened == {sidecar.resolve(): 1}
+    opened.clear()
 
     expected = {"trial_type": {"Description": "Movement class"}}
     assert reader.read_object(sidecar, field="value") == {}
@@ -810,19 +730,52 @@ def test_reader_reads_unchanged_admitted_object_once_within_shared_budget(
     assert second is not first
     assert third is not second
     assert second["trial_type"] is not third["trial_type"]
-    assert opens == 2
-    assert reader.diagnostics() == {
-        "read_limit_bytes": bids_resources.BIDS_EVENTS_JSON_READ_BUDGET_BYTES,
-        "bytes_read": len(encoded),
-        "admitted_path_count": 1,
-        "cached_path_count": 1,
-    }
-    assert next_command.diagnostics() == {
-        "read_limit_bytes": bids_resources.BIDS_EVENTS_JSON_READ_BUDGET_BYTES,
-        "bytes_read": len(encoded),
-        "admitted_path_count": 1,
-        "cached_path_count": 1,
-    }
+    assert opened == {sidecar.resolve(): 2}
+    assert (
+        reader.diagnostics()
+        == next_command.diagnostics()
+        == {
+            "read_limit_bytes": bids_resources.BIDS_EVENTS_JSON_READ_BUDGET_BYTES,
+            "bytes_read": len(encoded),
+            "admitted_path_count": 1,
+            "cached_path_count": 1,
+        }
+    )
+
+
+@pytest.mark.parametrize("use_preflight", [False, True])
+@pytest.mark.parametrize(
+    "sizes,code",
+    [
+        ((600_000,) * 3, "events_json_read_budget_exceeded"),
+        ((2, 1_048_577), "events_json_sidecar_too_large"),
+    ],
+)
+def test_reader_rejects_over_budget_scope_before_opening_any_sidecar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_preflight: bool,
+    sizes: tuple[int, ...],
+    code: str,
+) -> None:
+    paths = [tmp_path / f"task-{i}_events.json" for i in range(len(sizes))]
+    for path, size in zip(paths, sizes, strict=True):
+        path.write_bytes(b"{}".ljust(size))
+    names = list(map(str, paths))
+    opened = _track_opens(monkeypatch, {path.resolve() for path in paths})
+    reader = bids_resources.BidsEventsJsonReader
+    with pytest.raises(PreconditionError) as raised:
+        if use_preflight:
+            reader.from_resource_preflight(
+                names, resources.check_import_resource_preflight(names)
+            )
+        else:
+            reader.from_paths(names)
+    diagnostics = raised.value.diagnostics["bids_events_json"]
+    assert diagnostics["code"] == code
+    assert diagnostics["admitted_total_bytes"] == sum(sizes)
+    assert diagnostics["json_parsing_started"] is False
+    assert not opened
 
 
 def test_reader_budget_and_dataset_root_inheritance_remain_bounded(
@@ -836,17 +789,11 @@ def test_reader_budget_and_dataset_root_inheritance_remain_bounded(
     events_path.write_text("onset\tduration\n0\t1\n", encoding="utf-8")
     root_sidecar = root / "task-mi_events.json"
     root_sidecar.write_bytes(
-        b" " * (bids_resources.BIDS_EVENTS_JSON_READ_BUDGET_BYTES + 1)
+        b"{}".ljust(bids_resources.BIDS_EVENTS_JSON_READ_BUDGET_BYTES)
     )
 
     candidates = bids_resources.bids_events_json_candidates(events_path)
-
-    assert root_sidecar in candidates
-    assert all(
-        candidate == root or root in candidate.parents for candidate in candidates
-    )
-    with pytest.raises(PreconditionError) as raised:
-        bids_resources.BidsEventsJsonReader.from_paths([str(root_sidecar)])
-    diagnostics = raised.value.diagnostics["bids_events_json"]
-    assert diagnostics["code"] == "events_json_sidecar_too_large"
-    assert diagnostics["read_limit_bytes"] == 1_048_576
+    assert candidates == [root_sidecar]
+    reader = bids_resources.BidsEventsJsonReader.from_paths(map(str, candidates))
+    assert reader.read_object(root_sidecar) == {}
+    assert reader.diagnostics()["bytes_read"] == 1_048_576

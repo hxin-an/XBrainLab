@@ -8,8 +8,24 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 from XBrainLab.platform_paths import CONFIG_DIR_ENV, MODEL_CACHE_DIR_ENV
+
+if TYPE_CHECKING:
+    from PyQt6.QtWidgets import QApplication
+
+
+def capture_application(argv: list[str] | None = None) -> QApplication:
+    """Create Qt after preference isolation, or reuse the caller's event loop."""
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        return QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
+    if not isinstance(app, QApplication):
+        raise RuntimeError("Desktop capture requires a QApplication.")
+    return app
 
 
 def configure_offscreen_fonts() -> None:

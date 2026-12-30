@@ -11,20 +11,16 @@ import pytest
 import scripts.dev.handoff_evidence_recorder as recorder
 import scripts.dev.update_quality_dashboard as dashboard
 from scripts.dev.run_handoff_validation_manifest import run_handoff_manifest
-from tests.unit.scripts.handoff_checkout import git_output, init_checkout
+from tests.unit.scripts.handoff_checkout import git_output
 
 
 @pytest.fixture
-def source(tmp_path, monkeypatch, isolated_handoff_git_environment):
-    init_checkout(tmp_path)
-    (tmp_path / ".gitignore").write_text("build/\n", encoding="utf-8")
-    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
-    git_output(tmp_path, "add", ".")
-    git_output(tmp_path, "commit", "-qm", "initial")
-    git_output(tmp_path, "branch", "base")
-    git_output(tmp_path, "branch", "--set-upstream-to", "base")
-    monkeypatch.setattr(dashboard, "ROOT", tmp_path)
-    return tmp_path
+def source(handoff_checkout, monkeypatch):
+    repo, _, _ = handoff_checkout
+    git_output(repo, "branch", "base")
+    git_output(repo, "branch", "--set-upstream-to", "base")
+    monkeypatch.setattr(dashboard, "ROOT", repo)
+    return repo
 
 
 @pytest.fixture
@@ -109,6 +105,7 @@ def test_summary_uses_recorded_gates_and_does_not_certify_its_own_run(dossier):
 @pytest.mark.parametrize(
     "field,value",
     [
+        ("schema_version", float(dashboard.SCHEMA_VERSION)),
         ("source_identity", {"source_digest": "f" * 64}),
         ("checkout", {"branch": "other"}),
         ("evidence_root_policy", {"relative_path": "other"}),
@@ -290,14 +287,16 @@ def test_final_recorder_preserves_history_and_only_publishes_a_passing_run(
 
     monkeypatch.setattr(recorder, "_run_bounded_command", run_final)
     args = {
-        "repo_root": source,
-        "evidence_root": dossier,
+        "inputs": recorder.HandoffInputs(
+            repo_root=source,
+            evidence_root=dossier,
+            expected_branch="candidate",
+            release_profile="handoff",
+        ),
         "check_id": dashboard.handoff_profile_check_ids("handoff")[-1],
         "manifest_source_identity": dashboard.collect_source_identity(
             source, refresh=True
         ),
-        "expected_branch": "candidate",
-        "release_profile": "handoff",
     }
     if outcome == "interrupted":
         with pytest.raises(OSError, match="interrupted"):

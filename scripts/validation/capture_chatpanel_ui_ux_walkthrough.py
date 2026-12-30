@@ -13,9 +13,10 @@ import inspect
 import os
 import sys
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from io import BytesIO
 from itertools import pairwise
 from pathlib import Path
@@ -34,6 +35,7 @@ from scripts.validation.active_checkout import assert_active_checkout_import
 assert_active_checkout_import(ROOT)
 
 from PIL import Image
+from PyQt6 import sip
 from PyQt6.QtCore import (
     QEvent,
     QEventLoop,
@@ -56,17 +58,23 @@ from PyQt6.QtWidgets import (
 )
 
 import XBrainLab
+from scripts.dev.evidence_io import same_json
 from scripts.validation.capture_artifacts import (
     capture_parser,
+    capture_widget_scope,
     collect_source_identity,
     inspect_screenshot_artifact,
-    qt_physical_dimension,
+    qt_control_text,
     qt_reference_image,
     qt_widget_bounds,
     validate_source_identity,
     write_capture_manifest,
 )
-from scripts.validation.capture_config import isolated_capture_config
+from scripts.validation.capture_config import (
+    capture_application,
+    isolated_capture_config,
+)
+from scripts.validation.capture_manifest import manifest_mapping
 from scripts.validation.chatpanel_capture_contract import (
     ASSISTANT_SETTINGS_SCREEN_FILES,
     DPI_CONTENT_SCREENSHOTS,
@@ -75,21 +83,25 @@ from scripts.validation.chatpanel_capture_contract import (
     FIRST_PAINT_SCREEN_FILES,
     METRIC_TAB_SCREEN_FILES,
     RESPONSE_SCREEN,
+    content_matches_pixels,
     first_paint_contract_failures,
     first_paint_dock_checks,
     first_paint_panel_checks,
     frame_geometry_checks,
-    image_content_evidence,
     machine_checks_passed,
+    matches_pixel_size,
+    matches_scale,
     panel_layout_checks,
     render_content_passed,
     screen_observation_failures,
+    widget_content,
     widget_geometry,
 )
 from scripts.validation.human_like_walkthrough import evidence as human_evidence
 from scripts.validation.human_like_walkthrough.driver import (
     WalkthroughAssistantController,
 )
+from scripts.validation.ui_navigation import observe_window_close
 from XBrainLab.backend.study import Study
 from XBrainLab.llm.agent.assistant_activity import (
     AssistantTurnActivity,
@@ -680,7 +692,7 @@ SCENARIOS = (
 )
 
 
-_REQUIRED_KINDS = {spec.filename: spec.required_kinds for spec in SCENARIOS}
+_SCENARIOS_BY_FILE = {spec.filename: spec for spec in SCENARIOS}
 
 
 def runtime_import_provenance() -> dict[str, Any]:
@@ -722,14 +734,6 @@ def _settle_layout(app: QApplication, widget: QWidget) -> None:
         app.processEvents()
 
 
-def _layout_bubbles(panel: ChatPanel) -> list[MessageBubble]:
-    return [
-        bubble
-        for bubble in panel.transcript_view.message_bubbles()
-        if bubble.isVisible()
-    ]
-
-
 def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]:
     records: list[dict[str, Any]] = []
     viewport = panel.transcript_view.viewport()
@@ -738,7 +742,6 @@ def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]
         if not button.isVisibleTo(panel):
             continue
         name = button.objectName() or f"{type(button).__name__}_{index}"
-        origin = button.mapTo(panel, QPoint(0, 0))
         inside_scroll_content = panel.transcript_view.isAncestorOf(button)
         if inside_scroll_content:
             inside = viewport is not None and (
@@ -748,15 +751,14 @@ def _button_evidence(panel: ChatPanel) -> tuple[list[dict[str, Any]], list[str]]
             )
         else:
             inside = human_evidence._widget_inside(panel, button)
-        text = " ".join(str(button.text() or "").split())
         text_measurement = human_evidence.button_visible_text_measurement(button)
         records.append(
             {
                 "name": name,
-                "text": text,
+                "text": qt_control_text(button),
                 "text_rendered": bool(text_measurement["text_rendered"]),
                 "enabled": button.isEnabled(),
-                "bounds": [origin.x(), origin.y(), button.width(), button.height()],
+                "bounds": qt_widget_bounds(button, panel),
                 "inside_panel": inside,
                 "inside_scroll_content": inside_scroll_content,
                 "text_fits": bool(text_measurement["fits"]),
@@ -817,15 +819,9 @@ def _surface_checks(
     }
 
 
-def _screen_evidence(
-    panel: ChatPanel, spec: ScenarioSpec, bubbles: list[MessageBubble]
-) -> dict[str, Any]:
-    horizontal = panel.transcript_view.horizontalScrollBar()
-    viewport = panel.transcript_view.viewport()
-    vertical = panel.transcript_view.verticalScrollBar()
-    if horizontal is None or viewport is None or vertical is None:
-        raise RuntimeError("ChatPanel scroll-area geometry is unavailable.")
-    buttons, outside_buttons = _button_evidence(panel)
+def _transcript(
+    bubbles: list[MessageBubble], viewport: QWidget
+) -> tuple[dict[str, Any], bool]:
     message_kinds: list[str] = []
     state_labels: dict[str, str] = {}
     bubble_bounds: list[dict[str, Any]] = []
@@ -858,6 +854,29 @@ def _screen_evidence(
             }
         )
 
+    return {
+        "message_kinds": message_kinds,
+        "state_labels": state_labels,
+        "visible_messages": [
+            {"sender": "user" if bubble.is_user else "assistant", "text": text}
+            for bubble in bubbles
+            if (text := bubble.get_text().strip())
+        ],
+        "bubble_bounds": bubble_bounds,
+        "message_horizontal_scroll_maxima": code_scroll_maxima,
+    }, any(prose_scroll_maxima)
+
+
+def _screen_evidence(
+    panel: ChatPanel, spec: ScenarioSpec, bubbles: list[MessageBubble]
+) -> dict[str, Any]:
+    horizontal = panel.transcript_view.horizontalScrollBar()
+    viewport = panel.transcript_view.viewport()
+    vertical = panel.transcript_view.verticalScrollBar()
+    if horizontal is None or viewport is None or vertical is None:
+        raise RuntimeError("ChatPanel scroll-area geometry is unavailable.")
+    buttons, outside_buttons = _button_evidence(panel)
+    transcript, prose_scrolls = _transcript(bubbles, viewport)
     visible_actions = [
         " ".join(str(button.property("assistantFullLabel") or button.text()).split())
         for button in (panel.retry_runtime_btn, panel.setup_btn)
@@ -902,14 +921,7 @@ def _screen_evidence(
         "viewport_width": viewport.width(),
         "horizontal_scroll_max": horizontal.maximum(),
         "vertical_scroll_max": vertical.maximum(),
-        "message_kinds": message_kinds,
-        "state_labels": state_labels,
-        "visible_messages": [
-            {"sender": message.sender, "text": message.text}
-            for message in human_evidence.collect_visible_messages(panel)
-        ],
-        "bubble_bounds": bubble_bounds,
-        "message_horizontal_scroll_maxima": code_scroll_maxima,
+        **transcript,
         "visible_buttons": buttons,
         "visible_actions": visible_actions,
         "send_text": panel.send_btn.text(),
@@ -924,16 +936,9 @@ def _screen_evidence(
         "outside_buttons": outside_buttons,
         "panel_relative_geometry": _panel_relative_geometry(panel),
     }
+    # These Qt observations are only available while the panel is on screen.
     evidence["checks"] = {
-        "prose_has_no_horizontal_scroll": not any(prose_scroll_maxima),
-        "code_block_scrolls_inside_message": (
-            spec.name != "narrow_message_content_boundaries"
-            or any(value > 0 for value in code_scroll_maxima)
-        ),
-        "expected_message_kinds_present": message_kinds == list(spec.required_kinds),
-        "expected_actions_present": visible_actions
-        == list(spec.expected_action_labels),
-        "expected_send_state_present": evidence["send_text"] == spec.expected_send_text,
+        "prose_has_no_horizontal_scroll": not prose_scrolls,
         "send_accessible_name_present": panel.send_btn.accessibleName()
         in {
             "Send request",
@@ -947,6 +952,35 @@ def _screen_evidence(
             is not Qt.ToolButtonStyle.ToolButtonIconOnly
             or not panel.send_btn.icon().isNull()
         ),
+        **_surface_checks(
+            "runtime",
+            panel.runtime_state_widget.isVisibleTo(panel),
+            panel.runtime_state_title.text(),
+            spec.expected_runtime_title,
+        ),
+        "legacy_muted_status_hidden": panel.workflow_run_status_label.isHidden(),
+        **_scenario_checks(spec, evidence),
+    }
+    return evidence
+
+
+def _scenario_checks(spec: ScenarioSpec, evidence: dict[str, Any]) -> dict[str, bool]:
+    """Recheck saved controls against the scenario selected by filename."""
+    activity = evidence["activity"]
+    confirmation = evidence["confirmation"]
+    return {
+        "code_block_scrolls_inside_message": (
+            spec.name != "narrow_message_content_boundaries"
+            or any(
+                type(value) is int and value > 0
+                for value in evidence["message_horizontal_scroll_maxima"]
+            )
+        ),
+        "expected_message_kinds_present": evidence["message_kinds"]
+        == list(spec.required_kinds),
+        "expected_actions_present": evidence["visible_actions"]
+        == list(spec.expected_action_labels),
+        "expected_send_state_present": evidence["send_text"] == spec.expected_send_text,
         "expected_send_enabled_present": (
             evidence["send_enabled"] is spec.expected_send_enabled
         ),
@@ -960,12 +994,6 @@ def _screen_evidence(
         "expected_composer_height_present": (
             not spec.minimum_composer_height
             or evidence["composer_height"] >= spec.minimum_composer_height
-        ),
-        **_surface_checks(
-            "runtime",
-            panel.runtime_state_widget.isVisibleTo(panel),
-            panel.runtime_state_title.text(),
-            spec.expected_runtime_title,
         ),
         **_surface_checks(
             "activity",
@@ -984,15 +1012,14 @@ def _screen_evidence(
             or activity["cancelability"] == spec.expected_cancelability.value
         ),
         "expected_confirmation_values_present": all(
-            value in confirmation_values for value in spec.expected_confirmation_values
+            value in confirmation["values"]
+            for value in spec.expected_confirmation_values
         ),
         "expected_confirmation_actions_present": (
             not spec.expected_confirmation_actions
-            or confirmation["actions"] == spec.expected_confirmation_actions
+            or same_json(confirmation["actions"], spec.expected_confirmation_actions)
         ),
-        "legacy_muted_status_hidden": panel.workflow_run_status_label.isHidden(),
     }
-    return evidence
 
 
 def _finish_screen(
@@ -1012,7 +1039,6 @@ def _capture_widget(
     output_path: Path,
     *,
     required_content_widgets: Mapping[str, QWidget] | None = None,
-    text_content_regions: Collection[str] = (),
     first_paint: bool = False,
 ) -> dict[str, Any]:
     """Grab immediately after first paint, otherwise require two ready frames."""
@@ -1039,19 +1065,13 @@ def _capture_widget(
             # A provisional frame only establishes readiness. Keep the last
             # attempt on failure so that the diagnostic still has an image.
             if not (first_paint or previous_ready or attempt == 10):
-                previous_ready = image_content_evidence(
-                    image,
-                    required_regions=regions,
-                    text_region_names=text_content_regions,
-                )["passed"]
+                previous_ready = widget_content(image, regions)["passed"]
                 continue
             image.save(output_path, format="PNG")
             pixel_size = list(image.size)
         png = output_path.read_bytes()
         with Image.open(BytesIO(png)) as saved:
-            content = image_content_evidence(
-                saved, required_regions=regions, text_region_names=text_content_regions
-            )
+            content = widget_content(saved, regions)
         if first_paint or (previous_ready and content["passed"]):
             dpr = float(pixmap.devicePixelRatio())
             return {
@@ -1186,24 +1206,20 @@ def _capture_standalone_first_paint(
     output_dir: Path,
 ) -> dict[str, Any]:
     """Capture the initial 320px standalone panel before any settle helper."""
-    panel = ChatPanel()
-    panel.resize(320, 520)
-    evidence = _observe_first_paint(
-        app,
-        panel,
-        panel,
-        output_dir / FIRST_PAINT_SCREEN_FILES[0],
-        surface="standalone",
-        show=panel.show,
-        required_content_widgets={
-            "runtime_state": panel.runtime_state_widget,
-            "composer": panel.input_widget,
-        },
-    )
-    panel.close()
-    panel.deleteLater()
-    app.processEvents()
-    return evidence
+    with capture_widget_scope(app, ChatPanel()) as panel:
+        panel.resize(320, 520)
+        return _observe_first_paint(
+            app,
+            panel,
+            panel,
+            output_dir / FIRST_PAINT_SCREEN_FILES[0],
+            surface="standalone",
+            show=panel.show,
+            required_content_widgets={
+                "runtime_state": panel.runtime_state_widget,
+                "composer": panel.input_widget,
+            },
+        )
 
 
 def _capture_metric_tab_transition(
@@ -1211,39 +1227,37 @@ def _capture_metric_tab_transition(
     output_dir: Path,
 ) -> dict[str, Any]:
     """Capture the product empty state and the first observable epoch update."""
-    tab = MetricTab("Accuracy")
-    tab.setStyleSheet(Stylesheets.MAIN_WINDOW)
-    tab.resize(520, 300)
-    tab.show()
-    _settle_layout(app, tab)
+    with capture_widget_scope(app, MetricTab("Accuracy")) as tab:
+        tab.setStyleSheet(Stylesheets.MAIN_WINDOW)
+        tab.resize(520, 300)
+        tab.show()
+        _settle_layout(app, tab)
 
-    def capture_metric(index: int, name: str, widget: QWidget) -> dict[str, Any]:
-        evidence = human_evidence.training_metric_tab_evidence(tab)
-        filename = METRIC_TAB_SCREEN_FILES[index]
-        evidence.update(
-            _capture_widget(
-                tab,
-                output_dir / filename,
-                required_content_widgets={name: widget},
-                text_content_regions=("empty_state",) if name == "empty_state" else (),
+        def capture_metric(index: int, name: str, widget: QWidget) -> dict[str, Any]:
+            evidence = human_evidence.training_metric_tab_evidence(tab)
+            filename = METRIC_TAB_SCREEN_FILES[index]
+            evidence.update(
+                _capture_widget(
+                    tab,
+                    output_dir / filename,
+                    required_content_widgets={name: widget},
+                )
             )
-        )
-        evidence["file"] = filename
-        return evidence
+            evidence["file"] = filename
+            return evidence
 
-    before = capture_metric(0, "empty_state", tab.empty_state_label)
-    tab.set_series([1], [72.0], [68.0])
-    _settle_layout(app, tab)
-    if tab.canvas is None:
-        raise RuntimeError("MetricTab released its canvas before first-data capture.")
-    after = capture_metric(1, "metric_canvas", tab.canvas)
-    transition: dict[str, Any] = {"pre_first_epoch": before, "first_data": after}
-    checks = _metric_tab_checks(transition)
-    passed = all(checks.values())
-    transition.update(checks=checks, passed=passed, transition_observed=passed)
-    tab.close()
-    tab.deleteLater()
-    app.processEvents()
+        before = capture_metric(0, "empty_state", tab.empty_state_label)
+        tab.set_series([1], [72.0], [68.0])
+        _settle_layout(app, tab)
+        if tab.canvas is None:
+            raise RuntimeError(
+                "MetricTab released its canvas before first-data capture."
+            )
+        after = capture_metric(1, "metric_canvas", tab.canvas)
+        transition: dict[str, Any] = {"pre_first_epoch": before, "first_data": after}
+        checks = _metric_tab_checks(transition)
+        passed = all(checks.values())
+        transition.update(checks=checks, passed=passed, transition_observed=passed)
     return transition
 
 
@@ -1309,7 +1323,7 @@ def _main_window_screen_record(
     name = f"main_window_dock_420_{state}"
     filename = name.replace("_", "-") + ".png"
     _settle_layout(app, window)
-    bubbles = _layout_bubbles(panel)
+    bubbles = human_evidence.visible_message_bubbles(panel)
     summary_label = window.findChild(QLabel, "DataSummaryEmpty")
     checks = {
         "real_main_window_visible": window.isVisible(),
@@ -1352,11 +1366,6 @@ def _main_window_screen_record(
         window,
         output_dir / filename,
         required_content_widgets=required_content_widgets,
-        text_content_regions=(
-            ("assistant_activity",)
-            if "assistant_activity" in required_content_widgets
-            else ()
-        ),
     )
     return _finish_screen(evidence, capture)
 
@@ -1560,34 +1569,13 @@ def _publish_activity(
     )
 
 
-def _capture_main_window_dock_walkthrough(
+def _dock_first_paint(
     app: QApplication,
     output_dir: Path,
-) -> tuple[
-    dict[str, Any],
-    list[dict[str, Any]],
-    dict[str, Any],
-    dict[str, Any],
-]:
-    """Drive real dock actions and typed busy states in the composed product shell."""
-    window = cast(MainWindow, MainWindow(Study()))
-    window.setWindowState(Qt.WindowState.WindowNoState)
-    # The product shrinks the dock to its supported 320px floor when the
-    # workflow surface needs the remaining width. This establishes the real
-    # narrow first-paint contract without pinning the ChatPanel itself.
-    window.resize(
-        MainWindow.ASSISTANT_DOCK_CENTRAL_MINIMUM_WIDTH
-        + MainWindow.ASSISTANT_DOCK_MINIMUM_WIDTH,
-        760,
-    )
-    window.show()
-    _settle_layout(app, window)
-    window.init_agent()
-    manager = window.agent_manager
-    if manager is None or manager.chat_dock is None or manager.chat_panel is None:
-        raise RuntimeError("MainWindow did not create the real assistant dock.")
-    dock = cast(QDockWidget, manager.chat_dock)
-    panel = cast(ChatPanel, manager.chat_panel)
+    window: MainWindow,
+    dock: QDockWidget,
+    panel: ChatPanel,
+) -> dict[str, Any]:
     first_paint = _observe_first_paint(
         app,
         panel,
@@ -1642,17 +1630,16 @@ def _capture_main_window_dock_walkthrough(
     first_paint_checks = cast(dict[str, bool], first_paint["checks"])
     first_paint_checks.update(first_paint_dock_checks(first_paint))
     first_paint["passed"] = all(first_paint_checks.values())
-    panel.set_runtime_state("ready")
-    # Return to the normal product shell. MainWindow owns the 420px standard
-    # dock width and the child panel remains responsive to that live geometry.
-    window.resize(1180, 760)
-    _settle_layout(app, window)
-    _restore_standard_dock_width(app, window, dock, panel)
-    window._materialize_panel(1)
-    if not window.switch_page(1):
-        raise RuntimeError("Could not activate the prepared preprocessing panel.")
-    _settle_layout(app, window)
+    return first_paint
 
+
+def _capture_navigation(
+    app: QApplication,
+    window: MainWindow,
+    manager: Any,
+    record: Callable[[str], dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Keep restored history separate from the live turn that changes panels."""
     source_history = ChatController()
     source_history.add_user_message("Show me where to review EEG data.")
     source_history.add_agent_message(
@@ -1668,21 +1655,6 @@ def _capture_main_window_dock_walkthrough(
         and restored_records
         and all(not hasattr(record, "actions") for record in restored_records)
     )
-
-    def record(state: str) -> dict[str, Any]:
-        return _main_window_screen_record(
-            app, output_dir, window, dock, panel, state=state
-        )
-
-    def button_state() -> dict[str, Any]:
-        _settle_layout(app, window)
-        return {
-            "button_text": panel.send_btn.text(),
-            "button_enabled": panel.send_btn.isEnabled(),
-            "cancelability": panel.turn_activity_widget.property(
-                "assistantCancelability"
-            ),
-        }
 
     live_correlation = _admit_turn(manager, 700, "live response")
     manager._handle_response_presentation(
@@ -1714,6 +1686,93 @@ def _capture_main_window_dock_walkthrough(
         AssistantTurnTerminal(correlation=live_correlation, outcome="completed")
     )
     screens = [response_screen, record("navigation")]
+    return {
+        "history_source": "live_correlated_response",
+        "restored_copy_only": restored_copy_only,
+        "response_render_content": response_screen["render_content"],
+        "navigation_opened": navigation_opened,
+        "before_panel_index": before_index,
+        "after_panel_index": after_index,
+        "before_panel_widget_type": before_widget_type,
+        "after_panel_widget_type": after_widget_type,
+        "before_panel_materialized": before_loaded,
+        "after_panel_materialized": after_loaded,
+    }, screens
+
+
+def _capture_main_window_dock_walkthrough(
+    app: QApplication,
+    output_dir: Path,
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    dict[str, Any],
+    dict[str, Any],
+]:
+    """Drive real dock actions and typed busy states in the composed product shell."""
+    window = cast(MainWindow, MainWindow(Study()))
+    try:
+        return _observe_dock_walkthrough(app, output_dir, window)
+    finally:
+        # The caller may reuse its event loop for the remaining settings frames.
+        shutdown = observe_window_close(app, window)
+        if not shutdown["ok"]:
+            raise RuntimeError(f"Assistant window cleanup failed: {shutdown}")
+        if not sip.isdeleted(window):
+            window.deleteLater()
+            app.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+
+
+def _observe_dock_walkthrough(
+    app: QApplication,
+    output_dir: Path,
+    window: MainWindow,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    window.setWindowState(Qt.WindowState.WindowNoState)
+    # The product shrinks the dock to its supported 320px floor when the
+    # workflow surface needs the remaining width. This establishes the real
+    # narrow first-paint contract without pinning the ChatPanel itself.
+    window.resize(
+        MainWindow.ASSISTANT_DOCK_CENTRAL_MINIMUM_WIDTH
+        + MainWindow.ASSISTANT_DOCK_MINIMUM_WIDTH,
+        760,
+    )
+    window.show()
+    _settle_layout(app, window)
+    window.init_agent()
+    manager = window.agent_manager
+    if manager is None or manager.chat_dock is None or manager.chat_panel is None:
+        raise RuntimeError("MainWindow did not create the real assistant dock.")
+    dock = cast(QDockWidget, manager.chat_dock)
+    panel = cast(ChatPanel, manager.chat_panel)
+    first_paint = _dock_first_paint(app, output_dir, window, dock, panel)
+    panel.set_runtime_state("ready")
+    # Return to the normal product shell. MainWindow owns the 420px standard
+    # dock width and the child panel remains responsive to that live geometry.
+    window.resize(1180, 760)
+    _settle_layout(app, window)
+    _restore_standard_dock_width(app, window, dock, panel)
+    window._materialize_panel(1)
+    if not window.switch_page(1):
+        raise RuntimeError("Could not activate the prepared preprocessing panel.")
+    _settle_layout(app, window)
+
+    def record(state: str) -> dict[str, Any]:
+        return _main_window_screen_record(
+            app, output_dir, window, dock, panel, state=state
+        )
+
+    def button_state() -> dict[str, Any]:
+        _settle_layout(app, window)
+        return {
+            "button_text": panel.send_btn.text(),
+            "button_enabled": panel.send_btn.isEnabled(),
+            "cancelability": panel.turn_activity_widget.property(
+                "assistantCancelability"
+            ),
+        }
+
+    navigation, screens = _capture_navigation(app, window, manager, record)
     stopping = _admit_turn(manager, 701, "stopping")
     _publish_activity(manager, stopping, AssistantTurnActivityPhase.THINKING)
     cancellable_state = button_state()
@@ -1757,18 +1816,7 @@ def _capture_main_window_dock_walkthrough(
         "real_qdockwidget": isinstance(dock, QDockWidget),
         "assistant_usable_width": panel.width(),
         "assistant_viewport_width": assistant_viewport.width(),
-        "response_and_navigation": {
-            "history_source": "live_correlated_response",
-            "restored_copy_only": restored_copy_only,
-            "response_render_content": response_screen["render_content"],
-            "navigation_opened": navigation_opened,
-            "before_panel_index": before_index,
-            "after_panel_index": after_index,
-            "before_panel_widget_type": before_widget_type,
-            "after_panel_widget_type": after_widget_type,
-            "before_panel_materialized": before_loaded,
-            "after_panel_materialized": after_loaded,
-        },
+        "response_and_navigation": navigation,
         "states": {
             "cancellable": cancellable_state,
             "stopping": stopping_state,
@@ -1776,9 +1824,6 @@ def _capture_main_window_dock_walkthrough(
         },
     }
     teardown = _capture_manager_teardown(manager)
-    window.hide()
-    window.deleteLater()
-    app.processEvents()
     return walkthrough, screens, first_paint, teardown
 
 
@@ -1805,6 +1850,99 @@ def assistant_settings_capture_width(available_width: int) -> int:
     )
 
 
+def _settings_checks(
+    dialog: ModelSettingsDialog,
+    expected_width: int,
+    state: str,
+    expected_status: str,
+    expected_action: str,
+) -> dict[str, bool]:
+    advanced = state == "advanced"
+    enabled = state != "disabled"
+    primary_action = "Save Changes" if enabled else "Enable Assistant"
+    exact_fields = (dialog.temperature_spin, dialog.top_p_spin, dialog.max_tokens_spin)
+    body_viewport = dialog.settings_body_scroll.viewport()
+    if body_viewport is None:
+        raise RuntimeError("Assistant Settings scroll viewport is unavailable.")
+    status = dialog.local_status_label
+    footer = (dialog.btn_cancel, dialog.btn_activate)
+    segments = (dialog.response_style_control, dialog.response_length_control)
+    horizontal = dialog.settings_body_scroll.horizontalScrollBar()
+    return {
+        "dialog_title_complete": dialog.windowTitle() == "Assistant Settings",
+        "heading_complete": dialog.heading_label.text() == "Assistant Settings",
+        "model_status_matches": (
+            status.text() == expected_status
+            and dialog.local_action_btn.text() == expected_action
+        ),
+        "responsive_width_preserved": dialog.width() == expected_width,
+        "status_text_fits": status.fontMetrics().horizontalAdvance(status.text())
+        <= status.contentsRect().width() + 2,
+        "raw_download_detail_absent": all(
+            marker not in status.text()
+            for marker in ("ibm-granite/", "estimated", "projected cache")
+        ),
+        "primary_controls_selected": (
+            dialog.response_style_control.selected_key() == "balanced"
+            and dialog.response_length_control.selected_key() == "standard"
+        ),
+        "segment_text_fits": all(
+            button.fontMetrics().horizontalAdvance(button.text()) + 20
+            <= button.contentsRect().width() + 2
+            for control in segments
+            for button in control.findChildren(QAbstractButton)
+            if button.isVisibleTo(dialog)
+        ),
+        "horizontal_scroll_absent": horizontal is not None
+        and horizontal.maximum() == 0,
+        "footer_inside_dialog": all(
+            human_evidence._widget_inside(dialog, button) for button in footer
+        ),
+        "primary_content_inside_viewport": advanced
+        or human_evidence._widget_inside(body_viewport, dialog.heading_label),
+        "model_action_inside_dialog": (
+            advanced or human_evidence._widget_inside(dialog, dialog.local_action_btn)
+        ),
+        "buttons_text_only": all(button.icon().isNull() for button in footer),
+        "local_only_primary_action": (
+            not hasattr(dialog, "local_enable_chk")
+            and dialog.btn_activate.text() == primary_action
+        ),
+        "save_state_matches": (
+            dialog.btn_activate.objectName() == "AssistantPrimaryButton"
+            and dialog.btn_activate.isEnabled() is (expected_status == "Ready")
+        ),
+        "advanced_visibility_matches": (
+            dialog.advanced_content.isVisibleTo(dialog) is advanced
+        ),
+        "runtime_detail_visibility_matches": (
+            dialog.local_runtime_label.isVisibleTo(dialog) is advanced
+            and dialog.check_runtime_btn.isVisibleTo(dialog) is advanced
+        ),
+        "advanced_groups_match": (
+            dialog.runtime_group_label.text() == "Runtime"
+            and dialog.exact_values_group_label.text() == "Exact response values"
+            and dialog.assistant_group_label.text() == "Assistant"
+            and dialog.assistant_state_label.text()
+            == ("Assistant is disabled" if not enabled else "Assistant is enabled")
+            and dialog.disable_assistant_btn.text() == "Disable"
+            and dialog.disable_assistant_btn.isVisibleTo(dialog) is advanced
+        ),
+        "advanced_fields_inside_viewport": not advanced
+        or all(
+            human_evidence._widget_inside(body_viewport, field)
+            for field in exact_fields
+        ),
+        "spinbox_strips_absent": (
+            not advanced
+            or all(
+                field.buttonSymbols() is QAbstractSpinBox.ButtonSymbols.NoButtons
+                for field in exact_fields
+            )
+        ),
+    }
+
+
 def _capture_assistant_settings(
     app: QApplication,
     output_dir: Path,
@@ -1817,185 +1955,101 @@ def _capture_assistant_settings(
     config.local_model_enabled = True
     lifecycle = _AssistantSettingsCaptureLifecycle()
     runtime = _AssistantSettingsCaptureRuntime()
-    dialog = ModelSettingsDialog(
-        config=config,
-        agent_manager=SimpleNamespace(assistant_runtime=runtime),
-        download_lifecycle=lifecycle,
-    )
-    dialog.show()
-    _settle_layout(app, dialog)
-    screen = dialog.screen()
-    if screen is None:
-        raise RuntimeError("Assistant Settings capture screen is unavailable.")
-    expected_width = assistant_settings_capture_width(
-        screen.availableGeometry().width()
-    )
-    dialog.resize(expected_width, dialog.height())
-    _settle_layout(app, dialog)
-    if lifecycle.inspection is None:
-        dialog.check_local_model_status()
+    with capture_widget_scope(
+        app,
+        ModelSettingsDialog(
+            config=config,
+            agent_manager=SimpleNamespace(assistant_runtime=runtime),
+            download_lifecycle=lifecycle,
+        ),
+    ) as dialog:
+        dialog.show()
         _settle_layout(app, dialog)
-    lifecycle.publish_inspection(installed=False)
-
-    screens: list[dict[str, Any]] = []
-    exact_fields = (dialog.temperature_spin, dialog.top_p_spin, dialog.max_tokens_spin)
-
-    def record(state: str, expected_status: str, expected_action: str) -> None:
-        advanced = state == "advanced"
-        enabled = state != "disabled"
-        primary_action = "Save Changes" if enabled else "Enable Assistant"
-        filename = f"assistant-settings-{state}.png"
+        screen = dialog.screen()
+        if screen is None:
+            raise RuntimeError("Assistant Settings capture screen is unavailable.")
+        expected_width = assistant_settings_capture_width(
+            screen.availableGeometry().width()
+        )
+        dialog.resize(expected_width, dialog.height())
         _settle_layout(app, dialog)
-        body_viewport = dialog.settings_body_scroll.viewport()
-        if body_viewport is None:
-            raise RuntimeError("Assistant Settings scroll viewport is unavailable.")
-        status = dialog.local_status_label
-        footer = (dialog.btn_cancel, dialog.btn_activate)
-        segments = (dialog.response_style_control, dialog.response_length_control)
-        horizontal = dialog.settings_body_scroll.horizontalScrollBar()
-        checks = {
-            "dialog_title_complete": dialog.windowTitle() == "Assistant Settings",
-            "heading_complete": dialog.heading_label.text() == "Assistant Settings",
-            "model_status_matches": (
-                status.text() == expected_status
-                and dialog.local_action_btn.text() == expected_action
-            ),
-            "responsive_width_preserved": dialog.width() == expected_width,
-            "status_text_fits": status.fontMetrics().horizontalAdvance(status.text())
-            <= status.contentsRect().width() + 2,
-            "raw_download_detail_absent": all(
-                marker not in status.text()
-                for marker in ("ibm-granite/", "estimated", "projected cache")
-            ),
-            "primary_controls_selected": (
-                dialog.response_style_control.selected_key() == "balanced"
-                and dialog.response_length_control.selected_key() == "standard"
-            ),
-            "segment_text_fits": all(
-                button.fontMetrics().horizontalAdvance(button.text()) + 20
-                <= button.contentsRect().width() + 2
-                for control in segments
-                for button in control.findChildren(QAbstractButton)
-                if button.isVisibleTo(dialog)
-            ),
-            "horizontal_scroll_absent": horizontal is not None
-            and horizontal.maximum() == 0,
-            "footer_inside_dialog": all(
-                human_evidence._widget_inside(dialog, button) for button in footer
-            ),
-            "primary_content_inside_viewport": advanced
-            or human_evidence._widget_inside(body_viewport, dialog.heading_label),
-            "model_action_inside_dialog": (
-                advanced
-                or human_evidence._widget_inside(dialog, dialog.local_action_btn)
-            ),
-            "buttons_text_only": all(button.icon().isNull() for button in footer),
-            "local_only_primary_action": (
-                not hasattr(dialog, "local_enable_chk")
-                and dialog.btn_activate.text() == primary_action
-            ),
-            "save_state_matches": (
-                dialog.btn_activate.objectName() == "AssistantPrimaryButton"
-                and dialog.btn_activate.isEnabled() is (expected_status == "Ready")
-            ),
-            "advanced_visibility_matches": (
-                dialog.advanced_content.isVisibleTo(dialog) is advanced
-            ),
-            "runtime_detail_visibility_matches": (
-                dialog.local_runtime_label.isVisibleTo(dialog) is advanced
-                and dialog.check_runtime_btn.isVisibleTo(dialog) is advanced
-            ),
-            "advanced_groups_match": (
-                dialog.runtime_group_label.text() == "Runtime"
-                and dialog.exact_values_group_label.text() == "Exact response values"
-                and dialog.assistant_group_label.text() == "Assistant"
-                and dialog.assistant_state_label.text()
-                == ("Assistant is disabled" if not enabled else "Assistant is enabled")
-                and dialog.disable_assistant_btn.text() == "Disable"
-                and dialog.disable_assistant_btn.isVisibleTo(dialog) is advanced
-            ),
-            "advanced_fields_inside_viewport": not advanced
-            or all(
-                human_evidence._widget_inside(body_viewport, field)
-                for field in exact_fields
-            ),
-            "spinbox_strips_absent": (
-                not advanced
-                or all(
-                    field.buttonSymbols() is QAbstractSpinBox.ButtonSymbols.NoButtons
-                    for field in exact_fields
+        if lifecycle.inspection is None:
+            dialog.check_local_model_status()
+            _settle_layout(app, dialog)
+        lifecycle.publish_inspection(installed=False)
+
+        screens: list[dict[str, Any]] = []
+
+        def record(state: str, status: str, action: str) -> None:
+            filename = f"assistant-settings-{state}.png"
+            advanced = state == "advanced"
+            _settle_layout(app, dialog)
+            checks = _settings_checks(dialog, expected_width, state, status, action)
+            regions: dict[str, QWidget] = {"footer": dialog.footer_widget}
+            if advanced:
+                regions["advanced_fields"] = dialog.max_tokens_spin
+            else:
+                regions.update(
+                    heading=dialog.heading_label,
+                    model=dialog.local_model_combo,
+                    response_style=dialog.response_style_control,
                 )
-            ),
-        }
-        regions: dict[str, QWidget] = {"footer": dialog.footer_widget}
-        if advanced:
-            regions["advanced_fields"] = dialog.max_tokens_spin
-        else:
-            regions.update(
-                heading=dialog.heading_label,
-                model=dialog.local_model_combo,
-                response_style=dialog.response_style_control,
+            capture = _capture_widget(
+                dialog,
+                output_dir / filename,
+                required_content_widgets=regions,
             )
-        capture = _capture_widget(
-            dialog,
-            output_dir / filename,
-            required_content_widgets=regions,
-            text_content_regions=() if advanced else ("heading",),
-        )
-        evidence = {
-            "file": filename,
-            "state": state,
-            "logical_size": [dialog.width(), dialog.height()],
-            "checks": checks,
-        }
-        screens.append(_finish_screen(evidence, capture, settings=True))
+            evidence = {
+                "file": filename,
+                "state": state,
+                "logical_size": [dialog.width(), dialog.height()],
+                "checks": checks,
+            }
+            screens.append(_finish_screen(evidence, capture, settings=True))
 
-    record("not-installed", "Not installed", "Install Model")
-    dialog.local_action_btn.click()
-    lifecycle.progress.emit(42, "Downloaded 2.13 GB of about 5.08 GB.")
-    record("installing", "Downloaded 2.13 GB of about 5.08 GB.", "Cancel")
-    with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert"):
-        lifecycle.publish_download_failure()
-    record("failed", "Install failed", "Retry")
-    dialog.check_local_model_status()
-    lifecycle.publish_inspection(installed=True)
-    record("ready", "Ready", "Delete")
-    runtime.publish(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.LOADING,
-            initialized=False,
-            backend_mode="local",
-            requested_model_id=config.model_name,
+        record("not-installed", "Not installed", "Install Model")
+        dialog.local_action_btn.click()
+        lifecycle.progress.emit(42, "Downloaded 2.13 GB of about 5.08 GB.")
+        record("installing", "Downloaded 2.13 GB of about 5.08 GB.", "Cancel")
+        with patch("XBrainLab.ui.dialogs.model_settings_dialog.show_alert"):
+            lifecycle.publish_download_failure()
+        record("failed", "Install failed", "Retry")
+        dialog.check_local_model_status()
+        lifecycle.publish_inspection(installed=True)
+        record("ready", "Ready", "Delete")
+        runtime.publish(
+            AssistantRuntimeSnapshot(
+                phase=AssistantRuntimePhase.LOADING,
+                initialized=False,
+                backend_mode="local",
+                requested_model_id=config.model_name,
+            )
         )
-    )
-    record("runtime-loading", "Ready", "Loading…")
-    runtime.publish(
-        AssistantRuntimeSnapshot(
-            phase=AssistantRuntimePhase.READY,
-            initialized=True,
-            backend_mode="local",
-            model_id=config.model_name,
+        record("runtime-loading", "Ready", "Loading…")
+        runtime.publish(
+            AssistantRuntimeSnapshot(
+                phase=AssistantRuntimePhase.READY,
+                initialized=True,
+                backend_mode="local",
+                model_id=config.model_name,
+            )
         )
-    )
-    _settle_layout(app, dialog)
-    dialog.advanced_toggle.setChecked(True)
-    _settle_layout(app, dialog)
-    vertical_scroll = dialog.settings_body_scroll.verticalScrollBar()
-    if vertical_scroll is not None:
-        vertical_scroll.setValue(vertical_scroll.maximum())
-    record("advanced", "Ready", "Delete")
-    dialog.advanced_toggle.setChecked(False)
-    config.local_model_enabled = False
-    dialog.update_validation_state()
-    record("disabled", "Ready", "Delete")
-    result = {
-        "screens": screens,
-        "passed": all(not screen["failures"] for screen in screens),
-    }
-    dialog.close()
-    dialog.deleteLater()
-    app.processEvents()
-    return result
+        _settle_layout(app, dialog)
+        dialog.advanced_toggle.setChecked(True)
+        _settle_layout(app, dialog)
+        vertical_scroll = dialog.settings_body_scroll.verticalScrollBar()
+        if vertical_scroll is not None:
+            vertical_scroll.setValue(vertical_scroll.maximum())
+        record("advanced", "Ready", "Delete")
+        dialog.advanced_toggle.setChecked(False)
+        config.local_model_enabled = False
+        dialog.update_validation_state()
+        record("disabled", "Ready", "Delete")
+
+        return {
+            "screens": screens,
+            "passed": all(not screen["failures"] for screen in screens),
+        }
 
 
 def _screenshot_failures(
@@ -2004,7 +2058,10 @@ def _screenshot_failures(
     if not isinstance(record, dict):
         return [f"{label}: screenshot record is missing"]
     screenshot = directory / str(record.get("file") or "")
-    observed = inspect_screenshot_artifact(screenshot)
+    observed = inspect_screenshot_artifact(
+        screenshot,
+        measure_nonblank=partial(content_matches_pixels, record.get("render_content")),
+    )
     if not observed["exists"]:
         return [
             f"{label}: screenshot is missing"
@@ -2023,6 +2080,8 @@ def _screenshot_failures(
         or observed["dimensions"] != record.get("pixel_size")
     ):
         return [f"{label}: expected a readable PNG matching the recorded dimensions"]
+    if not observed.get("nonblank"):
+        return [f"{label}: rendered UI content does not match PNG pixels"]
     return []
 
 
@@ -2037,39 +2096,33 @@ def _panel_observation_failures(
     screen: dict[str, Any], name: str, observed_dpr: float, observed_labels: set[str]
 ) -> list[str]:
     """Check each screen and count only labels that match the semantic contract."""
-    failures = screen_observation_failures(screen, name)
-    labels = screen.get("state_labels")
-    labels = labels if isinstance(labels, dict) else {}
-    required = _REQUIRED_KINDS.get(str(screen.get("file")), ())
+    labels = manifest_mapping(screen.get("state_labels"))
+    scenario = _SCENARIOS_BY_FILE.get(str(screen.get("file")))
+    required = scenario.required_kinds if scenario else ()
+    try:
+        observed = _scenario_checks(scenario, screen) if scenario else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        observed = None
+    failures = screen_observation_failures(screen, name, scenario=observed)
     for kind, expected in EXPECTED_STATE_LABELS.items():
         if labels.get(kind) == expected:
             observed_labels.add(expected)
         elif kind in required or kind in labels:
             failures.append(f"{name}: state label {kind!r} is missing or changed")
 
-    pixel_size = screen.get("pixel_size")
-    logical_size = screen.get("logical_size")
     ratio = screen.get("render_pixel_ratio")
     capture_ratio = screen.get("capture_device_pixel_ratio")
-    capture_method = screen.get("capture_method")
-    if (
-        not isinstance(pixel_size, list)
-        or not isinstance(logical_size, list)
-        or not isinstance(ratio, (float, int))
-        or pixel_size
-        != [qt_physical_dimension(int(value), float(ratio)) for value in logical_size]
-    ):
+    if not matches_pixel_size(screen, ratio):
         failures.append(f"{name}: rendered pixel size does not match render ratio")
-    if (
-        not isinstance(capture_ratio, (float, int))
-        or abs(float(capture_ratio) - float(ratio or 0.0)) > 0.001
+    if type(capture_ratio) not in (int, float) or not matches_scale(
+        capture_ratio, ratio, 0.001
     ):
         failures.append(f"{name}: capture DPR metadata is inconsistent")
     if screen.get("native_display_scaling_observed") is not False:
         failures.append(f"{name}: native display scaling claim must remain false")
-    if capture_method != "widget_grab":
+    if screen.get("capture_method") != "widget_grab":
         failures.append(f"{name}: real widget capture did not use widget.grab()")
-    if abs(float(capture_ratio or 0.0) - observed_dpr) > 0.02:
+    if not matches_scale(capture_ratio, observed_dpr, 0.02):
         failures.append(f"{name}: capture DPR does not match observed Qt DPR")
     if screen.get("render_scale_evidence") != ("observed_widget_device_pixel_ratio"):
         failures.append(f"{name}: observed-DPR capture is mislabeled")
@@ -2078,24 +2131,20 @@ def _panel_observation_failures(
 
 def _dock_button_failures(states: Any) -> list[str]:
     failures: list[str] = []
-    if not isinstance(states, dict):
-        states = {}
+    states = manifest_mapping(states)
     expected_buttons = {
         "cancellable": ("Stop", True),
         "stopping": ("Stopping", False),
         "application_command": ("Working", False),
     }
     for state_name, (text, enabled) in expected_buttons.items():
-        state = states.get(state_name)
+        state = manifest_mapping(states.get(state_name))
         if (
-            not isinstance(state, dict)
-            or state.get("button_text") != text
+            state.get("button_text") != text
             or state.get("button_enabled") is not enabled
         ):
             failures.append(f"real dock {state_name} button state is incorrect")
-    stopping = states.get("stopping")
-    if not isinstance(stopping, dict):
-        stopping = {}
+    stopping = manifest_mapping(states.get("stopping"))
     if not stopping.get("real_stop_click_emitted"):
         failures.append("real Stop click did not emit the cancellation request")
     if not stopping.get("late_activity_latched"):
@@ -2114,19 +2163,20 @@ def _dock_failures(payload: dict[str, Any], screens: list[dict[str, Any]]) -> li
         return ["real MainWindow/QDockWidget walkthrough is missing"]
     if dock.get("assistant_usable_width") != (MainWindow.ASSISTANT_DOCK_STANDARD_WIDTH):
         failures.append("real assistant dock does not use the standard width")
-    response_navigation = dock.get("response_and_navigation")
-    if not isinstance(response_navigation, dict):
-        response_navigation = {}
-    if (
-        response_navigation.get("navigation_opened") is not True
-        or response_navigation.get("before_panel_materialized") is not True
-        or response_navigation.get("after_panel_materialized") is not True
+    navigation = manifest_mapping(dock.get("response_and_navigation"))
+    if not all(
+        navigation.get(key) is True
+        for key in (
+            "navigation_opened",
+            "before_panel_materialized",
+            "after_panel_materialized",
+        )
     ):
         failures.append("real panel navigation was not observed")
     failures.extend(_dock_button_failures(dock.get("states")))
-    if response_navigation.get("history_source") != "live_correlated_response":
+    if navigation.get("history_source") != "live_correlated_response":
         failures.append("real response did not originate from a live turn")
-    if response_navigation.get("restored_copy_only") is not True:
+    if navigation.get("restored_copy_only") is not True:
         failures.append("restored transcript retained response-action payload")
     response = next(
         (
@@ -2139,12 +2189,12 @@ def _dock_failures(payload: dict[str, Any], screens: list[dict[str, Any]]) -> li
     if (
         not isinstance(response, dict)
         or response.get("passed") is not True
-        or response_navigation.get("response_render_content") != response
+        or navigation.get("response_render_content") != response
     ):
         failures.append("live response was not visibly painted")
-    if response_navigation.get("before_panel_index") != 1:
+    if navigation.get("before_panel_index") != 1:
         failures.append("navigation did not start from Preprocess")
-    if response_navigation.get("after_panel_index") != 0:
+    if navigation.get("after_panel_index") != 0:
         failures.append("navigation did not finish on Dataset")
     return failures
 
@@ -2163,9 +2213,7 @@ def _source_failures(
     )
     if not valid:
         failures.append(reason)
-    current_fingerprint = (
-        (identity or {}).get("source_digest") if isinstance(identity, dict) else None
-    )
+    current_fingerprint = manifest_mapping(identity).get("source_digest")
     if (
         not current_fingerprint
         or payload.get("source_fingerprint") != current_fingerprint
@@ -2250,10 +2298,7 @@ def _validate_observations(
         failures.append("artifact directory is missing")
     if tuple(screen.get("file") for screen in screens) != EXPECTED_SCREEN_FILES:
         failures.append("required screenshot set is incomplete or out of order")
-    try:
-        observed_dpr = float(payload.get("observed_screen_device_pixel_ratio", 0.0))
-    except (TypeError, ValueError):
-        observed_dpr = 0.0
+    observed_dpr = payload.get("observed_screen_device_pixel_ratio")
     observed_labels: set[str] = set()
     for screen in screens:
         name = str(screen.get("name") or screen.get("file") or "unknown")
@@ -2281,8 +2326,7 @@ def _validate_observations(
 def _capture_scenario(
     app: QApplication, output_dir: Path, spec: ScenarioSpec
 ) -> dict[str, Any]:
-    panel = ChatPanel()
-    try:
+    with capture_widget_scope(app, ChatPanel()) as panel:
         panel.resize(spec.logical_width, spec.logical_height)
         spec.prepare(panel)
         panel.show()
@@ -2292,7 +2336,7 @@ def _capture_scenario(
             if scrollbar is not None:
                 scrollbar.setValue(scrollbar.maximum())
                 app.processEvents()
-        bubbles = _layout_bubbles(panel)
+        bubbles = human_evidence.visible_message_bubbles(panel)
         evidence = _screen_evidence(panel, spec, bubbles)
         path = output_dir / spec.filename
         capture = _capture_widget(
@@ -2308,10 +2352,6 @@ def _capture_scenario(
             evidence["checks"]["send_visual_present"] and send_contrast["passed"]
         )
         return _finish_screen(evidence, capture)
-    finally:
-        panel.close()
-        panel.deleteLater()
-        app.processEvents()
 
 
 def capture_walkthrough(
@@ -2412,11 +2452,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = capture_parser(__doc__, DEFAULT_OUTPUT_DIR)
     args = parser.parse_args(argv)
     with isolated_capture_config():
-        app = QApplication.instance() or QApplication(
-            sys.argv if argv is None else [sys.argv[0], *argv]
-        )
-        if not isinstance(app, QApplication):
-            raise RuntimeError("A QApplication is required for ChatPanel capture.")
+        app = capture_application(argv)
         payload = capture_walkthrough(app, args.output_dir)
         print(f"ChatPanel UI/UX gate: {payload['status']}")
         for failure in payload["failures"]:

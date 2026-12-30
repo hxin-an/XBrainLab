@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-from functools import cache
 from pathlib import Path
 
 import pytest
@@ -18,7 +17,6 @@ from scripts.validation.capture_chatpanel_ui_ux_walkthrough import (
     DEFAULT_OUTPUT_DIR,
     EXPECTED_SCREEN_FILES,
     SCENARIOS,
-    capture_walkthrough,
 )
 from scripts.validation.chatpanel_capture_contract import (
     capture_passed,
@@ -82,11 +80,8 @@ def test_assistant_settings_width_respects_the_available_screen_margin(
     )
 
 
-@pytest.mark.usefixtures("restore_capture_application_style")
-def test_capture_walkthrough_replays_real_widget_and_writes_gate(
-    qapp, tmp_path
-) -> None:
-    payload = capture_walkthrough(qapp, tmp_path)
+def test_capture_walkthrough_replays_real_widget_and_writes_gate(chat_capture) -> None:
+    tmp_path, payload = chat_capture
     current_fingerprint = payload["source_identity"]["source_digest"]
 
     assert payload["status"] == "passed", payload["failures"]
@@ -117,6 +112,49 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         "plain_history_restore_check": True,
         "typed_navigation_check": True,
     }
+    screens = _assert_captured_screens(payload, tmp_path)
+    stored = json.loads((tmp_path / "walkthrough.json").read_text(encoding="utf-8"))
+    assert stored["source_fingerprint"] == payload["source_fingerprint"]
+    assert stored["capture_source"] == payload["capture_source"]
+    assert (
+        walkthrough_module._validate_observations(
+            stored, current_source_identity=payload["source_identity"]
+        )
+        == []
+    )
+    assert capture_passed(stored)
+    scale = float(stored["observed_screen_device_pixel_ratio"])
+    record = dpi_gate._scale_record(stored, scale, 0)
+    assert not record["failures"]
+    for content in record["dpi_content"]:
+        assert (
+            content["image_sha256"] == screens[content["source_file"]]["image_sha256"]
+        )
+    for key, value in (
+        ("status", "failed"),
+        ("status", "pending"),
+        ("failures", ["damaged"]),
+    ):
+        assert not capture_passed({**stored, key: value})
+    # Only the JSON changes until the final file-corruption probes.
+    with pytest.MonkeyPatch.context() as patch:
+        inspect = walkthrough_module.inspect_screenshot_artifact
+        measured = {}
+
+        def inspect_once(path, *, measure_nonblank):
+            key = path, json.dumps(measure_nonblank.args)
+            if key not in measured:
+                measured[key] = inspect(path, measure_nonblank=measure_nonblank)
+            return measured[key]
+
+        patch.setattr(walkthrough_module, "inspect_screenshot_artifact", inspect_once)
+        _assert_mutations_fail(stored, payload["source_identity"])
+    _assert_file_mutations_fail(stored, tmp_path, payload["source_identity"])
+    for screen in payload["assistant_settings"]["screens"]:
+        assert (tmp_path / screen["file"]).is_file()
+
+
+def _assert_captured_screens(payload, tmp_path):
     collapsed_settings = payload["assistant_settings"]["screens"][0]
     assert (
         collapsed_settings["render_content"]["regions"]["heading"][
@@ -177,235 +215,194 @@ def test_capture_walkthrough_replays_real_widget_and_writes_gate(
         assert evidence["paint_events_observed_before_capture"] >= 1
         assert evidence["checks"]["observation_captured_first_paint"] is True
 
-    stored = json.loads((tmp_path / "walkthrough.json").read_text(encoding="utf-8"))
-    assert stored["source_fingerprint"] == payload["source_fingerprint"]
-    assert stored["capture_source"] == payload["capture_source"]
-    assert (
-        walkthrough_module._validate_observations(
-            stored, current_source_identity=payload["source_identity"]
-        )
-        == []
-    )
-    assert capture_passed(stored)
-    scale = float(stored["observed_screen_device_pixel_ratio"])
-    record = dpi_gate._scale_record(stored, scale, 0)
-    assert not record["failures"]
-    for content in record["dpi_content"]:
-        assert (
-            content["image_sha256"] == screens[content["source_file"]]["image_sha256"]
-        )
-    for key, value in (
-        ("status", "failed"),
-        ("status", "pending"),
-        ("failures", ["damaged"]),
-    ):
-        assert not capture_passed({**stored, key: value})
-    # Only the JSON changes until the final file-corruption probes.
-    with pytest.MonkeyPatch.context() as patch:
-        inspect = cache(walkthrough_module.inspect_screenshot_artifact)
-        patch.setattr(walkthrough_module, "inspect_screenshot_artifact", inspect)
-        _assert_mutations_fail(stored, payload["source_identity"])
-    _assert_file_mutations_fail(stored, tmp_path, payload["source_identity"])
-    for screen in payload["assistant_settings"]["screens"]:
-        assert (tmp_path / screen["file"]).is_file()
+    return screens
 
 
 def _assert_mutations_fail(report, source_identity):
-    def rejected(owner, key, value, expected):
-        original = owner[key]
-        owner[key] = value
-        try:
-            failures = walkthrough_module._validate_observations(
-                report, current_source_identity=source_identity
+    def reject(owner, expected, **faults):
+        # Replay exactly one changed observation at a time, keeping pass flags intact.
+        for key, value in faults.items():
+            original = owner[key]
+            owner[key] = value
+            try:
+                failures = walkthrough_module._validate_observations(
+                    report, current_source_identity=source_identity
+                )
+            finally:
+                owner[key] = original
+            assert any(expected.lower() in reason.lower() for reason in failures), (
+                key,
+                value,
+                failures,
             )
-        finally:
-            owner[key] = original
-        assert any(expected.lower() in reason.lower() for reason in failures), (
-            key,
-            value,
-            failures,
-        )
 
-    screen = report["screens"][0]
-    dock = report["screens"][-1]
-    first_paint = report["first_paint_320_contract"]["standalone"]
-    dock_paint = report["first_paint_320_contract"]["real_dock"]
-    entry = dock_paint["assistant_entry"]
-    teardown = report["teardown"]
-    metric = report["metric_tab_transition"]
-    settings = report["assistant_settings"]["screens"][0]
+    _check_first_paint_faults(report["first_paint_320_contract"], reject)
+    _check_screen_faults(report, reject)
 
-    navigation = report["main_window_dock_walkthrough"]["response_and_navigation"]
-    response = navigation["response_render_content"]
-
-    dock_failure = "real dock first-paint"
-    without_entry = dock_paint.copy()
-    del without_entry["assistant_entry"]
-    rejected(
-        report["first_paint_320_contract"], "real_dock", without_entry, dock_failure
+    reject(
+        report["runtime_import_provenance"]["modules"][0],
+        "different source root",
+        under_root=False,
     )
+    reject(
+        report["capture_source"],
+        "source changed during capture",
+        fingerprint_at_completion="changed",
+    )
+    reject(report, "stale for the current source", source_fingerprint="stale")
+    reject(report["source_identity"], "source identity", source_content_digest="0" * 64)
 
+    cleanup = report["teardown"]
+    reject(cleanup["runtime_cleanup_finished"], "teardown", observed=False)
+    reject(
+        cleanup,
+        "teardown",
+        manager_close_final_result=False,
+        checks={"dedicated_qthread_was_running": True},
+        initial_close_call_duration_ms=False,
+        dedicated_qthread="closed",
+    )
+    for gap in (-1, float("nan")):
+        reject(cleanup["gui_heartbeat"], "teardown", max_gap_ms=gap)
+
+    metric = report["metric_tab_transition"]
+    data = metric["first_data"]
+    reject(report, "MetricTab", metric_tab_transition=[])
+    reject(metric["pre_first_epoch"], "MetricTab", empty_state_text="")
+    reject(data, "MetricTab", empty_state_visible=True, epochs=[True])
+    reject(
+        data["render_content"]["regions"]["metric_canvas"], "MetricTab", passed=False
+    )
+    reject(data, "metric first-data: screenshot hash", image_sha256="0" * 64)
+
+
+def _check_first_paint_faults(contract, reject):
+    dock = contract["real_dock"]
+    missing = dock.copy()
+    entry = missing.pop("assistant_entry")
+    failure = "real dock first-paint"
+    reject(contract, failure, real_dock=missing)
     # Forge self-consistent edges while preserving the recorded pass flags.
     for stage, width in (
         ("panel_relative_geometry", -10),
         ("captured_frame_geometry", 0),
     ):
-        send = dock_paint[stage]["send"]
+        send = dock[stage]["send"]
         left, top, _, height = send["bounds"]
         damaged = {
             **send,
             "bounds": [left, top, width, height],
             "edges": {**send["edges"], "right": left + width},
         }
-        rejected(dock_paint[stage], "send", damaged, dock_failure)
+        reject(dock[stage], failure, send=damaged)
+    inside = "assistant_entry_inside_visible_central_area"
+    fits = "assistant_entry_text_fits"
+    reject(dock["panel_relative_geometry"]["send"]["sides"], failure, left=1)
+    reject(entry, inside, right=100000, left=-1, dock_left=0)
+    reject(entry, inside, right=entry["right"] - 1)
+    reject(entry, fits, width=0, required_text_width=10000)
+    reject(entry, fits, required_text_width=False)
+    reject(
+        dock,
+        failure,
+        assistant_usable_width=1234,
+        assistant_height=-1,
+        paint_event_index=True,
+        surface="standalone",
+        paint_events_observed_before_capture=0,
+        captured_frame_geometry_observation="before_widget_grab",
+    )
 
-    # Change one observation at a time while leaving the saved pass flags intact.
-    first_failure = "standalone first-paint"
+    standalone = contract["standalone"]
+    failure = "standalone first-paint"
+    before = standalone["panel_relative_geometry"]
+    after = standalone["captured_frame_geometry"]
+    reject(
+        standalone,
+        failure,
+        text_overflow=["lost line"],
+        checks={"composer_disabled": True},
+    )
+    reject(standalone["checks"], failure, manual_mode_selector_absent=False)
+    reject(before["composer"], failure, inside_panel_on_all_sides=False, visible=False)
+    reject(after["composer"], failure, inside_panel_on_all_sides=False)
+    reject(after["send"]["sides"], failure, left=False)
+    reject(standalone["captured_frame_checks"], failure, send_inside_panel=False)
+    reject(standalone, "standalone first-paint: screenshot hash", image_sha256="0" * 64)
+
+
+def _check_screen_faults(report, reject):
+    screen = report["screens"][0]
+    reject(
+        report["screens"][2],
+        "code_block_scrolls_inside_message",
+        message_horizontal_scroll_maxima=[True],
+    )
+    reject(screen, "expected_send_state_present", send_text="Stop")
+    reject(screen, "expected_input_state_present", input_enabled=1)
+    reject(screen, "expected_actions_present", visible_actions=["Unexpected"])
+    reject(screen, "expected_message_kinds_present", message_kinds=[])
+    reject(screen, "expected_send_enabled_present", send_enabled=0)
+    reject(screen["activity"], "expected_activity_visibility_present", visible=True)
+    reject(
+        screen["confirmation"], "expected_confirmation_visibility_present", visible=True
+    )
+    reject(screen, "capture DPR", capture_device_pixel_ratio=float("nan"))
+    reject(screen, "rendered pixel size", render_pixel_ratio=True)
+    reject(report, "capture DPR", observed_screen_device_pixel_ratio=float("nan"))
     desktop = "desktop_conversation_states"
+    frame = screen["render_content"]["full_frame"]
+    reject(
+        screen["state_labels"],
+        "state label 'tool_result'",
+        tool_result="Needs attention",
+    )
+    reject(screen, "state label 'attention'", state_labels={})
+    reject(screen, "visible_text_fits", text_overflow=["lost line"])
+    reject(screen, "visible_buttons_inside_panel", outside_buttons=["Stop"])
+    reject(screen["composer_placeholder"], "composer_placeholder_fits", fits=False)
+    reject(screen, "no_horizontal_scroll", horizontal_scroll_max=32)
+    reject(
+        screen["checks"], f"{desktop}: no_horizontal_scroll", no_horizontal_scroll=False
+    )
+    reject(
+        screen["panel_relative_geometry"]["send"], "send_button_visible", visible=False
+    )
+    reject(
+        screen["render_content"],
+        "rendered UI content is blank or incomplete",
+        passed=False,
+    )
+    reject(frame, "rendered UI content", pixel_count=0)
+    reject(frame, desktop, passed=False)
+    reject(frame, "does not match PNG pixels", color_count=frame["color_count"] + 1)
+    reject(frame, "does not match PNG pixels", minimum_color_count=2)
+    incomplete = dict(screen["checks"])
+    del incomplete["expected_actions_present"]
+    reject(screen, "missing checks: expected_actions_present", checks=incomplete)
+    reject(screen["send_icon_contrast"], desktop, passed=False)
+
+    navigation = report["main_window_dock_walkthrough"]["response_and_navigation"]
+    response = navigation["response_render_content"]
+    reject(navigation, "navigation was not observed", before_panel_materialized=False)
+    reject(response["regions"]["assistant_transcript"], "live response", passed=False)
+    reject(response["full_frame"], "live response", color_count=8)
+    dock = report["screens"][-1]
+    reject(dock["dock"], "no_horizontal_scroll", horizontal_scrollbar_max=32)
+    reject(dock, dock["name"], checks={"real_main_window_visible": True})
+    reject(dock["render_content"], dock["name"], regions={})
+
+    settings = report["assistant_settings"]["screens"][0]
     prefs = "Assistant Settings"
-    before_geometry = first_paint["panel_relative_geometry"]
-    after_geometry = first_paint["captured_frame_geometry"]
-    full_frame = screen["render_content"]["full_frame"]
-    for owner, key, bad_value, expected in (
-        (entry, "right", 100000, "assistant_entry_inside_visible_central_area"),
-        (entry, "width", 0, "assistant_entry_text_fits"),
-        (entry, "left", -1, "assistant_entry_inside_visible_central_area"),
-        (entry, "required_text_width", 10000, "assistant_entry_text_fits"),
-        (entry, "dock_left", 0, "assistant_entry_inside_visible_central_area"),
-        (entry, "required_text_width", False, "assistant_entry_text_fits"),
-        (
-            entry,
-            "right",
-            entry["right"] - 1,
-            "assistant_entry_inside_visible_central_area",
-        ),
-        (dock_paint, "assistant_usable_width", 1234, dock_failure),
-        (dock_paint, "assistant_height", -1, dock_failure),
-        (dock_paint, "paint_event_index", True, dock_failure),
-        (dock_paint, "surface", "standalone", dock_failure),
-        (dock_paint, "paint_events_observed_before_capture", 0, dock_failure),
-        (
-            dock_paint,
-            "captured_frame_geometry_observation",
-            "before_widget_grab",
-            dock_failure,
-        ),
-        (
-            report["runtime_import_provenance"]["modules"][0],
-            "under_root",
-            False,
-            "different source root",
-        ),
-        (first_paint, "text_overflow", ["lost line"], first_failure),
-        (
-            screen["state_labels"],
-            "tool_result",
-            "Needs attention",
-            "state label 'tool_result'",
-        ),
-        (screen, "state_labels", {}, "state label 'attention'"),
-        (screen, "text_overflow", ["lost line"], "visible_text_fits"),
-        (screen, "outside_buttons", ["Stop"], "visible_buttons_inside_panel"),
-        (screen["composer_placeholder"], "fits", False, "composer_placeholder_fits"),
-        (navigation, "before_panel_materialized", False, "navigation was not observed"),
-        (response["regions"]["assistant_transcript"], "passed", False, "live response"),
-        (screen, "horizontal_scroll_max", 32, "no_horizontal_scroll"),
-        (dock["dock"], "horizontal_scrollbar_max", 32, "no_horizontal_scroll"),
-        (full_frame, "pixel_count", 0, "rendered UI content"),
-        (response["full_frame"], "color_count", 8, "live response"),
-        (
-            screen["checks"],
-            "no_horizontal_scroll",
-            False,
-            "desktop_conversation_states: no_horizontal_scroll",
-        ),
-        (
-            screen["render_content"],
-            "passed",
-            False,
-            "rendered UI content is blank or incomplete",
-        ),
-        (
-            report["capture_source"],
-            "fingerprint_at_completion",
-            "changed",
-            "source changed during capture",
-        ),
-        (report, "source_fingerprint", "stale", "stale for the current source"),
-        (
-            report["source_identity"],
-            "source_content_digest",
-            "0" * 64,
-            "source identity",
-        ),
-        (first_paint["checks"], "manual_mode_selector_absent", False, first_failure),
-        (
-            before_geometry["composer"],
-            "inside_panel_on_all_sides",
-            False,
-            first_failure,
-        ),
-        (after_geometry["composer"], "inside_panel_on_all_sides", False, first_failure),
-        (after_geometry["send"]["sides"], "left", False, first_failure),
-        (before_geometry["composer"], "visible", False, first_failure),
-        (
-            screen["panel_relative_geometry"]["send"],
-            "visible",
-            False,
-            "send_button_visible",
-        ),
-        (teardown["runtime_cleanup_finished"], "observed", False, "teardown"),
-        (teardown, "manager_close_final_result", False, "teardown"),
-        (teardown, "checks", {"dedicated_qthread_was_running": True}, "teardown"),
-        (teardown, "initial_close_call_duration_ms", False, "teardown"),
-        (teardown["gui_heartbeat"], "max_gap_ms", -1, "teardown"),
-        (teardown["gui_heartbeat"], "max_gap_ms", float("nan"), "teardown"),
-        (teardown, "dedicated_qthread", "closed", "teardown"),
-        (report, "metric_tab_transition", [], "MetricTab"),
-        (metric["pre_first_epoch"], "empty_state_text", "", "MetricTab"),
-        (metric["first_data"], "empty_state_visible", True, "MetricTab"),
-        (metric["first_data"], "epochs", [True], "MetricTab"),
-        (settings, "checks", {}, prefs),
-        (settings, "checks", {"render_content_ready": True}, prefs),
-        (settings, "failures", ["buttons_text_only"], prefs),
-        (settings["render_content"], "passed", False, prefs),
-        (settings["render_content"]["regions"]["footer"], "passed", False, prefs),
-        (screen, "checks", {}, desktop),
-        (screen, "checks", {"render_content_ready": True}, desktop),
-        (screen, "failures", ["no_horizontal_scroll"], desktop),
-        (full_frame, "passed", False, desktop),
-        (screen["send_icon_contrast"], "passed", False, desktop),
-        (dock, "checks", {"real_main_window_visible": True}, dock["name"]),
-        (dock["render_content"], "regions", {}, dock["name"]),
-        (first_paint, "checks", {"composer_disabled": True}, first_failure),
-        (
-            first_paint["captured_frame_checks"],
-            "send_inside_panel",
-            False,
-            first_failure,
-        ),
-        (
-            metric["first_data"]["render_content"]["regions"]["metric_canvas"],
-            "passed",
-            False,
-            "MetricTab",
-        ),
-        (settings["checks"], "buttons_text_only", False, prefs),
-        (settings, "image_sha256", "0" * 64, "screenshot hash is stale"),
-        (
-            first_paint,
-            "image_sha256",
-            "0" * 64,
-            "standalone first-paint: screenshot hash",
-        ),
-        (
-            metric["first_data"],
-            "image_sha256",
-            "0" * 64,
-            "metric first-data: screenshot hash",
-        ),
-    ):
-        rejected(owner, key, bad_value, expected)
+    for target, label in ((screen, desktop), (settings, prefs)):
+        reject(target, label, checks={})
+        reject(target, label, checks={"render_content_ready": True})
+    reject(screen, desktop, failures=["no_horizontal_scroll"])
+    reject(settings, prefs, failures=["buttons_text_only"])
+    reject(settings["render_content"], prefs, passed=False)
+    reject(settings["render_content"]["regions"]["footer"], prefs, passed=False)
+    reject(settings["checks"], prefs, buttons_text_only=False)
+    reject(settings, "screenshot hash is stale", image_sha256="0" * 64)
 
 
 def _assert_file_mutations_fail(report, tmp_path, source_identity):
@@ -419,12 +416,19 @@ def _assert_file_mutations_fail(report, tmp_path, source_identity):
 
     # A matching digest alone cannot establish the PNG dimensions or encoding.
     screenshot = tmp_path / screen["file"]
-    for image_format, size in (("PNG", (1, 2)), ("BMP", tuple(screen["pixel_size"]))):
-        Image.new("RGB", size).save(screenshot, format=image_format)
-        screen["image_sha256"] = hashlib.sha256(screenshot.read_bytes()).hexdigest()
-        rejected("PNG")
-    screenshot.write_bytes(b"tampered screenshot")
-    rejected("screenshot hash does not match")
+    original = screenshot.read_bytes()
+    try:
+        for image_format, size in (
+            ("PNG", (1, 2)),
+            ("BMP", tuple(screen["pixel_size"])),
+        ):
+            Image.new("RGB", size).save(screenshot, format=image_format)
+            screen["image_sha256"] = hashlib.sha256(screenshot.read_bytes()).hexdigest()
+            rejected("PNG")
+        screenshot.write_bytes(b"tampered screenshot")
+        rejected("screenshot hash does not match")
+    finally:
+        screenshot.write_bytes(original)
 
 
 def test_painted_content_survives_replay_just_below_dominant_color_limit():
@@ -523,7 +527,7 @@ def test_capture_rejects_missing_expected_surface(qapp, panel, name, check):
     spec.prepare(panel)
     panel.show()
     qapp.processEvents()
-    bubbles = walkthrough_module._layout_bubbles(panel)
+    bubbles = panel.transcript_view.message_bubbles()
     assert walkthrough_module._screen_evidence(panel, spec, bubbles)["checks"][check]
 
     panel.turn_activity_widget.hide()
@@ -591,6 +595,39 @@ def test_real_widget_capture_requires_consecutive_painted_frames_at_observed_dpr
         int(panel.width() * observed_dpr + 0.5),
         int(panel.height() * observed_dpr + 0.5),
     ]
+
+
+def test_failed_dock_capture_releases_main_window_and_assistant(qapp, tmp_path):
+    original = set(qapp.topLevelWidgets())
+    quit_on_last = qapp.quitOnLastWindowClosed()
+    with (
+        walkthrough_module.isolated_capture_config(),
+        pytest.raises(OSError) as failure,
+    ):
+        walkthrough_module._capture_main_window_dock_walkthrough(
+            qapp, tmp_path / "absent"
+        )
+    assert (
+        Path(failure.value.filename).name
+        == walkthrough_module.FIRST_PAINT_SCREEN_FILES[1]
+    )
+    assert qapp.quitOnLastWindowClosed() == quit_on_last
+    assert not any(
+        isinstance(widget, walkthrough_module.MainWindow)
+        for widget in set(qapp.topLevelWidgets()) - original
+    )
+
+
+def test_failed_first_paint_releases_its_panel(qapp, tmp_path):
+    # An invalid output directory fails after the real first paint and widget grab.
+    original = set(qapp.topLevelWidgets())
+    with pytest.raises(OSError) as failure:
+        walkthrough_module._capture_standalone_first_paint(qapp, tmp_path / "absent")
+    assert Path(failure.value.filename).name == "first-paint-320-standalone.png"
+    assert not any(
+        isinstance(widget, ChatPanel)
+        for widget in set(qapp.topLevelWidgets()) - original
+    )
 
 
 def test_first_paint_contract_requires_runtime_surface_containment(qapp, panel) -> None:

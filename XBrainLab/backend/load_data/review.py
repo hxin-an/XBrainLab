@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
+from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from XBrainLab.backend.application.errors import PreconditionError
 
 from .choices import choice_strings
-from .content_identity import assert_review_content_unchanged
 from .path_identity import (
     ScanPathMatch,
+    active_scan_matches,
+    file_choice_keys,
     normalized_path_identity,
     path_basename,
     resolve_required_paths,
@@ -22,7 +23,7 @@ from .public_projection import (
     project_bids_review,
     project_label_carrier_plan,
 )
-from .recipe import required_label_carriers_from_recipe
+from .recipe import recipe_paths, required_label_carriers_from_recipe
 
 if TYPE_CHECKING:
     from .candidate import InterpretationCandidate
@@ -83,6 +84,7 @@ def build_interpretation_preview(
     *,
     preview_id: str,
     candidate: InterpretationCandidate,
+    decision: ValidationDecision | None = None,
     scan: ScanResult | None = None,
     remap_scan: ScanPreflightScope | None = None,
     recipe: ImportRecipe | None = None,
@@ -102,7 +104,11 @@ def build_interpretation_preview(
         label_carrier_count=label_count,
         source_selection=_source_selection_text(candidate),
         selected_eeg_files=list(candidate.selected_eeg_files),
-        action_items=_build_action_items(candidate),
+        action_items=(
+            [dict(action) for action in decision.action_items]
+            if decision is not None
+            else _build_action_items(candidate)
+        ),
         label_carrier_preview=project_label_carrier_plan(candidate.label_carrier_plan),
         metadata_preview=[
             {**item.to_dict(), "file": Path(item.file).name}
@@ -214,20 +220,10 @@ def validate_interpretation_candidate(
 def _review_content_identity_error(
     candidate: InterpretationCandidate,
 ) -> PreconditionError | None:
-    expected = candidate.content_identity
-    selected_eeg_files = list(candidate.selected_eeg_files)
-    if not expected and not selected_eeg_files:
+    if not candidate.content_identity and not candidate.selected_eeg_files:
         return None
     try:
-        assert_review_content_unchanged(
-            expected=expected,
-            label_carrier_plan=list(candidate.label_carrier_plan),
-            selected_eeg_files=selected_eeg_files,
-            class_map=candidate.class_map,
-            event_roles=candidate.event_roles,
-            run_event_mappings=candidate.run_event_mappings,
-            candidate_id=str(candidate.candidate_id) or None,
-        )
+        candidate.verify_content()
     except PreconditionError as exc:
         return exc
     return None
@@ -236,38 +232,42 @@ def _review_content_identity_error(
 def _build_action_items(candidate: InterpretationCandidate) -> list[dict[str, str]]:
     items = _event_value_decision_action_items(candidate)
     has_unresolved_values = bool(items)
-    for reason in choice_strings(candidate.blocked_reasons):
-        if has_unresolved_values and _is_event_value_consequence(reason):
-            continue
-        items.append(
-            _action_item(
-                issue=reason,
-                impact="This import cannot be applied until the issue is fixed.",
-                next_action="Fix this item before importing.",
-                target_step=target_step_for_interpretation_text(reason),
-                severity="blocked",
-            )
-        )
-    for confirmation in choice_strings(candidate.confirmation_items):
-        if has_unresolved_values and _is_event_value_consequence(confirmation):
-            continue
-        items.append(_confirmation_action_item(confirmation))
-    for warning in choice_strings(candidate.warnings):
-        items.append(
-            _action_item(
-                issue=warning,
-                impact=(
-                    "Import may still be usable, but downstream labels or "
-                    "metadata may need review."
-                ),
-                next_action=(
+    for severity, messages in (
+        ("blocked", candidate.blocked_reasons),
+        ("needs_confirmation", candidate.confirmation_items),
+        ("warning", candidate.warnings),
+    ):
+        for issue in choice_strings(messages):
+            if (
+                severity != "warning"
+                and has_unresolved_values
+                and _is_event_value_consequence(issue)
+            ):
+                continue
+            step = target_step_for_interpretation_text(issue)
+            if severity == "blocked":
+                impact = "This import cannot be applied until the issue is fixed."
+                action = "Fix this item before importing."
+            elif severity == "warning":
+                impact = (
+                    "Import may still be usable, but downstream labels or metadata "
+                    "may need review."
+                )
+                action = (
                     "Open the target step and resolve or confirm this item "
                     "before import."
-                ),
-                target_step=target_step_for_interpretation_text(warning),
-                severity="warning",
+                )
+            else:
+                impact, action = _confirmation_guidance(issue, target_step=step)
+            items.append(
+                _action_item(
+                    issue=issue,
+                    impact=impact,
+                    next_action=action,
+                    target_step=step,
+                    severity=severity,
+                )
             )
-        )
 
     if not candidate.label_carriers and candidate.choices.get("skip_labels"):
         items.append(
@@ -302,22 +302,6 @@ def _build_action_items(candidate: InterpretationCandidate) -> list[dict[str, st
             )
         )
     return _dedupe_action_items(items)
-
-
-def _confirmation_action_item(confirmation: str) -> dict[str, str]:
-    """Describe one review choice in terms of its concrete workflow consequence."""
-    target_step = target_step_for_interpretation_text(confirmation)
-    impact, next_action = _confirmation_guidance(
-        confirmation,
-        target_step=target_step,
-    )
-    return _action_item(
-        issue=confirmation,
-        impact=impact,
-        next_action=next_action,
-        target_step=target_step,
-        severity="needs_confirmation",
-    )
 
 
 def _confirmation_guidance(
@@ -472,20 +456,12 @@ def target_step_for_interpretation_text(text: str) -> str:
 
 
 def _dedupe_action_items(items: list[dict[str, str]]) -> list[dict[str, str]]:
-    result: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    # Keep the first (highest priority) occurrence, regardless of severity.
+    identity = itemgetter("target_step", "issue", "impact", "next_action")
+    first = {}
     for item in items:
-        key = (
-            item.get("target_step", ""),
-            item.get("issue", ""),
-            item.get("impact", ""),
-            item.get("next_action", ""),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(item)
-    return result
+        first.setdefault(identity(item), item)
+    return list(first.values())
 
 
 def _recipe_reload_summary(
@@ -516,48 +492,50 @@ def _recipe_reload_summary(
     else:
         message = "Saved recipe source was rescanned before validation."
     available = remap_scan or scan
-    saved_files = _raw_paths(recipe.selected_eeg_files) if recipe else []
-    saved_carriers = required_label_carriers_from_recipe(recipe)
-    current_files = _raw_paths(scan.eeg_files if scan else candidate.selected_eeg_files)
-    current_carriers = _raw_paths(
-        scan.label_carriers if scan else candidate.label_carriers
-    )
+    diff_rows: list[dict[str, str]] = []
 
-    def review_paths(saved: list[str], current: list[str], discovered: list[str]):
-        # A wider discovery may offer replacements, but a deselected recording
-        # must not count as a match in the active scan.
+    def review_paths(
+        item: str,
+        saved_label: str,
+        saved: list[str],
+        current: list[str],
+        discovered: list[str],
+    ) -> list[dict[str, Any]]:
+        # Discovery supplies remap options. Only active paths count as matches.
         matches = resolve_required_paths(saved, discovered)
         options = _replacement_options(matches=matches, current=discovered)
         if discovered != current:
-            matches = resolve_required_paths(
-                saved, discovered if scan else current, active=current
+            matches = (
+                active_scan_matches(matches, current)
+                if scan
+                else resolve_required_paths(saved, current)
             )
-        return matches, options
-
-    files, file_options = review_paths(
-        saved_files, current_files, _raw_paths(available.eeg_files) if available else []
-    )
-    carriers, carrier_options = review_paths(
-        saved_carriers,
-        current_carriers,
-        _raw_paths(available.label_carriers) if available else [],
-    )
-    diff_rows = [
-        _path_diff_row(
-            item="EEG files",
-            matches=files,
-            current=current_files,
-            saved_label="saved file",
-        )
-    ]
-    if saved_carriers or current_carriers:
         diff_rows.append(
             _path_diff_row(
-                item="Label carriers",
-                matches=carriers,
-                current=current_carriers,
-                saved_label="saved carrier",
+                item=item, matches=matches, current=current, saved_label=saved_label
             )
+        )
+        return options
+
+    file_options = review_paths(
+        "EEG files",
+        "saved file",
+        recipe_paths(recipe.selected_eeg_files) if recipe else [],
+        recipe_paths(scan.eeg_files if scan else candidate.selected_eeg_files),
+        recipe_paths(available.eeg_files) if available else [],
+    )
+    saved_carriers = required_label_carriers_from_recipe(recipe)
+    current_carriers = recipe_paths(
+        scan.label_carriers if scan else candidate.label_carriers
+    )
+    carrier_options = []
+    if saved_carriers or current_carriers:
+        carrier_options = review_paths(
+            "Label carriers",
+            "saved carrier",
+            saved_carriers,
+            current_carriers,
+            recipe_paths(available.label_carriers) if available else [],
         )
     if reapplied:
         diff_rows.append(
@@ -601,30 +579,20 @@ def _replacement_options(
 ) -> list[dict[str, Any]]:
     if not current:
         return []
-    options: list[dict[str, Any]] = []
-    for match in matches:
-        saved_path = match.requested
-        if match.accepted:
-            continue
-        candidate_paths = (
-            list(match.candidates) if match.status == "ambiguous" else list(current)
-        )
-        candidates = [
-            {"path": item, "name": path_basename(item)} for item in candidate_paths
-        ]
-        options.append(
-            {
-                "saved": saved_path,
-                "saved_name": path_basename(saved_path),
-                "candidates": candidates,
-            }
-        )
-    return options
-
-
-def _raw_paths(values: list[str]) -> list[str]:
-    paths = (str(value or "").strip() for value in values)
-    return list(dict.fromkeys(path for path in paths if path))
+    return [
+        {
+            "saved": match.requested,
+            "saved_name": path_basename(match.requested),
+            "candidates": [
+                {"path": path, "name": path_basename(path)}
+                for path in (
+                    match.candidates if match.status == "ambiguous" else current
+                )
+            ],
+        }
+        for match in matches
+        if not match.accepted
+    ]
 
 
 def _path_diff_row(
@@ -675,7 +643,9 @@ def _path_diff_row(
                 + "."
             )
         if new:
-            detail_parts.append("New in scan: " + ", ".join(_display_paths(new)) + ".")
+            detail_parts.append(
+                "New in scan: " + ", ".join(file_choice_keys(new).values()) + "."
+            )
         return {
             "item": item,
             "status": "Changed",
@@ -691,13 +661,3 @@ def _path_diff_row(
         "status": "Matched",
         "detail": detail,
     }
-
-
-def _display_paths(values: list[str]) -> list[str]:
-    """Use compact names unless duplicate names require full identities."""
-    names = [path_basename(value) for value in values]
-    counts = Counter(name.casefold() for name in names)
-    return [
-        value if counts[name.casefold()] > 1 else name
-        for value, name in zip(values, names, strict=True)
-    ]

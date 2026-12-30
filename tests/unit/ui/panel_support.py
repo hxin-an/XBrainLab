@@ -9,12 +9,14 @@ from XBrainLab.backend.application.runtime import (
     get_initialized_application_service,
 )
 from XBrainLab.backend.study import Study
+from XBrainLab.ui.application_capabilities import ApplicationUiRuntime
 
 
 class StudyWindow(QMainWindow):
     def __init__(self, study: Study):
         super().__init__()
         self.study = study
+        self.application_runtime = ApplicationUiRuntime(study)
 
     def close_service(self):
         service = get_initialized_application_service(self.study)
@@ -41,3 +43,20 @@ def training_sidebar(qtbot, study):
     ):
         window.setCentralWidget(panel)
         yield panel.sidebar
+
+
+@contextmanager
+def forbid_calls(owner, *methods):
+    """Fail after Qt returns control, even for swallowed exceptions in slots."""
+    from pytest import MonkeyPatch
+
+    unexpected = []
+    with MonkeyPatch.context() as scoped:
+        for method in methods:
+            scoped.setattr(
+                owner,
+                method,
+                lambda *a, _name=method, **kw: unexpected.append((_name, a, kw)),
+            )
+        yield
+    assert not unexpected

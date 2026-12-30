@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, cast
+from typing import Any
 
 from PyQt6.QtCore import QModelIndex, QSignalBlocker, Qt, QTimer
 from PyQt6.QtGui import QBrush, QColor
@@ -28,16 +28,12 @@ from XBrainLab.backend.application.commands import (
     QueryStateCommand,
     UpdateMetadataCommand,
 )
-from XBrainLab.backend.application.view_publication import (
-    ApplicationViewPublication,
-)
 from XBrainLab.backend.utils.logger import logger
 from XBrainLab.ui.application_capabilities import (
     CONTROLLER_COMPATIBILITY_UNAVAILABLE_MESSAGE,
     ApplicationViewPublicationPort,
     blocked_reason,
     execute_application_command,
-    get_application_view_publication,
     is_application_runtime_deferred,
     is_stale_publication_result,
     published_capability,
@@ -113,9 +109,9 @@ class DatasetPanel(BasePanel):
         parent=None,
         *,
         publication_port: ApplicationViewPublicationPort | None = None,
+        desktop_dispatch: bool = False,
     ):
-        super().__init__(parent=parent)
-
+        super().__init__(parent=parent, publication_port=publication_port)
         self._publication_port = resolve_application_port(self, publication_port)
 
         self.action_handler = DatasetActionHandler(self)
@@ -124,25 +120,10 @@ class DatasetPanel(BasePanel):
         self._table_metadata_capability: CommandCapability | None = None
         self._metadata_edit_selections: dict[int, DatasetTableSelection] = {}
 
-        self._subscribe_to_publications(self._publication_port)
-        self.init_ui()
-
-    def rebind_application_publication_port(
-        self,
-        publication_port: ApplicationViewPublicationPort,
-    ) -> None:
-        """Reconnect this Dataset view after its command runtime is replaced."""
-        super().cleanup()
-        self._application_render_ledger.deleteLater()
-        self._publication_port = publication_port
-        self._reset_publication_renderer()
-        self._subscribe_to_publications(publication_port)
-
-    def _read_application_publication(self) -> ApplicationViewPublication | None:
-        return self._read_panel_publication(
-            self._publication_port,
-            fallback=lambda: get_application_view_publication(self),
+        self._subscribe_to_publications(
+            self._publication_port, desktop_dispatch=desktop_dispatch
         )
+        self.init_ui()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.cleanup()
@@ -358,7 +339,7 @@ class DatasetPanel(BasePanel):
         if hasattr(self, "sidebar"):
             self.sidebar.update_sidebar()
 
-        publication = self._read_application_publication()
+        publication = self._read_panel_publication(self._publication_port)
         if publication is None or not publication.usable:
             self._clear_dataset_table()
             return True
@@ -503,16 +484,10 @@ class DatasetPanel(BasePanel):
         *,
         expected_publication_generation: int | None = None,
     ) -> _DatasetRowsQueryOutcome:
-        query_runtime = (
-            self._publication_port
-            if callable(getattr(self._publication_port, "execute", None))
-            else None
-        )
         result = execute_application_command(
             self,
             QueryStateCommand(query="data_lists"),
             expected_publication_generation=expected_publication_generation,
-            runtime=cast(Any, query_runtime),
         )
         if result is None:
             return _DatasetRowsQueryOutcome(

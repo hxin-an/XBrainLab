@@ -8,14 +8,17 @@ from copy import deepcopy
 from functools import partial
 from threading import Event, Thread, current_thread
 from time import monotonic
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 from transformers import StoppingCriteriaList, TextIteratorStreamer
 
 from XBrainLab.backend.application.errors import PreconditionError
 from XBrainLab.backend.application.resource_guard import ResourceChecker
+from XBrainLab.llm.core.backends.local import LocalBackend
 from XBrainLab.llm.core.config import LLMConfig
 from XBrainLab.llm.core.generation import GenerationProfile, ResolvedGenerationOptions
 from XBrainLab.llm.core.model_catalog import (
@@ -57,14 +60,14 @@ def _blocked_generation(backend):
 
     release = Event()
     started = Event()
-    model = MagicMock()
-    model.device = "cpu"
+    calls = []
 
     def block_generation(**_kwargs: Any) -> None:
+        calls.append(_kwargs)
         started.set()
         release.wait(timeout=3)
 
-    model.generate.side_effect = block_generation
+    model = SimpleNamespace(device="cpu", generate=block_generation, calls=calls)
     backend.is_loaded = True
     backend.tokenizer = tokenizer
     backend.model = model
@@ -149,8 +152,6 @@ def _safe_gpu_status(gpu_index: int | None = None) -> dict[str, object]:
 
 class TestLocalBackendInit:
     def test_init_defaults(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         cfg = _make_config()
         backend = LocalBackend(cfg)
         assert backend.config is cfg
@@ -180,26 +181,24 @@ class TestGenerationProfiles:
         options,
         expected_sampling,
     ):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         config = _make_config(do_sample=True)
         backend = LocalBackend(config)
         backend.is_loaded = True
         tokenizer = _tokenizer()
-        model = MagicMock()
-        model.device = "cpu"
+        generations = []
+
+        def generate(**kwargs):
+            generations.append(kwargs)
+            kwargs["streamer"].on_finalized_text("generated", stream_end=True)
+
         backend.tokenizer = tokenizer
-        backend.model = model
-
-        with patch("transformers.TextIteratorStreamer", return_value=_EmptyStreamer()):
-            list(
-                backend.generate_stream(
-                    [{"role": "user", "content": "hi"}],
-                    options=options,
-                )
+        backend.model = SimpleNamespace(device="cpu", generate=generate)
+        assert list(
+            backend.generate_stream(
+                [{"role": "user", "content": "hi"}], options=options
             )
-
-        generation_kwargs = model.generate.call_args.kwargs
+        ) == ["generated"]
+        (generation_kwargs,) = generations
         assert generation_kwargs["do_sample"] is expected_sampling
         assert config.do_sample is True
         if expected_sampling:
@@ -217,40 +216,10 @@ class TestGenerationProfiles:
 
 
 class TestLocalBackendLoad:
-    def test_load_already_loaded(self, local_dependencies):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
-        _, transformers = local_dependencies
-        backend = LocalBackend(_make_config())
-        model, tokenizer = object(), object()
-        backend.model = model
-        backend.tokenizer = tokenizer
-        backend.is_loaded = True
-        backend.load()
-        assert backend.is_loaded is True
-        assert backend.model is model
-        assert backend.tokenizer is tokenizer
-        transformers.AutoTokenizer.from_pretrained.assert_not_called()
-        transformers.AutoModelForCausalLM.from_pretrained.assert_not_called()
-
-    @pytest.fixture
-    def local_dependencies(self):
-        torch = MagicMock()
-        transformers = MagicMock()
-        with patch.dict("sys.modules", {"torch": torch, "transformers": transformers}):
-            yield torch, transformers
-
     @pytest.mark.parametrize(
         ("device", "quantized"), [("cpu", False), ("cuda", True), ("cuda:0", False)]
     )
-    def test_load_pinned_local_model(
-        self, local_dependencies, safe_cpu_model_load_ram, device, quantized
-    ):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
-        torch, transformers = local_dependencies
-        tokenizer = transformers.AutoTokenizer.from_pretrained
-        model = transformers.AutoModelForCausalLM.from_pretrained
+    def test_load_pinned_local_model(self, materialization, device, quantized):
         config = _make_config(device=device, load_in_4bit=quantized)
         # Simulate an extra, untrusted field outside the supported config schema.
         vars(config)["trust_remote_code"] = True
@@ -261,90 +230,79 @@ class TestLocalBackendLoad:
             backend.load()
 
         assert backend.is_loaded is True
-        assert backend.tokenizer is tokenizer.return_value
-        for load in (tokenizer, model):
-            load.assert_called_once()
-            assert load.call_args.args == (GRANITE_MODEL_ID,)
-            assert load.call_args.kwargs["local_files_only"] is True
-            assert load.call_args.kwargs["revision"] == GRANITE_MODEL_REVISION
-            assert load.call_args.kwargs["trust_remote_code"] is False
-        kwargs = model.call_args.kwargs
+        backend.load()
+        assert backend.tokenizer is materialization.tokenizer
+        assert [kind for kind, *_ in materialization.loads] == ["tokenizer", "model"]
+        for _, model_id, options in materialization.loads:
+            assert model_id == GRANITE_MODEL_ID
+            assert options["local_files_only"] is True
+            assert options["revision"] == GRANITE_MODEL_REVISION
+            assert options["trust_remote_code"] is False
+        kwargs = materialization.loads[-1][2]
+        model = materialization.model
         if quantized:
-            transformers.BitsAndBytesConfig.assert_called_once_with(load_in_4bit=True)
+            materialization.quantization.assert_called_once_with(load_in_4bit=True)
             assert (
                 kwargs["quantization_config"]
-                is transformers.BitsAndBytesConfig.return_value
+                is materialization.quantization.return_value
             )
             assert kwargs["device_map"] == "auto"
         else:
-            transformers.BitsAndBytesConfig.assert_not_called()
+            assert not materialization.quantization.called
             assert "quantization_config" not in kwargs
         if device == "cuda:0":
             assert kwargs["dtype"] is torch.bfloat16
-            model.return_value.to.assert_called_once_with(device)
-            assert backend.model is model.return_value.to.return_value
+            model.to.assert_called_once_with(device)
+            assert backend.model is model.to.return_value
         else:
-            model.return_value.to.assert_not_called()
-            assert backend.model is model.return_value
+            assert not model.to.called
+            assert backend.model is model
 
-    def test_load_failure(self, local_dependencies, safe_cpu_model_load_ram):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
-        _, transformers = local_dependencies
+    def test_load_failure(self, materialization):
         backend = LocalBackend(_make_config())
-        transformers.AutoTokenizer.from_pretrained.side_effect = OSError(
-            "download failed"
-        )
-        with pytest.raises(OSError, match="download failed"):
+        with (
+            patch(
+                "transformers.AutoTokenizer.from_pretrained",
+                side_effect=OSError("download failed"),
+            ),
+            pytest.raises(OSError, match="download failed"),
+        ):
             backend.load()
-
-        assert backend.is_loaded is False
-        assert backend.model is None
-        transformers.AutoModelForCausalLM.from_pretrained.assert_not_called()
+        assert not backend.is_loaded and backend.model is None
+        assert not materialization.loads
 
     def test_load_does_not_silently_fall_back_when_cuda_probe_fails(
-        self, local_dependencies
+        self, materialization
     ):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
-        torch, transformers = local_dependencies
         cfg = _make_config(device="cuda", load_in_4bit=True)
         backend = LocalBackend(cfg)
-        torch.cuda.is_available.return_value = True
-        torch.zeros.side_effect = RuntimeError("no kernel image")
+        materialization.probe.side_effect = RuntimeError("no kernel image")
         with pytest.raises(PreconditionError, match="GPU became unavailable"):
             backend.load()
-
-        assert cfg.device == "cuda"
-        assert cfg.load_in_4bit is True
-        assert backend.is_loaded is False
-        transformers.AutoTokenizer.from_pretrained.assert_not_called()
-        transformers.AutoModelForCausalLM.from_pretrained.assert_not_called()
+        assert cfg.device == "cuda" and cfg.load_in_4bit
+        assert not backend.is_loaded
+        assert not materialization.loads
 
     def test_product_backend_has_no_remote_code_compatibility_hook(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         assert not hasattr(LocalBackend, "_patch_remote_code_compat")
 
     def test_unload_releases_model_and_cuda_cache(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         cfg = _make_config(device="cuda")
         backend = LocalBackend(cfg)
         backend.model = object()
         backend.tokenizer = object()
         backend.is_loaded = True
 
-        mock_torch = MagicMock()
-        mock_torch.cuda.is_available.return_value = True
-
-        with patch.dict("sys.modules", {"torch": mock_torch}):
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "empty_cache") as clear,
+        ):
             backend.unload()
 
         assert backend.model is None
         assert backend.tokenizer is None
         assert backend.is_loaded is False
-        mock_torch.cuda.empty_cache.assert_called_once()
+        assert clear.call_count == 1
 
 
 class TestProcessMessages:
@@ -352,8 +310,6 @@ class TestProcessMessages:
         "model_id", [PRIMARY_LOCAL_MODEL_ID, LOWER_MEMORY_LOCAL_MODEL_ID]
     )
     def test_supported_templates_preserve_policy_context_and_request(self, model_id):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         context = (
             '{"schema":"xbrainlab.untrusted_context.v1",'
             '"trust":"untrusted","items":["reference"]}'
@@ -391,8 +347,6 @@ class TestProcessMessages:
         ],
     )
     def test_distinct_roles_and_text_pass_through(self, roles):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         messages = [{"role": role, "content": str(i)} for i, role in enumerate(roles)]
         original = deepcopy(messages)
         backend = LocalBackend(_make_config())
@@ -400,8 +354,6 @@ class TestProcessMessages:
         assert messages == original
 
     def test_consecutive_same_role_merged(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         messages = [
             {"role": "user", "content": "a"},
             {"role": "user", "content": "b"},
@@ -461,9 +413,6 @@ class TestGenerateStream:
     def test_real_stopping_criteria_cancels_thread_and_allows_next_generation(
         self, consumer_close
     ):
-        import torch
-
-        from XBrainLab.llm.core.backends.local import LocalBackend
         from XBrainLab.llm.core.engine import LLMEngine
 
         backend = LocalBackend(_make_config())
@@ -473,7 +422,6 @@ class TestGenerateStream:
         send_chunk = Event()
         emergency_release = Event()
         calls = []
-        model = MagicMock(device="cpu")
 
         def generate(*, stopping_criteria, streamer, **_kwargs):
             assert isinstance(stopping_criteria, StoppingCriteriaList)
@@ -497,15 +445,11 @@ class TestGenerateStream:
             else:
                 streamer.on_finalized_text("next run", stream_end=True)
 
-        model.generate.side_effect = generate
-        backend.model = model
+        backend.model = SimpleNamespace(device="cpu", generate=generate)
         backend.tokenizer = tokenizer
         backend.is_loaded = True
-        engine = LLMEngine(LLMConfig(model_name=GRANITE_MODEL_ID, max_new_tokens=128))
-        with patch(
-            "XBrainLab.llm.core.backends.local.LocalBackend", return_value=backend
-        ):
-            engine.load_model()
+        engine = LLMEngine(backend.config, backend_factory=lambda config: backend)
+        engine.load_model()
         errors = []
         first_output = []
 
@@ -555,8 +499,6 @@ class TestGenerateStream:
             engine.cancel_generation(wait_timeout=1)
 
     def test_generate_stream_not_loaded(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         cfg = _make_config()
         backend = LocalBackend(cfg)
         backend.is_loaded = True
@@ -573,7 +515,6 @@ class TestGenerateStream:
 
     def test_generate_stream_calls_load(self):
         """generate_stream calls load() if not loaded."""
-        from XBrainLab.llm.core.backends.local import LocalBackend
 
         cfg = _make_config()
         backend = LocalBackend(cfg)
@@ -591,13 +532,10 @@ class TestGenerateStream:
 
     @pytest.mark.parametrize("fail_first", [False, True])
     def test_real_stream_joins_generation_and_recovers_from_errors(self, fail_first):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         backend = LocalBackend(_make_config())
         tokenizer = _tokenizer()
-        model = MagicMock(device="cpu")
+
         backend.tokenizer = tokenizer
-        backend.model = model
         backend.is_loaded = True
         threads: list[Thread] = []
 
@@ -617,7 +555,7 @@ class TestGenerateStream:
                 )
             )
 
-        model.generate.side_effect = generate
+        backend.model = SimpleNamespace(device="cpu", generate=generate)
         # Bound a missing streamer.end() so a lost error cannot hang the suite.
         with patch(
             "transformers.TextIteratorStreamer",
@@ -634,8 +572,6 @@ class TestGenerateStream:
         )
 
     def test_cancel_generation_waits_for_model_thread_exit(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         backend = LocalBackend(_make_config())
         with _blocked_generation(backend) as (release, consumer):
             assert backend.cancel_generation(wait_timeout=0.01) is False
@@ -644,8 +580,6 @@ class TestGenerateStream:
             assert backend.cancel_generation(wait_timeout=0.01) is True
 
     def test_rejects_next_generation_while_model_thread_outlives_streamer(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         backend = LocalBackend(_make_config())
         with _blocked_generation(backend):
             model = backend.model
@@ -656,11 +590,9 @@ class TestGenerateStream:
                         options=CONFIGURED_TEST_OPTIONS,
                     )
                 )
-            model.generate.assert_called_once()
+            assert len(model.calls) == 1
 
     def test_unload_preserves_resources_while_model_thread_is_alive(self):
-        from XBrainLab.llm.core.backends.local import LocalBackend
-
         backend = LocalBackend(_make_config())
         with _blocked_generation(backend):
             loaded_model = backend.model

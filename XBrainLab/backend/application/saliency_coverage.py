@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from importlib import import_module
 from typing import Any, cast
 
 from XBrainLab.backend.saliency.methods import (
@@ -30,10 +29,10 @@ class SaliencyCoverageProjector:
         label_items: Iterable[tuple[object, object]] | None = None,
     ) -> list[SaliencyMethodCoverageSnapshot]:
         """Return method/class coverage for one evaluation record."""
-        classes = _saliency_classes(eval_record, label_items=label_items)
         context, record_reason, payloads_verified = _saliency_record_contract(
             eval_record,
         )
+        classes = _saliency_classes(eval_record, context, label_items=label_items)
         return [
             _saliency_method_coverage(
                 method,
@@ -73,7 +72,7 @@ class SaliencyCoverageProjector:
             return []
         label_map = getattr(epoch_data, "label_map", None)
         if isinstance(label_map, dict) and label_map:
-            return [(key, value) for key, value in label_map.items()]
+            return list(label_map.items())
         event_id = getattr(epoch_data, "event_id", None)
         if isinstance(event_id, dict):
             return [(code, name) for name, code in event_id.items()]
@@ -82,19 +81,15 @@ class SaliencyCoverageProjector:
 
 def _saliency_classes(
     eval_record: Any,
+    context: Any,
     *,
     label_items: Iterable[tuple[object, object]] | None,
-) -> list[tuple[int, object | None, str]]:
-    context = getattr(eval_record, "saliency_context", None)
-    context_items = getattr(context, "class_map", None)
-    normalized_items = _valid_saliency_label_items(context_items)
+) -> list[tuple[object | None, str]]:
+    normalized_items = _valid_saliency_label_items(getattr(context, "class_map", None))
     if not normalized_items:
         normalized_items = _valid_saliency_label_items(label_items)
     if normalized_items:
-        return [
-            (index, event_code, str(display_name))
-            for index, (event_code, display_name) in enumerate(normalized_items)
-        ]
+        return [(code, str(name)) for code, name in normalized_items]
 
     output = getattr(eval_record, "output", None)
     shape = getattr(output, "shape", None)
@@ -104,13 +99,13 @@ def _saliency_classes(
         except (TypeError, ValueError):
             class_count = 0
         if class_count > 0:
-            return [(index, index, str(index)) for index in range(class_count)]
+            return [(index, str(index)) for index in range(class_count)]
 
     keys = {}
     for store_name in SALIENCY_METHOD_STORE_NAMES.values():
         for key in _saliency_store_keys(getattr(eval_record, store_name, None)):
             keys.setdefault(saliency_class_token(key), key)
-    return [(index, key, str(key)) for index, key in enumerate(keys.values())]
+    return [(key, str(key)) for key in keys.values()]
 
 
 def _valid_saliency_label_items(value: Any) -> list[tuple[object, object]]:
@@ -127,13 +122,13 @@ def _valid_saliency_label_items(value: Any) -> list[tuple[object, object]]:
 def _saliency_method_coverage(
     method: str,
     store: Any,
-    classes: list[tuple[int, object | None, str]],
+    classes: list[tuple[object | None, str]],
     *,
     context: Any,
     record_reason: str | None,
     payloads_verified: bool,
 ) -> SaliencyMethodCoverageSnapshot:
-    ordered = ordered_store_keys(store, [(code, name) for _, code, name in classes])
+    ordered = ordered_store_keys(store, classes)
     if ordered is not None:
         resolved_items = [(key, store[key]) for key in ordered]
     else:
@@ -142,7 +137,7 @@ def _saliency_method_coverage(
         for key in _saliency_store_keys(store):
             by_token[saliency_class_token(key)].append(key)
         resolved = []
-        for _, code, name in classes:
+        for code, name in classes:
             tokens = {
                 saliency_class_token(value)
                 for value in (code, name)
@@ -169,10 +164,8 @@ def _saliency_method_coverage(
             )
 
     coverage: list[SaliencyClassCoverageSnapshot] = []
-    for (class_index, event_code, display_name), (store_key, value) in zip(
-        classes,
-        resolved_items,
-        strict=True,
+    for class_index, ((event_code, display_name), (store_key, value)) in enumerate(
+        zip(classes, resolved_items, strict=True)
     ):
         available = method_reason is None and has_saliency_data(value)
         reason = None
@@ -205,13 +198,17 @@ def _saliency_record_contract(
     eval_record: Any,
 ) -> tuple[Any, str | None, bool]:
     try:
-        status = getattr(eval_record, "saliency_context_status", None)
-    except Exception as exc:
-        return None, _recompute_reason(f"Saliency context status failed: {exc}"), False
-    try:
         context = getattr(eval_record, "saliency_context", None)
     except Exception as exc:
         return None, _recompute_reason(f"Saliency context read failed: {exc}"), False
+    try:
+        status = getattr(eval_record, "saliency_context_status", None)
+    except Exception as exc:
+        return (
+            context,
+            _recompute_reason(f"Saliency context status failed: {exc}"),
+            False,
+        )
 
     if status != "verified":
         try:
@@ -299,10 +296,10 @@ def _saliency_payload_unavailability_reason(
             return _recompute_reason("Saliency payload shape is unavailable.")
     else:
         try:
-            descriptor = _describe_saliency_array(
-                value,
-                require_finite_float=True,
-            )
+            # Loading provenance imports Torch. Keep state-only imports light.
+            from ..saliency.provenance import describe_saliency_array  # noqa: PLC0415
+
+            descriptor = describe_saliency_array(value, require_finite_float=True)
         except Exception as exc:
             return _recompute_reason(str(exc))
         raw_shape = descriptor.get("shape")
@@ -324,21 +321,6 @@ def _saliency_payload_unavailability_reason(
             "Saliency payload sample count does not match its epoch context.",
         )
     return None
-
-
-def _describe_saliency_array(
-    value: object,
-    *,
-    require_finite_float: bool,
-) -> dict[str, object]:
-    provenance = import_module(
-        "XBrainLab.backend.saliency.provenance",
-    )
-    describe = cast(Any, provenance).describe_saliency_array
-    return cast(
-        dict[str, object],
-        describe(value, require_finite_float=require_finite_float),
-    )
 
 
 def _recompute_reason(detail: object) -> str:

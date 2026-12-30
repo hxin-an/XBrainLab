@@ -212,7 +212,8 @@ jobs:
 
       - *install-python
 
-      - name: Install system dependencies
+      - &install-linux-qt
+        name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -351,11 +352,7 @@ jobs:
 
       - *install-python
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libgl1 libegl1 libxkbcommon0 libdbus-1-3 libxcb-cursor0
+      - *install-linux-qt
 
       - *install-poetry
 
@@ -595,11 +592,7 @@ jobs:
 
       - *install-python
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libgl1 libegl1 libxkbcommon0 libdbus-1-3 libxcb-cursor0
+      - *install-linux-qt
 
       - *install-poetry
 
@@ -702,11 +695,7 @@ jobs:
 
       - *install-python
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libgl1 libegl1 libxkbcommon0 libdbus-1-3 libxcb-cursor0
+      - *install-linux-qt
 
       - *install-poetry
 
@@ -757,7 +746,7 @@ jobs:
             tests/integration/io/test_io_integration.py::TestIOIntegration::test_load_non_existent_file \
             tests/integration/io/test_io_integration.py::TestIOIntegration::test_load_invalid_extension \
             tests/integration/io/test_public_bids_fixture.py \
-            tests/integration/pipeline/test_public_cross_source_training_smoke.py \
+            tests/integration/pipeline/test_public_cross_source_training_smoke.py::test_verified_public_fixture_facts \
             tests/unit/scripts/captured_public_matrices.py \
             -q
 

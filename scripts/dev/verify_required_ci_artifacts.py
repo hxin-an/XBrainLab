@@ -16,6 +16,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(ROOT))
 
 from scripts.dev.ci_source_provenance import validate_ci_source_provenance
+from scripts.dev.evidence_io import same_json
 from scripts.dev.handoff_gate_spec import (
     COMPLETE_REGRESSION_OUTCOME,
     HANDOFF_GATE_SPECS,
@@ -150,7 +151,6 @@ def _matrix_failure(payload: Mapping[str, Any], *, workflow_field: str) -> str |
         REAL_WORKFLOW_CASES,
         WORKFLOW_STAGES,
         public_fixture_fact_mismatches,
-        same_json,
         summarize_real_workflow_results,
         workflow_case_contract,
         workflow_expectation_mismatches,
@@ -224,7 +224,6 @@ def _dataset_matrix_failure(payload: Mapping[str, Any]) -> str | None:
         payload, workflow_field="data_interpretation_workflows"
     ):
         return failure
-    from scripts.validation.report_data_interpretation_format_matrix import same_json
     from scripts.validation.report_dataset_validation_matrix import (
         expected_complete_matrix,
     )
@@ -240,7 +239,6 @@ def _format_matrix_failure(payload: Mapping[str, Any]) -> str | None:
         return failure
     from scripts.validation.report_data_interpretation_format_matrix import (
         FORMAT_CASES,
-        same_json,
         summarize_format_rows,
     )
 
@@ -288,7 +286,6 @@ def _format_matrix_failure(payload: Mapping[str, Any]) -> str | None:
 
 
 def _public_cross_source_failure(payload: Mapping[str, Any]) -> str | None:
-    from scripts.validation.report_data_interpretation_format_matrix import same_json
     from scripts.validation.run_public_cross_source_training_smoke import (
         summarize_public_smoke_results,
     )
@@ -385,9 +382,14 @@ def _validator_for(contract: str, directory: Path) -> ArtifactValidator | None:
     if contract == "windows-dpi":
         return partial(_dpi_gate_failure, directory=directory)
     if contract == "human-like":
-        from scripts.validation.capture_human_like_product_walkthrough import (
+        from scripts.validation.active_checkout import assert_loaded_repo_modules
+
+        assert_loaded_repo_modules(ROOT)
+        from scripts.validation.human_like_walkthrough.report import (
             validate_walkthrough_payload,
         )
+
+        assert_loaded_repo_modules(ROOT)
 
         def human_like(payload: Mapping[str, Any]) -> str | None:
             valid, reason = validate_walkthrough_payload(

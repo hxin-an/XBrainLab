@@ -41,13 +41,24 @@ def _plan(path: Path, *, label_field: str = "trial_type") -> dict[str, str]:
 @pytest.mark.parametrize(
     ("field", "changed_value"),
     [
+        ("format", "CSV"),
+        ("selected_target_file", "other.fif"),
+        ("selected_label_field", "value"),
+        ("selected_anchor", "onset"),
+        ("selected_duration_field", "length"),
+        ("time_model", "seconds"),
         ("sample_index_base", "one_based"),
         ("sample_index_origin", "absolute"),
+        ("placement_method", "eeg_event"),
+        ("granularity", "trial"),
+        ("role", "class cue labels"),
+        ("selected_target_files", ["other.fif"]),
+        ("selected_target_event_codes", ["769"]),
+        ("value_decisions", {"left": {"use_as_class": False}}),
+        ("run_class_map", {"left": "A"}),
     ],
 )
-def test_review_identity_rejects_changed_sample_coordinates(
-    tmp_path: Path, field: str, changed_value: str
-) -> None:
+def test_review_identity_binds_each_carrier_choice(tmp_path, field, changed_value):
     labels = tmp_path / "events.tsv"
     labels.write_text("sample\ttrial_type\n100\tleft\n", encoding="utf-8")
     plan = {
@@ -57,13 +68,18 @@ def test_review_identity_rejects_changed_sample_coordinates(
         "sample_index_base": "zero_based",
         "sample_index_origin": "recording_relative",
     }
-    identity = build_review_content_identity(label_carrier_plan=[plan])
+    expected = build_review_content_identity(label_carrier_plan=[plan])
 
-    with pytest.raises(PreconditionError):
+    with pytest.raises(PreconditionError) as raised:
         assert_review_content_unchanged(
-            expected=identity,
+            expected=expected,
             label_carrier_plan=[{**plan, field: changed_value}],
         )
+
+    diagnostics = raised.value.diagnostics
+    assert diagnostics["reason"] == "reviewed_content_or_contract_changed"
+    assert diagnostics["changed_paths"] == []
+    assert diagnostics["expected_scope_sha256"] != diagnostics["observed_scope_sha256"]
 
 
 def test_review_identity_preserves_path_spelling_with_windows_identity_keys(
@@ -105,27 +121,23 @@ def test_identity_paths_normalizes_each_stored_path_a_bounded_number_of_times(
             for index, path in enumerate(paths)
         ]
     }
-    original_path_key = data_interpretation_content_identity._path_key
-    path_key_calls = 0
-
-    def _counted_path_key(path, *, path_identity_scope=None):
-        nonlocal path_key_calls
-        path_key_calls += 1
-        return original_path_key(
-            path,
-            path_identity_scope=path_identity_scope,
-        )
-
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "_path_key",
-        _counted_path_key,
-    )
-
+    calls = _record_resolutions(monkeypatch)
     observed = data_interpretation_content_identity.identity_paths(identity)
 
+    assert 0 < len(calls) <= len(paths) * 2
     assert_filesystem_path_lists_equal(observed, paths)
-    assert path_key_calls <= len(paths) * 2
+
+
+def _record_resolutions(monkeypatch):
+    calls = []
+    resolve = Path.resolve
+
+    def tracked(path, *args, **kwargs):
+        calls.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", tracked)
+    return calls
 
 
 def test_freshness_check_reuses_the_reviewed_canonical_path_scope(
@@ -139,31 +151,7 @@ def test_freshness_check_reuses_the_reviewed_canonical_path_scope(
         label_carrier_plan=[],
         selected_eeg_files=[str(path) for path in eeg_files],
     )
-    resolved_calls = 0
-    original_value = data_interpretation_content_identity.resolved_path_value
-    original_identity = data_interpretation_content_identity.resolved_path_identity
-
-    def _counted_value(path):
-        nonlocal resolved_calls
-        resolved_calls += 1
-        return original_value(path)
-
-    def _counted_identity(path):
-        nonlocal resolved_calls
-        resolved_calls += 1
-        return original_identity(path)
-
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "resolved_path_value",
-        _counted_value,
-    )
-    monkeypatch.setattr(
-        data_interpretation_content_identity,
-        "resolved_path_identity",
-        _counted_identity,
-    )
-
+    calls = _record_resolutions(monkeypatch)
     observed = assert_review_content_unchanged(
         expected=expected,
         label_carrier_plan=[],
@@ -172,7 +160,7 @@ def test_freshness_check_reuses_the_reviewed_canonical_path_scope(
     )
 
     assert observed == expected
-    assert resolved_calls == 0
+    assert not calls
 
 
 def test_review_identity_binds_interpretation_choices_not_only_file_bytes(
@@ -513,7 +501,12 @@ def test_saved_wsl_recording_matches_its_exact_case_below_the_share(
 
 @pytest.mark.parametrize("root", [r"D:\Study", r"\\NAS\Share"])
 def test_saved_windows_recordings_keep_case_insensitive_matching(root: str) -> None:
+    from XBrainLab.backend.load_data.path_identity import normalized_path_identity
+
     stored = root + r"\EEG\Straße.set"
+    assert normalized_path_identity(stored) == normalized_path_identity(
+        root.upper() + r"\eeg\STRASSE.SET"
+    )
     (match,) = resolve_scan_paths([root.upper() + r"\eeg\STRASSE.SET"], [stored])
     assert match.status == "exact"
     assert match.resolved == stored

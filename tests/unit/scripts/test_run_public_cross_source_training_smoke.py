@@ -41,9 +41,11 @@ def real_smoke_case(monkeypatch, request):
     directory = tempfile.TemporaryDirectory(prefix="xbl-public-")
     request.addfinalizer(directory.cleanup)
     tmp_path = Path(directory.name)
-    source = write_training_ready_raw_fif(tmp_path / "training_raw.fif")
+    source = write_training_ready_raw_fif(
+        tmp_path / "tests/fixtures/data/public/training_raw.fif"
+    )
     boundary = request.param == "boundary"
-    fixture = {
+    fixture: smoke_script.PublicTrainingFixture = {
         **(PUBLIC_EPOCH_ONLY_FIXTURES[0] if boundary else PUBLIC_TRAINING_FIXTURES[0]),
         "filename": source.name,
         "label_event_ids": [] if boundary else ["left", "right"],
@@ -56,16 +58,18 @@ def real_smoke_case(monkeypatch, request):
     service = ApplicationService()
     request.addfinalizer(service.close)
     monkeypatch.setattr(smoke_script, "get_application_service", lambda _study: service)
-    monkeypatch.setattr(smoke_script, "resolve_public_fixture_dir", lambda: tmp_path)
-    monkeypatch.setattr(smoke_script, "ROOT", tmp_path)
-    return service, fixture, tmp_path / "build/validation/public-cross-source"
+
+    def run():
+        return smoke_script.run_fixture_smoke(fixture, tmp_path)
+
+    return service, run, source, tmp_path / "build/validation/public-cross-source"
 
 
 @pytest.mark.parametrize("real_smoke_case", ["training", "boundary"], indirect=True)
 def test_public_runner_real_case_finishes_and_releases_resources(real_smoke_case):
-    service, fixture, output_parent = real_smoke_case
+    service, run, _, output_parent = real_smoke_case
 
-    result = smoke_script.run_fixture_smoke(fixture)
+    result = run()
 
     assert result.status == "passed", result.message
     assert service.is_closed
@@ -78,7 +82,7 @@ def test_public_runner_real_case_finishes_and_releases_resources(real_smoke_case
 def test_public_runner_reports_owned_output_cleanup_failure(
     real_smoke_case, monkeypatch
 ):
-    service, fixture, output_parent = real_smoke_case
+    service, run, _, output_parent = real_smoke_case
     remove = smoke_script.shutil.rmtree
 
     def deny_output_cleanup(path, *args, **kwargs):
@@ -89,7 +93,7 @@ def test_public_runner_reports_owned_output_cleanup_failure(
     try:
         with monkeypatch.context() as patch:
             patch.setattr(smoke_script.shutil, "rmtree", deny_output_cleanup)
-            result = smoke_script.run_fixture_smoke(fixture)
+            result = run()
     finally:
         if output_parent.exists():
             remove(publication_io_path(output_parent))
@@ -104,7 +108,7 @@ def test_public_runner_reports_owned_output_cleanup_failure(
 def test_public_runner_rejects_corrupted_actual_training_export(
     real_smoke_case, monkeypatch
 ):
-    service, fixture, output_parent = real_smoke_case
+    service, run, _, output_parent = real_smoke_case
     export = TrainRecord.export_checkpoint
     exported = []
 
@@ -116,7 +120,7 @@ def test_public_runner_rejects_corrupted_actual_training_export(
         exported.append(artifact)
 
     monkeypatch.setattr(TrainRecord, "export_checkpoint", corrupt_export)
-    result = smoke_script.run_fixture_smoke(fixture)
+    result = run()
 
     assert exported
     assert result.status == "failed", result.message
@@ -130,14 +134,14 @@ def test_public_runner_rejects_corrupted_actual_training_export(
 def test_public_runner_reports_incomplete_cleanup(
     real_smoke_case, monkeypatch, close_fault
 ):
-    service, fixture, output_parent = real_smoke_case
+    service, run, _, output_parent = real_smoke_case
 
     def failed_close():
         if close_fault == "exception":
             raise RuntimeError("close fault")
 
     monkeypatch.setattr(service, "close", failed_close)
-    result = smoke_script.run_fixture_smoke(fixture)
+    result = run()
 
     assert not service.is_closed
     assert result.status == "failed"
@@ -149,14 +153,14 @@ def test_public_runner_reports_incomplete_cleanup(
 def test_public_runner_keeps_primary_failure_when_close_raises(
     real_smoke_case, monkeypatch
 ):
-    service, fixture, output_parent = real_smoke_case
-    (output_parent.parents[2] / fixture["filename"]).write_bytes(b"damaged FIF")
+    service, run, source, _ = real_smoke_case
+    source.write_bytes(b"damaged FIF")
 
     def failed_close():
         raise RuntimeError("close fault")
 
     monkeypatch.setattr(service, "close", failed_close)
-    result = smoke_script.run_fixture_smoke(fixture)
+    result = run()
 
     assert result.status == "failed"
     assert "reviewed import failed" in result.message
@@ -168,7 +172,7 @@ def test_public_runner_keeps_primary_failure_when_close_raises(
 def test_output_setup_failure_closes_real_imported_service(
     real_smoke_case, monkeypatch, failure_stage
 ):
-    service, fixture, output_parent = real_smoke_case
+    service, run, _, output_parent = real_smoke_case
     if failure_stage == "parent_directory":
         output_parent.parents[1].write_text("not a directory", encoding="utf-8")
     else:
@@ -181,7 +185,7 @@ def test_output_setup_failure_closes_real_imported_service(
 
         monkeypatch.setattr(smoke_script.tempfile, "mkdtemp", fail_allocation)
 
-    result = smoke_script.run_fixture_smoke(fixture)
+    result = run()
     assert service.is_closed
     assert result.status == "failed"
     assert not result.artifacts_reloaded and result.dataset_count == 0
@@ -377,7 +381,9 @@ def test_misplaced_boundary_fixture_is_rejected_before_training(
     monkeypatch.setattr(
         smoke_script,
         "run_fixture_smoke",
-        lambda fixture: pytest.fail("ran a fixture before validating groups"),
+        lambda fixture, repo_root: pytest.fail(
+            "ran a fixture before validating groups"
+        ),
     )
     with pytest.raises(ValueError, match="unexpected public fixture group"):
         build_snapshot()
@@ -411,7 +417,9 @@ def test_strict_snapshot_rejects_duplicate_case_after_failure_then_pass(
         artifacts_reloaded=False,
     )
     runs = iter([failed, *public_runner_rows.values()])
-    monkeypatch.setattr(smoke_script, "run_fixture_smoke", lambda fixture: next(runs))
+    monkeypatch.setattr(
+        smoke_script, "run_fixture_smoke", lambda fixture, repo_root: next(runs)
+    )
     summary = build_snapshot()["summary"]
     assert summary["duplicate_configured_case_ids"] == ["physionet-edf"]
     assert summary["duplicate_result_case_ids"] == ["physionet-edf"]
@@ -470,3 +478,12 @@ def test_strict_smoke_rejects_training_without_real_artifact_reload(public_runne
     ]
     assert summary["passed_required_case_count"] == 2
     assert summary["all_required_passed"] is False
+
+
+def test_snapshot_checks_the_fixture_directory_it_reports(tmp_path):
+    snapshot = build_snapshot(tmp_path)
+    public = tmp_path / "tests/fixtures/data/public"
+    assert snapshot["public_data_dir"] == str(public)
+    assert snapshot["summary"]["missing"] == len(REQUIRED_PUBLIC_SMOKE_CASE_IDS)
+    for row in snapshot["results"]:
+        assert str(public / row["filename"]) in row["message"]

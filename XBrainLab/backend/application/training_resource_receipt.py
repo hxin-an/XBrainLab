@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
+from XBrainLab.backend.training.model_holder import pretrained_weight_file
 from XBrainLab.backend.utils.check import bounded_sample_indices
 
 from .commands import TrainCommand
-from .resource_guard import (
-    ResourcePreflightResult,
-    read_optional_resource_input,
-)
+from .resource_preflight import ResourcePreflightResult
 from .resource_receipt import (
     DEFAULT_RESOURCE_RECEIPT_LIMIT,
     DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
@@ -21,6 +18,7 @@ from .resource_receipt import (
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
+from .training_resource_estimation import read_optional_resource_input
 from .training_runtime import TrainingRuntimeContext
 from .training_snapshot import (
     model_name,
@@ -55,7 +53,7 @@ class TrainingResourceReceiptAuthority(PreflightReceiptAuthority):
     ) -> ResourcePreflightResult:
         """Attach deterministic fingerprints without issuing a token."""
         configuration_fingerprint = _configuration_fingerprint(command, context)
-        preflight_fingerprint = _preflight_fingerprint(preflight)
+        preflight_fingerprint = fingerprint_resource_preflight(preflight)
         scope_fingerprint = fingerprint_resource_scope(
             {
                 "command": "start_training",
@@ -329,7 +327,7 @@ def _resource_fingerprint_revision(value: Any) -> Any:
 def _path_descriptor(value: Any) -> dict[str, Any] | None:
     if value is None or value == "":
         return None
-    path = Path(str(value)).expanduser()
+    path = pretrained_weight_file(str(value))
     descriptor: dict[str, Any] = {"path": str(path.resolve(strict=False))}
     try:
         stat = path.stat()
@@ -347,18 +345,6 @@ def _path_descriptor(value: Any) -> dict[str, Any] | None:
         }
     )
     return descriptor
-
-
-def _preflight_fingerprint(preflight: ResourcePreflightResult) -> str:
-    return fingerprint_resource_preflight(
-        {
-            "risk_level": preflight.risk_level.value,
-            "issue_count": len(preflight.issues),
-            "warning_count": len(preflight.warnings),
-            "unknown_count": len(preflight.unknowns),
-            "diagnostics": preflight.diagnostics,
-        }
-    )
 
 
 def _safe_int(value: Any) -> int | None:

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
-from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import MagicMock
+from time import monotonic
+from typing import Any, TypeVar
 
 import numpy as np
 import torch
 
 from tests.interpretation_choices import class_value_decisions
+from tests.split_data import split_epochs
 from tests.unit.backend.application.preprocess_test_support import (
     _minimal_raw,
 )
@@ -27,15 +29,19 @@ from XBrainLab.backend.application import (
     ScanSourceCommand,
     ValidateInterpretationCommand,
 )
-from XBrainLab.backend.dataset.epochs import Epochs, EpochWindowProvenance
+from XBrainLab.backend.dataset.dataset import Dataset
+from XBrainLab.backend.dataset.epochs import Epochs
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.load_data import internal_events
+from XBrainLab.backend.splitting.config import DataSplittingConfig
+from XBrainLab.backend.splitting.options import TrainingType
 from XBrainLab.backend.study import Study
 from XBrainLab.backend.training.model_holder import ModelHolder
 from XBrainLab.backend.training.option import TrainingOption
 from XBrainLab.backend.training.record import TrainRecord
-from XBrainLab.backend.training.record.train import _off_class_weighting
 from XBrainLab.backend.training.state import (
+    PostTrainingSaliencyPhase,
+    PostTrainingSaliencyStatus,
     TrainingOutcomeState,
     TrainingRunIdentity,
     TrainingTerminalOutcome,
@@ -44,6 +50,30 @@ from XBrainLab.backend.training.trainer import Trainer
 from XBrainLab.backend.training.training_plan import TrainingPlanHolder
 
 THREAD_WATCHDOG_SECONDS = 5.0
+_T = TypeVar("_T")
+
+
+def while_command_locked(
+    service: ApplicationService, call: Callable[[], _T], *, timeout: float = 0.2
+) -> _T:
+    """Run on another thread. Release the lock before joining even on timeout."""
+    with ThreadPoolExecutor(max_workers=1) as pool, service._command_lock:
+        pool.submit(monotonic).result(timeout=THREAD_WATCHDOG_SECONDS)
+        started = monotonic()
+        result = pool.submit(call).result(timeout=timeout)
+        assert monotonic() - started < timeout
+        return result
+
+
+def _cancelled_saliency() -> PostTrainingSaliencyStatus:
+    return PostTrainingSaliencyStatus(
+        phase=PostTrainingSaliencyPhase.CANCELLED,
+        generation=1,
+        run=TrainingRunIdentity(trainer_id="trainer-1", run_id=1),
+        training_generation=None,
+        methods=("Gradient",),
+        message="Automatic saliency was cancelled.",
+    )
 
 
 @contextmanager
@@ -90,10 +120,11 @@ def _review_rest_recording(service: ApplicationService, eeg: Path, subject="subj
 def _use_test_raw_factory(
     service: ApplicationService,
     loaded: Raw | dict[str, Raw] | None = None,
-) -> MagicMock:
-    """Install the real detached-import seam without mocking Study mutation."""
+) -> list[str]:
+    reads: list[str] = []
 
     def load(path: str) -> Raw:
+        reads.append(path)
         if isinstance(loaded, dict):
             selected = loaded.get(str(path)) or loaded.get(Path(path).name)
             if selected is not None:
@@ -102,9 +133,8 @@ def _use_test_raw_factory(
             return loaded
         return _minimal_raw(Path(path))
 
-    load_mock = MagicMock(side_effect=load)
-    service.dataset._read_recording = load_mock
-    return load_mock
+    service.dataset._read_recording = load
+    return reads
 
 
 def _recording_service(loaded: Raw | dict[str, Raw] | None = None):
@@ -148,43 +178,18 @@ def _publish_mock_training_identity(service: ApplicationService) -> None:
 
 
 def _positive_epoch_data() -> Epochs:
-    labels = np.array([0, 1, 0, 1, 0, 1], dtype=int)
-    event_names = ("Left hand", "Right hand")
-    epoch_data = Epochs([])
-    epoch_data.data = np.zeros((len(labels), 2, 16), dtype=np.float32)
-    epoch_data.event_id = {
-        name: identifier for identifier, name in enumerate(event_names)
-    }
-    epoch_data.label_map = {
-        identifier: name for name, identifier in epoch_data.event_id.items()
-    }
-    epoch_data.label = labels
-    epoch_data.subject = np.zeros(len(labels), dtype=int)
-    epoch_data.session = np.zeros(len(labels), dtype=int)
-    epoch_data.idx = np.arange(len(labels), dtype=int)
-    epoch_data.trial_group = np.arange(len(labels), dtype=int)
-    epoch_data.subject_map = {0: "S01"}
-    epoch_data.session_map = {0: "001"}
-    epoch_data.ch_names = ["C3", "C4"]
-    epoch_data.sfreq = 128.0
-    epoch_data.epoch_window_provenance = tuple(
-        EpochWindowProvenance(
-            source_recording_id=f"content-sha256:{'a' * 64}",
-            event_sample=index * 32,
-            window_start_sample=index * 32,
-            window_end_sample_exclusive=index * 32 + 16,
-            source_sfreq=128.0,
-            epoch_sfreq=128.0,
-            tmin_seconds=0.0,
-            tmax_seconds=15 / 128,
-            source_coordinates_verified=True,
-        )
-        for index in range(len(labels))
+    return split_epochs(
+        stride=32,
+        samples=16,
+        class_names=("Left hand", "Right hand"),
+        pairs=3,
+        recording_id=f"content-sha256:{'a' * 64}",
     )
-    return epoch_data
 
 
-def _saliency_recompute_service() -> tuple[
+def _saliency_recompute_service(
+    tmp_path: Path,
+) -> tuple[
     ApplicationService,
     Trainer,
     TrainingPlanHolder,
@@ -192,48 +197,28 @@ def _saliency_recompute_service() -> tuple[
     object,
 ]:
     service = ApplicationService(Study())
-    option = _valid_training_option(batch_size=1)
+    option = TrainingOption(**cpu_option_args(str(tmp_path), bs=1))
     model_holder = ModelHolder(
-        lambda **_: torch.nn.Linear(1, 1, bias=False),
+        lambda **_: torch.nn.Sequential(
+            torch.nn.Flatten(), torch.nn.Linear(32, 2, bias=False)
+        ),
         {},
         model_id="EEGNet",
         display_name="EEGNet",
     )
-    epoch_data = _positive_epoch_data()
-    labels = np.asarray(epoch_data.get_label_list())
-    old_eval_record = prediction_record(labels, np.eye(2)[labels], split="test")
-    sample_count = len(labels)
-    dataset = SimpleNamespace(
-        get_name=lambda: "saliency-dataset",
-        get_epoch_data=lambda: epoch_data,
-        get_test_len=lambda: sample_count,
-        get_val_len=lambda: 0,
-        train_mask=np.ones(sample_count, dtype=bool),
-        val_mask=np.zeros(sample_count, dtype=bool),
-        test_mask=np.ones(sample_count, dtype=bool),
+    epochs = split_epochs(
+        stride=32, samples=16, class_names=("Left hand", "Right hand")
     )
-    record = object.__new__(TrainRecord)
-    record._state_tracker = None
+    dataset = Dataset(epochs, DataSplittingConfig(TrainingType.FULL, False, [], []))
+    dataset.set_name("saliency-dataset")
+    dataset.set_test(np.arange(12) >= 6)
+    dataset.set_remaining_to_train()
+    holder = TrainingPlanHolder(model_holder, dataset, option, {"Gradient": {}})
+    record = holder.train_record_list[0]
     record.epoch = option.epoch
-    record.option = option
+    labels = np.asarray(epochs.get_label_list())[dataset.test_mask]
+    old_eval_record = prediction_record(labels, np.eye(2)[labels], split="test")
     record.eval_record = old_eval_record
-    record.model = model_holder.get_model(epoch_data.get_model_args())
-    record.repeat = 0
-    record.seed = option.get_seed_for_repeat(record.repeat)
-    record.plan_id = "saliency-plan"
-    record.model_identity = model_holder.catalog_identity
-    record.class_weighting = _off_class_weighting()
-
-    holder = object.__new__(TrainingPlanHolder)
-    holder.model_holder = model_holder
-    holder.dataset = cast(Any, dataset)
-    holder.option = option
-    holder.plan_id = "saliency-plan"
-    holder.saliency_params = {"Gradient": {}}
-    holder.train_record_list = [record]
-    holder._state_tracker = None
-    holder._interrupt = Event()
-    holder.error = None
     holder.status = "Done"
     trainer = Trainer([holder])
     service.study.training_manager.apply_configuration(
@@ -321,20 +306,10 @@ class _RecoveryBlockingPlan(_SlowCancellationPlan):
         return "Blocking plan"
 
 
-def _raw_mock():
-    raw = MagicMock(spec=Raw)
-    raw.get_filename.return_value = "sample.fif"
-    raw.get_filepath.return_value = "/tmp/sample.fif"
-    raw.get_subject_name.return_value = "S01"
-    raw.get_session_name.return_value = "001"
-    raw.get_nchan.return_value = 2
-    raw.get_sfreq.return_value = 100.0
-    raw.get_epoch_duration.return_value = 100
-    raw.is_raw.return_value = True
-    mne_raw = MagicMock()
-    mne_raw.ch_names = ["C3", "C4"]
-    mne_raw.annotations = []
-    raw.get_mne.return_value = mne_raw
+def _sample_recording(filename: str = "sample.fif") -> Raw:
+    raw = _minimal_raw(Path("/tmp") / filename, channel_names=("C3", "C4"))
+    raw.set_subject_name("S01")
+    raw.set_session_name("001")
     return raw
 
 
@@ -411,3 +386,21 @@ def mixed_placement_sources(tmp_path: Path, monkeypatch):
         },
     }
     return first, second, {"label_carrier_choices": carriers}
+
+
+def _use_trainer_for_plan_generation(
+    service: ApplicationService, trainer: Trainer
+) -> None:
+    def generate_plan(*, force_update: bool = False, append: bool = False) -> None:
+        service.study.training_manager.trainer = trainer
+
+    service.study.generate_plan = generate_plan  # type: ignore[method-assign]
+
+
+def _configured_training_service() -> ApplicationService:
+    service = ApplicationService(Study())
+    _prepare_saved_training_split(service)
+    service.study.training_manager.apply_configuration(
+        model_holder=_valid_model_holder(), training_option=_valid_training_option()
+    )
+    return service

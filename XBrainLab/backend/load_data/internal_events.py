@@ -72,53 +72,9 @@ def build_internal_event_preview(
     file_identities = [resolved_path_identity(item) for item in event_files]
     file_names = [Path(item).name or str(item) for item in event_files]
     display_names = dict(zip(file_identities, file_names, strict=True))
-    aggregates: dict[str, dict[str, Any]] = {}
-    scan_warnings: list[str] = []
-    for file_path, file_identity in zip(
-        event_files,
-        file_identities,
-        strict=True,
-    ):
-        try:
-            guard = (
-                resource_reader.guard(
-                    [file_path],
-                    purpose="embedded EEG event preview",
-                )
-                if resource_reader is not None
-                else contextlib.nullcontext()
-            )
-            with guard:
-                payload = _read_internal_events_for_file(file_path)
-        except PreconditionError:
-            raise
-        except Exception as exc:  # pragma: no cover - covered through caller payload
-            scan_warnings.append(_scan_warning(file_path, exc))
-            continue
-
-        # Only the reader creates this mapping. Event names are data, even
-        # when they happen to match a preview diagnostic key.
-        for code, row in payload["events"].items():
-            stats = aggregates.setdefault(
-                code,
-                {
-                    "code": code,
-                    "total_count": 0,
-                    "file_counts": {},
-                    "descriptions": set(),
-                    "suffixes": set(),
-                },
-            )
-            count = int(row["count"])
-            stats["total_count"] += count
-            stats["file_counts"][file_identity] = (
-                int(stats["file_counts"].get(file_identity, 0)) + count
-            )
-            description = str(row.get("description") or "").strip()
-            if description:
-                stats["descriptions"].add(description)
-            stats["suffixes"].add(_file_suffix(file_path))
-
+    aggregates, scan_warnings = _collect_event_counts(
+        event_files, file_identities, resource_reader
+    )
     candidate_rows: list[dict[str, Any]] = []
     not_used_rows: list[dict[str, Any]] = []
     semantics_by_code = {
@@ -164,7 +120,7 @@ def _read_internal_events_for_file(path: str) -> dict[str, Any]:
 
     mne_object = _read_mne_object(path, mne)
     try:
-        return {"events": _events_from_mne_object(mne_object, mne)}
+        return {"events": _events_from_mne_object(mne_object)}
     finally:
         with contextlib.suppress(Exception):
             close = getattr(mne_object, "close", None)
@@ -204,63 +160,35 @@ def _read_mne_object(path: str, mne: Any) -> Any:
     raise ValueError(f"Unsupported internal event source: {path}")
 
 
-def _events_from_mne_object(mne_object: Any, mne: Any) -> dict[str, dict[str, Any]]:
-    rows: dict[str, dict[str, Any]] = {}
-    _add_annotation_events(rows, mne_object, mne)
-    if not rows:
-        _add_epoch_events(rows, mne_object)
-    if not rows:
-        _add_stim_channel_events(rows, mne_object, mne)
-    return rows
-
-
-def _add_annotation_events(rows: dict[str, dict[str, Any]], mne_object: Any, mne: Any):
+def reviewed_recording_events(mne_object: Any) -> tuple[Any, dict[int, str]]:
+    """Read the same event stream during Preview and event-code Apply."""
+    mne = importlib.import_module("mne")
     annotations = getattr(mne_object, "annotations", None)
-    if annotations is None or len(annotations) == 0:
-        return
-    try:
-        events, event_id = mne.events_from_annotations(
-            mne_object,
-            verbose="ERROR",
-        )
-    except Exception:
-        return
-    _add_named_events(rows, events[:, 2].tolist(), event_id)
-
-
-def _add_epoch_events(rows: dict[str, dict[str, Any]], mne_object: Any) -> None:
+    if annotations is not None and len(annotations):
+        with contextlib.suppress(Exception):
+            events, names = mne.events_from_annotations(mne_object, verbose="ERROR")
+            if len(events):
+                return events, {int(value): str(key) for key, value in names.items()}
     events = getattr(mne_object, "events", None)
-    if events is None:
-        return
+    if events is not None and len(events):
+        names = getattr(mne_object, "event_id", {}) or {}
+        return events, {int(value): str(key) for key, value in names.items()}
     try:
-        values = events[:, 2].tolist()
-    except Exception:
-        return
-    _add_named_events(rows, values, getattr(mne_object, "event_id", {}) or {})
+        return mne.find_events(mne_object, shortest_event=1, verbose="ERROR"), {}
+    except ValueError:
+        # A recording without a stimulus channel has no embedded markers.
+        return (), {}
 
 
-def _add_named_events(
-    rows: dict[str, dict[str, Any]], values: list[int], event_id: dict[str, int]
-) -> None:
-    id_to_description = {int(value): str(key) for key, value in event_id.items()}
-    for event_value in values:
-        description = id_to_description.get(int(event_value), str(event_value))
-        code = _event_code_from_description(description, fallback=str(event_value))
+def _events_from_mne_object(mne_object: Any) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    events, descriptions = reviewed_recording_events(mne_object)
+    for event in events:
+        value = int(event[2])
+        description = descriptions.get(value, str(value))
+        code = event_code_from_description(description, fallback=str(value))
         _increment_event_row(rows, code, description)
-
-
-def _add_stim_channel_events(
-    rows: dict[str, dict[str, Any]],
-    mne_object: Any,
-    mne: Any,
-) -> None:
-    try:
-        events = mne.find_events(mne_object, shortest_event=1, verbose="ERROR")
-    except Exception:
-        return
-    for event_value in events[:, 2].tolist():
-        text = str(int(event_value))
-        _increment_event_row(rows, text, text)
+    return rows
 
 
 def _increment_event_row(
@@ -277,7 +205,7 @@ def _increment_event_row(
     row["count"] += 1
 
 
-def _event_code_from_description(description: str, *, fallback: str = "") -> str:
+def event_code_from_description(description: str, *, fallback: str = "") -> str:
     text = str(description or "").strip()
     number = decimal_event_code(text)
     if number is not None:
@@ -574,6 +502,16 @@ def _pattern_status(
     return "No internal events detected"
 
 
+def _file_mapping_keys(mappings: Iterable[str]) -> dict[str, str | None]:
+    """Index full paths only. Conflicting spellings still require an exact key."""
+    keys: dict[str, str | None] = {}
+    for key in mappings:
+        if key != path_basename(key):
+            identity = normalized_path_identity(key)
+            keys[identity] = None if identity in keys else key
+    return keys
+
+
 def resolve_run_event_mappings(
     selected_files: list[str],
     mappings: dict[str, dict[str, str]],
@@ -587,19 +525,26 @@ def resolve_run_event_mappings(
     Exact recording paths precede unique basenames, paired carriers, and unique
     run aliases. A basename or run shared by recordings is never an identity.
     """
+    path_keys = _file_mapping_keys(mappings)
+
+    def key_for(path: str) -> str:
+        if path in mappings:
+            return path
+        return path_keys.get(normalized_path_identity(path)) or path
+
     names = Counter(path_basename(path).casefold() for path in selected_files)
     carrier_names = Counter(path_basename(path).casefold() for path in label_carriers)
     runs = _run_tokens_for_files(selected_files, metadata)
     run_counts = Counter(runs.values())
     result: dict[str, dict[str, str]] = {}
     for path in selected_files:
-        keys = [path]
+        keys = [key_for(path)]
         name = path_basename(path)
         if names[name.casefold()] == 1:
             keys.append(name)
         carrier = (carrier_targets or {}).get(path, "")
         if carrier:
-            keys.append(carrier)
+            keys.append(key_for(carrier))
             carrier_name = path_basename(carrier)
             if carrier_names[carrier_name.casefold()] == 1:
                 keys.append(carrier_name)
@@ -677,3 +622,54 @@ def _scan_warning(file_path: str, exc: Exception) -> str:
         "Could not inspect internal EEG events for "
         f"{Path(file_path).name}: {type(exc).__name__}: {exc}"
     )
+
+
+def _collect_event_counts(
+    event_files: list[str],
+    file_identities: list[str],
+    resource_reader: AdmittedResourceReader | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    aggregates: dict[str, dict[str, Any]] = {}
+    scan_warnings: list[str] = []
+    for file_path, file_identity in zip(event_files, file_identities, strict=True):
+        try:
+            guard = (
+                resource_reader.guard(
+                    [file_path],
+                    purpose="embedded EEG event preview",
+                )
+                if resource_reader is not None
+                else contextlib.nullcontext()
+            )
+            with guard:
+                payload = _read_internal_events_for_file(file_path)
+        except PreconditionError:
+            raise
+        except Exception as exc:  # pragma: no cover - covered through caller payload
+            scan_warnings.append(_scan_warning(file_path, exc))
+            continue
+
+        # Only the reader creates this mapping. Event names are data, even
+        # when they happen to match a preview diagnostic key.
+        for code, row in payload["events"].items():
+            stats = aggregates.setdefault(
+                code,
+                {
+                    "code": code,
+                    "total_count": 0,
+                    "file_counts": {},
+                    "descriptions": set(),
+                    "suffixes": set(),
+                },
+            )
+            count = int(row["count"])
+            stats["total_count"] += count
+            stats["file_counts"][file_identity] = (
+                int(stats["file_counts"].get(file_identity, 0)) + count
+            )
+            description = str(row.get("description") or "").strip()
+            if description:
+                stats["descriptions"].add(description)
+            stats["suffixes"].add(_file_suffix(file_path))
+
+    return aggregates, scan_warnings

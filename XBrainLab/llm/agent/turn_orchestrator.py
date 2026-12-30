@@ -92,22 +92,15 @@ class AssistantTurnOrchestrator:
         phase: AssistantGenerationDispatchPhase,
     ) -> bool:
         """Accept only ordered dispatch transitions for the active generation."""
-        if (
-            generation_id != self.active_generation_id
-            or self.cancelled
-            or phase
-            not in {
-                AssistantGenerationDispatchPhase.ACCEPTED,
-                AssistantGenerationDispatchPhase.STARTED,
-            }
-        ):
+        if generation_id != self.active_generation_id or self.cancelled:
             return False
-        if phase is AssistantGenerationDispatchPhase.ACCEPTED:
-            if self.dispatch_phase is not None:
-                return False
-            self.dispatch_phase = phase
-            return True
-        if self.dispatch_phase is not AssistantGenerationDispatchPhase.ACCEPTED:
+        if self.dispatch_phase is None:
+            expected = AssistantGenerationDispatchPhase.ACCEPTED
+        elif self.dispatch_phase is AssistantGenerationDispatchPhase.ACCEPTED:
+            expected = AssistantGenerationDispatchPhase.STARTED
+        else:
+            return False
+        if phase is not expected:
             return False
         self.dispatch_phase = phase
         return True
@@ -120,10 +113,7 @@ class AssistantTurnOrchestrator:
         """Commit one terminal while preserving cancellation priority."""
         if generation_id != self.active_generation_id:
             return False
-        if self.cancelled:
-            if phase is not AssistantGenerationEventPhase.CANCELLED:
-                return False
-        elif phase is AssistantGenerationEventPhase.CANCELLED:
+        if self.cancelled != (phase is AssistantGenerationEventPhase.CANCELLED):
             return False
         self.active_generation_id = None
         self.dispatch_phase = None
@@ -175,10 +165,6 @@ class AssistantTurnOrchestrator:
         self.active_generation_id = None
         self.dispatch_phase = None
         self.dispatch_in_progress = False
-        self.reset_for_user_turn()
-
-    def reset_conversation(self) -> None:
-        """Reset non-active turn state after the host has admitted a reset."""
         self.reset_for_user_turn()
 
     def reset_for_shutdown(self) -> None:

@@ -7,11 +7,16 @@ from tests.integration.backend.training_inputs import (
     one_epoch,
     write_synthetic_raw_fif,
 )
+from XBrainLab.backend.application import APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT
+from XBrainLab.backend.application import service as application
 from XBrainLab.backend.application.commands import (
     ApplyInterpretationCommand,
+    ConfigureTrainingCommand,
     EvaluateCommand,
+    NewSessionCommand,
     PreprocessCommand,
     PreviewInterpretationCommand,
+    QueryStateCommand,
     ReviewInterpretationCommand,
     SaliencyCommand,
     ScanSourceCommand,
@@ -21,6 +26,10 @@ from XBrainLab.backend.application.commands import (
 from XBrainLab.backend.application.errors import (
     ConfirmationRequiredError,
     PreconditionError,
+)
+from XBrainLab.backend.application.resource_guard import (
+    ResourceConfirmationRequiredError,
+    ResourcePreflightResult,
 )
 
 
@@ -50,8 +59,30 @@ def _configure_training(session, tmp_path):
 
 
 @pytest.mark.parametrize("target", ["live", "staged"])
+def test_script_transfer_rejects_a_write_on_either_study(studies, monkeypatch, target):
+    live, staged = studies
+    service = live if target == "live" else staged
+    prepare = service.interpretation.prepare_interpretation_discovery
+    prior = live.study.loaded_data_list[0]
+    incoming = staged.study.loaded_data_list[0]
+
+    def try_transfer(plan):
+        with pytest.raises(PreconditionError, match="active operation"):
+            scripts.apply_script(live, staged, live.get_view_publication().generation)
+        return prepare(plan)
+
+    monkeypatch.setattr(
+        service.interpretation, "prepare_interpretation_discovery", try_transfer
+    )
+    result = service.execute(ScanSourceCommand(str(prior.get_filepath())))
+    assert result.ok, result.message
+    assert live.study.loaded_data_list[0] is prior
+    assert staged.study.loaded_data_list[0] is incoming
+
+
+@pytest.mark.parametrize("target", ["live", "staged"])
 @pytest.mark.parametrize("failed", [False, True])
-def test_scan_from_before_script_transfer_cannot_publish_afterwards(
+def test_catalog_scan_from_before_script_transfer_cannot_publish_afterwards(
     tmp_path, monkeypatch, target, failed
 ):
     path = tmp_path / "previous-raw.fif"
@@ -73,7 +104,7 @@ def test_scan_from_before_script_transfer_cannot_publish_afterwards(
             "prepare_interpretation_discovery",
             transfer_before_commit,
         )
-        result = service.execute(ScanSourceCommand(str(path)))
+        result = service.execute(ScanSourceCommand(str(path), catalog_only=True))
         diagnostic = (
             "detached_prepare_failed_after_concurrent_change"
             if failed
@@ -82,6 +113,33 @@ def test_scan_from_before_script_transfer_cannot_publish_afterwards(
         assert result.failed and result.diagnostics.get(diagnostic), result.message
         assert service.get_state().interpretation.latest_scan_id is None
         scripts.execute(service, ScanSourceCommand(str(path)))
+
+
+def test_saliency_warning_survives_rollback_but_expires_on_transfer(
+    studies, monkeypatch
+):
+    live, staged = studies
+    generation = live.get_view_publication().generation
+    warning = ResourcePreflightResult(
+        issues=(), warnings=("Low memory",), diagnostics={}
+    )
+
+    def pending_token(service):
+        # Hold the request and resource estimate constant across recording changes.
+        with pytest.raises(ResourceConfirmationRequiredError) as raised:
+            service.analysis._saliency_resource_admission.authorize(
+                SaliencyCommand(method="Gradient"), {"Gradient": {}}, warning
+            )
+        preflight = raised.value.diagnostics["resource_preflight"]
+        return preflight["confirmation_challenge"]["challenge_id"]
+
+    before = pending_token(live), pending_token(staged)
+    assert before[0] != before[1]
+    scripts.fail_transfer(monkeypatch, live, staged, generation)
+    assert (pending_token(live), pending_token(staged)) == before
+    scripts.apply_script(live, staged, generation)
+    assert pending_token(live) not in before
+    assert pending_token(staged) not in before
 
 
 def test_run_replaces_recordings_in_existing_service_and_fences_old_actions(studies):
@@ -112,7 +170,10 @@ def test_run_replaces_recordings_in_existing_service_and_fences_old_actions(stud
 def test_run_admission_and_verification_preserve_live_data(studies, monkeypatch):
     live, staged = studies
     assert live.execute(scripts.manual_montage()).ok
-    generation = live.get_view_publication().generation
+    assert live.execute(ConfigureTrainingCommand(model_name="missing")).failed
+    before = live.get_view_publication()
+    assert before.state.last_error is not None
+    generation = before.generation
 
     previous = live.study.loaded_data_list[0]
     pending = staged.study.loaded_data_list[0]
@@ -131,10 +192,12 @@ def test_run_admission_and_verification_preserve_live_data(studies, monkeypatch)
     assert live.study.loaded_data_list[0] is previous
     assert staged.study.loaded_data_list[0] is pending
     assert live.get_view_publication().state.electrode_layout.source == "manual"
+    assert live.get_state().last_error == before.state.last_error
     script = scripts.export(live)
     assert "set_electrode_layout(" in script
     assert live.get_view_publication().generation == generation
     scripts.apply_script(live, staged, generation, confirmed=True)
+    assert live.get_state().last_error is None
     assert not live.get_python_script_preview()[1]
 
 
@@ -187,22 +250,19 @@ def test_run_rejects_pending_review_or_busy_destination(studies):
 
 
 @pytest.mark.parametrize("scheduled_on", ["destination", "source"])
-def test_work_queued_during_script_preview_stays_with_original_recordings(
-    studies, monkeypatch, scheduled_on
+@pytest.mark.parametrize("peer", [False, True])
+def test_queued_work_stays_with_original_recordings(
+    studies, scheduled_on, peer, request
 ):
     live, staged = studies
     target = live if scheduled_on == "destination" else staged
+    if peer:
+        target = application.ApplicationService(target.study)
+        request.addfinalizer(target.close)
     original = target.study.preprocessed_data_list[0].get_filepath()
     generation = live.get_view_publication().generation
-    preview = staged.get_python_script_preview
     command = PreprocessCommand("resample", rate=60)
-
-    def schedule_after_preview():
-        result = preview()
-        target.begin_owned_operation(command)
-        return result
-
-    monkeypatch.setattr(staged, "get_python_script_preview", schedule_after_preview)
+    target.begin_owned_operation(command)
     with pytest.raises(PreconditionError, match="active operation"):
         scripts.apply_script(live, staged, generation)
     (pending,) = target.owned_work.active_snapshots()
@@ -212,6 +272,31 @@ def test_work_queued_during_script_preview_stays_with_original_recordings(
     assert recording.get_mne().info["sfreq"] == 60
 
 
+def test_script_observer_can_read_but_cannot_replace_either_study(studies):
+    live, staged = studies
+    incoming = staged.study.preprocessed_data_list[0]
+    observed, conflicts = [], []
+
+    def during_delivery(publication):
+        if observed:
+            return
+        observed.append(live.get_view_publication())
+        conflicts.extend(
+            service.execute(NewSessionCommand(confirmed=True))
+            for service in (live, staged)
+        )
+
+    live.subscribe(APPLICATION_VIEW_PUBLICATION_CHANGED_EVENT, during_delivery)
+    scripts.apply_script(live, staged, live.get_view_publication().generation)
+
+    assert observed == [live.get_view_publication()]
+    assert len(conflicts) == 2
+    assert all(result.diagnostics.get("application_busy") for result in conflicts)
+    assert live.study.preprocessed_data_list[0] is incoming
+    assert not staged.study.loaded_data_list
+    assert live.execute(NewSessionCommand(confirmed=True)).ok
+
+
 def test_work_cannot_queue_against_either_study_during_script_publication(
     studies, monkeypatch
 ):
@@ -219,20 +304,20 @@ def test_work_cannot_queue_against_either_study_during_script_publication(
 
     live, staged = studies
     command = PreprocessCommand("resample", rate=60)
-    verify = live._verify_script_replacement
+    verify = live._view_coordinator.refresh_strict
 
     def check_admission():
         for service in (live, staged):
             with pytest.raises(PreconditionError, match="active operation"):
                 service.begin_owned_operation(command)
 
-    with ThreadPoolExecutor(max_workers=1) as worker:
+    with ThreadPoolExecutor(max_workers=1) as worker, monkeypatch.context() as patch:
 
         def verify_while_scheduling():
             worker.submit(check_admission).result(timeout=2)
-            verify()
+            return verify()
 
-        monkeypatch.setattr(live, "_verify_script_replacement", verify_while_scheduling)
+        patch.setattr(live._view_coordinator, "refresh_strict", verify_while_scheduling)
         scripts.apply_script(live, staged, live.get_view_publication().generation)
     assert not staged.study.loaded_data_list
     for service in (live, staged):
@@ -382,3 +467,46 @@ def test_configured_study_before_import_roundtrips_and_cannot_silently_clear_eeg
             scripts.apply_script(
                 dest, configured, dest.get_view_publication().generation
             )
+
+
+@pytest.mark.parametrize("changed", ["source", "destination"])
+@pytest.mark.parametrize("closed", [False, True])
+def test_script_transfer_rechecks_shared_study_before_replacement(changed, closed):
+    with scripts.analysis() as (_, live), scripts.analysis() as (_, staged):
+        scripts.execute(
+            staged,
+            ConfigureTrainingCommand(
+                epoch=2, batch_size=4, learning_rate=0.001, device="cpu"
+            ),
+        )
+        generation = live.get_view_publication().generation
+        target = staged if changed == "source" else live
+        other = application.ApplicationService(target.study)
+        try:
+            scripts.execute(other, ConfigureTrainingCommand(model_name="EEGNet"))
+            if closed:
+                other.close()
+                assert target.get_state().training.has_model
+                assert target.execute(
+                    ConfigureTrainingCommand(model_name="missing")
+                ).failed
+            with pytest.raises(PreconditionError):
+                scripts.apply_script(live, staged, generation)
+            assert target.get_state().training.has_model
+            assert not live.get_state().training.has_training_option
+        finally:
+            other.close()
+
+
+def test_script_transfer_allows_a_peer_read_of_the_staged_session(studies):
+    live, staged = studies
+    peer = application.ApplicationService(staged.study)
+    try:
+        assert peer.execute(QueryStateCommand()).ok
+        expected = staged.study.loaded_data_list[0]
+        scripts.apply_script(
+            live, staged, live.get_view_publication().generation, confirmed=True
+        )
+        assert live.study.loaded_data_list[0] is expected
+    finally:
+        peer.close()

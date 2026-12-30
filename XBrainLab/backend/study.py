@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from itertools import count
-from threading import Lock, RLock
+from threading import Lock, RLock, Thread
 from typing import TYPE_CHECKING
+from weakref import ReferenceType
 
 from .application.saliency_state import VisualizationStateService
 from .data_manager import DataManager
@@ -17,6 +20,7 @@ from .utils.logger import logger
 
 if TYPE_CHECKING:
     from .application.service import ApplicationService
+    from .application.study_session import _StudySession
     from .dataset.dataset import Dataset
     from .dataset.epochs import Epochs
     from .dataset.recording import Raw
@@ -35,8 +39,14 @@ class Study:
     """
 
     def __init__(self) -> None:
+        # A write spans unlocked preparation and publication, even across services.
+        self._application_writer = Lock()
         self._application_command_lock = RLock()
-        self._synchronous_training_lifecycle_lock = Lock()
+        self._application_mutating = False
+        self._publication_deferred = False
+        # Close and startup serialize here. Worker waits run outside both locks.
+        self._training_startup_lock = Lock()
+        self._application_writer_thread: Thread | None = None
         self.data_manager = DataManager()
         self.training_manager = TrainingManager()
         self.dataset_state_service = DatasetStateService(self)
@@ -48,11 +58,23 @@ class Study:
 
         self._application_service: ApplicationService | None = None
         self._application_service_lock = RLock()
+        self._application_session: ReferenceType[_StudySession] | None = None
         # Confirmations can outlive a service. Never reuse a generation when
         # the same Study opens a replacement service.
         self._application_view_generations = count(1)
 
         logger.info("Study initialized (with DataManager + TrainingManager)")
+
+    @contextmanager
+    def _defer_publication(self, *, mutating: bool = False) -> Iterator[None]:
+        """Under the command lock, nested reads inherit the outer write fence."""
+        previous = self._application_mutating, self._publication_deferred
+        self._application_mutating |= mutating
+        self._publication_deferred = True
+        try:
+            yield
+        finally:
+            self._application_mutating, self._publication_deferred = previous
 
     @property
     def loaded_data_list(self) -> list[Raw]:

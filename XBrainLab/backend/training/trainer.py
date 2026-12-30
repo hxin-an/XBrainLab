@@ -47,44 +47,20 @@ class TrainerStartupSnapshot:
     progress_text: Status | str
     run_sequence: int
     terminal_outcome: TrainingTerminalOutcome
-    active_run_start_index: int
-    active_run_end_index: int
     interrupt_requested: bool
 
 
 class Trainer:
-    """Class for storing training options and training models
-
-    Attributes:
-        interrupt: bool
-            Whether to interrupt training
-        progress_text: :class:`Status`
-            Training progress
-        training_plan_holders: List[:class:`TrainingPlanHolder`]
-            List of training plan holders
-        job_thread: :class:`threading.Thread`
-            Thread for training in background
-
-    """
+    """Run one admitted interval of an append-only queue at a time."""
 
     def __init__(self, training_plan_holders: list[TrainingPlanHolder]):
-        """Initialize the trainer with a list of training plan holders.
-
-        Args:
-            training_plan_holders: List of :class:`TrainingPlanHolder` instances
-                to be executed sequentially.
-
-        Raises:
-            TypeError: If any element is not a :class:`TrainingPlanHolder`.
-
-        """
         validate_list_type(
             training_plan_holders,
             TrainingPlanHolder,
             "training_plan_holders",
         )
-        self._state_lock = threading.RLock()
         self._state_tracker = TrainingStateTracker()
+        self._state_lock = self._state_tracker.lock
         self._interrupt = threading.Event()
         self._trainer_id = uuid4().hex
         self._run_sequence = 0
@@ -94,15 +70,9 @@ class Trainer:
         self.progress_text: Status | str = Status.PENDING
         self.training_plan_holders = list(training_plan_holders)
         self.current_idx = 0
-        self._active_run_start_index = 0
-        self._active_run_end_index = 0
         self.job_thread: threading.Thread | None = None
         for holder in self.training_plan_holders:
-            self._bind_plan_holder(holder)
-
-    def _bind_plan_holder(self, holder: TrainingPlanHolder) -> None:
-        """Bind nested holder/record mutations to this trainer's token."""
-        holder.bind_state_tracker(self._state_tracker)
+            holder.bind_state_tracker(self._state_tracker)
 
     def add_training_plan_holders(self, plans: list[TrainingPlanHolder]) -> None:
         """Add a list of training plans to the queue.
@@ -111,9 +81,9 @@ class Trainer:
             plans: List of :class:`TrainingPlanHolder` instances to append.
 
         """
-        with self._state_tracker.mutation(), self._state_lock:
+        with self._state_tracker.exclusive_mutation():
             for plan in plans:
-                self._bind_plan_holder(plan)
+                plan.bind_state_tracker(self._state_tracker)
             self.training_plan_holders.extend(plans)
 
     def clear_history(self) -> None:
@@ -125,7 +95,7 @@ class Trainer:
         """
         if self.is_running():
             raise RuntimeError("Cannot clear history while training is running")
-        with self._state_tracker.mutation(), self._state_lock:
+        with self._state_tracker.exclusive_mutation():
             if self.is_running():
                 raise RuntimeError("Cannot clear history while training is running")
             self.training_plan_holders = []
@@ -149,8 +119,6 @@ class Trainer:
                 progress_text=self.progress_text,
                 run_sequence=self._run_sequence,
                 terminal_outcome=self._terminal_outcome,
-                active_run_start_index=self._active_run_start_index,
-                active_run_end_index=self._active_run_end_index,
                 interrupt_requested=self._interrupt.is_set(),
             )
 
@@ -160,18 +128,16 @@ class Trainer:
             raise TypeError("snapshot must be a TrainerStartupSnapshot")
         if snapshot.trainer_id != self._trainer_id:
             raise ValueError("Trainer startup snapshot belongs to another trainer")
-        with self._state_tracker.mutation(), self._state_lock:
+        with self._state_tracker.exclusive_mutation():
             if self.is_running():
                 raise RuntimeError("Cannot restore a trainer while training is running")
             self.training_plan_holders[:] = snapshot.training_plan_holders
             for holder in self.training_plan_holders:
-                self._bind_plan_holder(holder)
+                holder.bind_state_tracker(self._state_tracker)
             self.current_idx = snapshot.current_idx
             self.progress_text = snapshot.progress_text
             self._run_sequence = snapshot.run_sequence
             self._terminal_outcome = snapshot.terminal_outcome
-            self._active_run_start_index = snapshot.active_run_start_index
-            self._active_run_end_index = snapshot.active_run_end_index
             self.job_thread = None
             if snapshot.interrupt_requested:
                 self._interrupt.set()
@@ -179,46 +145,39 @@ class Trainer:
                 self._interrupt.clear()
 
     def job(self) -> None:
-        """Execute the training job, iterating through all pending plan holders.
-
-        Runs sequentially through :attr:`training_plan_holders` starting from
-        :attr:`current_idx`. Stops early if :attr:`interrupt` is set. On
-        exception, logs the error and updates :attr:`progress_text`.
-        """
-        with self._state_tracker.mutation(), self._state_lock:
+        """Run pending plans synchronously, honoring an existing stop request."""
+        with self._state_tracker.exclusive_mutation():
             if self.is_running():
                 return
-            run = self._admit_locked()
-        self._execute(run)
+            run, plans = self._admit_locked()
+        self._execute(run, plans)
 
-    def _execute(self, run: TrainingRunIdentity) -> None:
+    def _execute(self, run: TrainingRunIdentity, plans: range) -> None:
         """Consume only the plans that were admitted with this identity."""
         outcome_state = TrainingOutcomeState.COMPLETED
         outcome_detail: str | None = None
         try:
-            while True:
-                with self._state_tracker.mutation(), self._state_lock:
-                    if self.current_idx >= self._active_run_end_index:
-                        break
+            for index in plans:
+                with self._state_tracker.exclusive_mutation():
                     if self._interrupt.is_set():
                         outcome_state = TrainingOutcomeState.CANCELLED
                         break
-                    plan_holder = self.training_plan_holders[self.current_idx]
+                    plan_holder = self.training_plan_holders[index]
                     self.progress_text = Status.TRAIN.value.format(
                         plan_holder.get_name(),
                     )
 
                 plan_holder.train()
 
-                with self._state_tracker.mutation(), self._state_lock:
-                    failure_message = self._plan_failure_message(plan_holder)
-                    if failure_message is not None:
+                with self._state_tracker.exclusive_mutation():
+                    failure_message = str(plan_holder.error or "").strip()
+                    if failure_message:
                         outcome_state = TrainingOutcomeState.FAILED
                         outcome_detail = failure_message
                         self.progress_text = f"Error: {failure_message}"
                         # Abort the current queue. A new confirmed training run
                         # can append fresh plans after the user adjusts settings.
-                        self.current_idx = self._active_run_end_index
+                        self.current_idx = plans.stop
                         break
                     if self._interrupt.is_set():
                         outcome_state = TrainingOutcomeState.CANCELLED
@@ -229,28 +188,35 @@ class Trainer:
             logger.error(error_msg, exc_info=True)
             outcome_state = TrainingOutcomeState.FAILED
             outcome_detail = str(e) or e.__class__.__name__
-            with self._state_tracker.mutation(), self._state_lock:
+            with self._state_tracker.exclusive_mutation():
                 self.progress_text = f"Error: {e}"
             if not isinstance(e, Exception):
                 raise
         finally:
-            with self._state_tracker.mutation(), self._state_lock:
+            with self._state_tracker.exclusive_mutation():
                 if (
                     outcome_state is TrainingOutcomeState.COMPLETED
                     and self._interrupt.is_set()
                 ):
                     outcome_state = TrainingOutcomeState.CANCELLED
-                if outcome_state is TrainingOutcomeState.CANCELLED:
-                    self._retire_cancelled_run_locked()
-                if outcome_state is not TrainingOutcomeState.FAILED:
-                    self.progress_text = Status.PENDING
-                self._terminal_outcome = TrainingTerminalOutcome(
-                    state=outcome_state,
-                    run=run,
-                    detail=outcome_detail,
-                )
+                self._finish_run_locked(run, plans, outcome_state, outcome_detail)
 
-    def _admit_locked(self) -> TrainingRunIdentity:
+    def _finish_run_locked(
+        self,
+        run: TrainingRunIdentity,
+        plans: range,
+        state: TrainingOutcomeState,
+        detail: str | None = None,
+    ) -> None:
+        if state is TrainingOutcomeState.CANCELLED:
+            for index in plans:
+                self.training_plan_holders[index].mark_cancelled()
+            self.current_idx = plans.stop
+        if state is not TrainingOutcomeState.FAILED:
+            self.progress_text = Status.PENDING
+        self._terminal_outcome = TrainingTerminalOutcome(state, run, detail)
+
+    def _admit_locked(self) -> tuple[TrainingRunIdentity, range]:
         """Assign a run once, before a stop request can reach the worker."""
         self.job_thread = None
         self._run_sequence += 1
@@ -258,24 +224,8 @@ class Trainer:
         self._terminal_outcome = TrainingTerminalOutcome(
             TrainingOutcomeState.RUNNING, run
         )
-        self._active_run_start_index = self.current_idx
-        self._active_run_end_index = len(self.training_plan_holders)
-        return run
-
-    def _retire_cancelled_run_locked(self) -> None:
-        """Retire every holder admitted to a cancelled run exactly once."""
-        holder_count = len(self.training_plan_holders)
-        start = max(0, min(self._active_run_start_index, holder_count))
-        end = max(start, min(self._active_run_end_index, holder_count))
-        for holder in self.training_plan_holders[start:end]:
-            holder.mark_cancelled()
-        self.current_idx = max(self.current_idx, end)
-
-    @staticmethod
-    def _plan_failure_message(plan_holder: TrainingPlanHolder) -> str | None:
-        """Return the holder's explicit failure field, never display status text."""
-        error = str(getattr(plan_holder, "error", "") or "").strip()
-        return error or None
+        # No clear or restore is allowed during a run. Appends belong to the next.
+        return run, range(self.current_idx, len(self.training_plan_holders))
 
     def run(self, interact: bool = False) -> None:
         """Start executing the training job.
@@ -289,45 +239,43 @@ class Trainer:
             return
 
         thread: threading.Thread | None = None
-        with self._state_tracker.mutation(), self._state_lock:
+        with self._state_tracker.exclusive_mutation():
             if self.is_running():
                 return
 
-            run = self._admit_locked()
+            run, plans = self._admit_locked()
             self._interrupt.clear()
             self.progress_text = Status.PENDING
-            admitted_holders = self.training_plan_holders[self.current_idx :]
         try:
             if interact:
                 thread = threading.Thread(
                     target=self._execute,
-                    args=(run,),
+                    args=(run, plans),
                     name=f"xbrainlab-training-{run.run_id}",
                     daemon=True,
                 )
-            for holder in admitted_holders:
-                holder.clear_interrupt()
+            for index in plans:
+                self.training_plan_holders[index].clear_interrupt()
             if thread is not None:
-                with self._state_tracker.mutation(), self._state_lock:
+                with self._state_tracker.exclusive_mutation():
                     if self._interrupt.is_set():
-                        self.progress_text = Status.PENDING
-                        self._retire_cancelled_run_locked()
-                        self._terminal_outcome = TrainingTerminalOutcome(
-                            TrainingOutcomeState.CANCELLED, run
+                        self._finish_run_locked(
+                            run, plans, TrainingOutcomeState.CANCELLED
                         )
                         return
                     thread.start()
                     self.job_thread = thread
                 return
         except BaseException as exc:
-            with self._state_tracker.mutation(), self._state_lock:
-                self._terminal_outcome = TrainingTerminalOutcome(
-                    state=TrainingOutcomeState.FAILED,
-                    run=run,
-                    detail=str(exc) or exc.__class__.__name__,
+            with self._state_tracker.exclusive_mutation():
+                self._finish_run_locked(
+                    run,
+                    plans,
+                    TrainingOutcomeState.FAILED,
+                    str(exc) or exc.__class__.__name__,
                 )
             raise
-        self._execute(run)
+        self._execute(run, plans)
 
     def stop(
         self,
@@ -342,23 +290,28 @@ class Trainer:
             when an exact-run request no longer names a running, unstopped run.
 
         """
-        thread, thread_alive, requested = self._set_interrupt_state(
+        thread, accepted = self._set_interrupt_state(
             require_active=True, expected_run=expected_run
         )
-        if requested is None:
+        if not accepted:
             return None
-        if not requested or thread is None or not thread_alive:
+        if thread is None:
             return True
-        if wait_timeout is not None and thread is not threading.current_thread():
-            thread.join(timeout=max(0.0, float(wait_timeout)))
-            thread_alive = thread.is_alive()
-            if not thread_alive:
-                with self._state_tracker.mutation(), self._state_lock:
-                    if self.job_thread is thread:
-                        self.job_thread = None
-        else:
-            thread_alive = thread.is_alive()
-        return not thread_alive
+        if wait_timeout is None or thread is threading.current_thread():
+            return not thread.is_alive()
+        return self._join_interrupted_worker(thread, max(0.0, float(wait_timeout)))
+
+    def _join_interrupted_worker(
+        self, thread: threading.Thread, timeout: float
+    ) -> bool:
+        """Join outside the tracker lock and retire only the worker we interrupted."""
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            return False
+        with self._state_tracker.exclusive_mutation():
+            if self.job_thread is thread:
+                self.job_thread = None
+        return True
 
     def wait_for_completion(
         self,
@@ -426,21 +379,15 @@ class Trainer:
                 ``force_update`` is ``False``.
 
         """
-        if force_update:
-            self.set_interrupt()
-            with self._state_lock:
-                thread = self.job_thread
-            if thread is not None and thread.is_alive():
-                if thread is threading.current_thread():
-                    return
-                thread.join(timeout=wait_timeout)
-                if thread.is_alive():
-                    raise RuntimeError("Training did not stop within cleanup timeout")
-                with self._state_tracker.mutation(), self._state_lock:
-                    if self.job_thread is thread:
-                        self.job_thread = None
-        elif self.is_running():
-            raise RuntimeError("Training still in progress")
+        if not force_update:
+            if self.is_running():
+                raise RuntimeError("Training still in progress")
+            return
+        thread, _ = self._set_interrupt_state(require_active=False)
+        if thread is None or thread is threading.current_thread():
+            return
+        if not self._join_interrupted_worker(thread, wait_timeout):
+            raise RuntimeError("Training did not stop within cleanup timeout")
 
     def get_training_plan_holders(self) -> list[TrainingPlanHolder]:
         """Return the list of all training plan holders.
@@ -487,23 +434,22 @@ class Trainer:
         *,
         require_active: bool,
         expected_run: TrainingRunIdentity | None = None,
-    ) -> tuple[threading.Thread | None, bool, bool | None]:
-        """Commit one stop request and return the captured worker liveness."""
-        with self._state_tracker.mutation(), self._state_lock:
+    ) -> tuple[threading.Thread | None, bool]:
+        """Capture the active worker and reject stale run-bound requests atomically."""
+        with self._state_tracker.exclusive_mutation():
             thread = self.job_thread
-            thread_alive = (
-                thread is not None and thread.is_alive() if require_active else False
-            )
-            active = not self._terminal_outcome.is_quiescent or thread_alive
+            if thread is not None and not thread.is_alive():
+                thread = None
+            active = not self._terminal_outcome.is_quiescent or thread is not None
             if expected_run is not None and (
                 not active
                 or self._terminal_outcome.run != expected_run
                 or self._terminal_outcome.state is not TrainingOutcomeState.RUNNING
                 or self._interrupt.is_set()
             ):
-                return thread, thread_alive, None
+                return None, False
             if require_active and not active:
-                return thread, thread_alive, False
+                return None, True
             self._interrupt.set()
             self.progress_text = Status.INTERRUPTING
             if self._terminal_outcome.state in {
@@ -517,12 +463,12 @@ class Trainer:
             holders = list(self.training_plan_holders)
         for holder in holders:
             holder.set_interrupt()
-        return thread, thread_alive, True
+        return thread, True
 
     def clear_interrupt(self) -> None:
         """Clear the interrupt flag and propagate to all plan holders."""
         self._interrupt.clear()
-        with self._state_tracker.mutation(), self._state_lock:
+        with self._state_tracker.exclusive_mutation():
             self.progress_text = Status.PENDING
             holders = list(self.training_plan_holders)
         for holder in holders:

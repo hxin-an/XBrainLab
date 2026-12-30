@@ -1,200 +1,56 @@
-"""Detached training-history rows for application and compatibility readers."""
+"""Detached training-history rows for application readers."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
 from typing import Any
 
-MetricValue = float | None
-_LOSS_KEY = "loss"
-_ACCURACY_KEY = "accuracy"
-_AUC_KEY = "auc"
-_LEARNING_RATE_KEY = "lr"
-_TIME_KEY = "time"
 
-
-@dataclass(frozen=True, slots=True)
-class TrainingHistoryRowIdentity:
-    """Stable plan/run indexes within one training-history publication."""
-
-    plan_index: int
-    run_index: int
-
-    def to_dict(self) -> dict[str, int]:
-        """Return the primitive identity consumed by Qt selection state."""
-        return {
-            "plan_index": self.plan_index,
-            "run_index": self.run_index,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class TrainingHistoryRow:
-    """Immutable application projection of one mutable training record."""
-
-    identity: TrainingHistoryRowIdentity
-    group_name: str
-    run_name: str
-    model_name: str
-    status: str
-    status_detail: str | None
-    epoch: int
-    max_epochs: int
-    is_active: bool
-    is_current_run: bool
-    start_timestamp: float | None
-    end_timestamp: float | None
-    train_loss: tuple[MetricValue, ...]
-    train_accuracy: tuple[MetricValue, ...]
-    train_auc: tuple[MetricValue, ...]
-    train_lr: tuple[MetricValue, ...]
-    train_time: tuple[MetricValue, ...]
-    validation_loss: tuple[MetricValue, ...]
-    validation_accuracy: tuple[MetricValue, ...]
-    validation_auc: tuple[MetricValue, ...]
-    test_accuracy: tuple[MetricValue, ...]
-    runtime_device: str = ""
-    class_weighting: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a detached, strictly JSON-safe row."""
-        return {
-            "identity": self.identity.to_dict(),
-            "group_name": self.group_name,
-            "run_name": self.run_name,
-            "model_name": self.model_name,
-            "status": self.status,
-            "status_detail": self.status_detail,
-            "epoch": self.epoch,
-            "max_epochs": self.max_epochs,
-            "is_active": self.is_active,
-            "is_current_run": self.is_current_run,
-            "start_timestamp": self.start_timestamp,
-            "end_timestamp": self.end_timestamp,
-            "metrics": {
-                "train": {
-                    _LOSS_KEY: list(self.train_loss),
-                    _ACCURACY_KEY: list(self.train_accuracy),
-                    _AUC_KEY: list(self.train_auc),
-                    _LEARNING_RATE_KEY: list(self.train_lr),
-                    _TIME_KEY: list(self.train_time),
-                },
-                "validation": {
-                    _LOSS_KEY: list(self.validation_loss),
-                    _ACCURACY_KEY: list(self.validation_accuracy),
-                    _AUC_KEY: list(self.validation_auc),
-                },
-                "test": {
-                    _ACCURACY_KEY: list(self.test_accuracy),
-                },
-            },
-            "runtime_device": self.runtime_device,
-            "class_weighting": deepcopy(self.class_weighting),
-        }
-
-
-def project_training_history_rows(rows: Iterable[Any]) -> list[dict[str, Any]]:
-    """Detach mutable plan/record rows into primitive application read data."""
-    projected: list[dict[str, Any]] = []
-    fallback_plan_indexes: dict[int, int] = {}
-    next_run_index: dict[int, int] = {}
-
-    for source_row in rows:
-        if not isinstance(source_row, Mapping):
-            continue
-        plan = source_row.get("plan")
-        record = source_row.get("record")
-        plan_index = _row_plan_index(
-            source_row,
-            plan,
-            fallback_plan_indexes,
+def project_plan_history(
+    plan: Any, runs: list[Any], plan_index: int, model_name: str, active: bool
+) -> Iterable[dict[str, Any]]:
+    """Detach each run against the same active repeat for the whole plan."""
+    repeat = plan.get_training_repeat() if active and runs else None
+    for run_index, record in enumerate(runs):
+        current = active and repeat == getattr(record, "repeat", None)
+        epoch = _record_epoch(record)
+        max_epochs = _maximum_epochs(plan, record)
+        early_stopping = getattr(record, "early_stopping", {})
+        stopped_early = isinstance(early_stopping, Mapping) and bool(
+            early_stopping.get("stopped_early", False)
         )
-        run_index = _row_run_index(source_row, plan_index, next_run_index)
-        projected.append(
-            _project_training_history_row(
-                source_row,
-                plan=plan,
-                record=record,
-                identity=TrainingHistoryRowIdentity(
-                    plan_index=plan_index,
-                    run_index=run_index,
-                ),
-            ).to_dict()
-        )
-    return projected
-
-
-def _project_training_history_row(
-    source_row: Mapping[str, Any],
-    *,
-    plan: Any,
-    record: Any,
-    identity: TrainingHistoryRowIdentity,
-) -> TrainingHistoryRow:
-    epoch = _record_epoch(record, source_row)
-    max_epochs = _maximum_epochs(plan, record, source_row)
-    is_current_run = bool(source_row.get("is_current_run", False))
-    train_metrics, validation_metrics, test_metrics = _metric_sources(
-        source_row,
-        record,
-    )
-    early_stopping = getattr(record, "early_stopping", {})
-    stopped_early = isinstance(early_stopping, Mapping) and bool(
-        early_stopping.get("stopped_early", False)
-    )
-    status = _training_status(
-        plan,
-        record,
-        source_row,
-        epoch=epoch,
-        is_current_run=is_current_run,
-        stopped_early=stopped_early,
-    )
-    return TrainingHistoryRow(
-        identity=identity,
-        group_name=str(source_row.get("group_name", "")),
-        run_name=str(source_row.get("run_name", "")),
-        model_name=str(source_row.get("model_name", "")),
-        status=status,
-        status_detail=_training_status_detail(
+        status = _training_status(
             plan,
             record,
-            source_row,
-            status=status,
-            early_stopping=early_stopping if stopped_early else None,
-            max_epochs=max_epochs,
-        ),
-        epoch=epoch,
-        max_epochs=max_epochs,
-        is_active=bool(source_row.get("is_active", False)),
-        is_current_run=is_current_run,
-        start_timestamp=_finite_float(
-            source_row.get(
-                "start_timestamp",
-                getattr(record, "start_timestamp", None),
-            )
-        ),
-        end_timestamp=_finite_float(
-            source_row.get(
-                "end_timestamp",
-                getattr(record, "end_timestamp", None),
-            )
-        ),
-        train_loss=_copy_metric_series(train_metrics, _LOSS_KEY),
-        train_accuracy=_copy_metric_series(train_metrics, _ACCURACY_KEY),
-        train_auc=_copy_metric_series(train_metrics, _AUC_KEY),
-        train_lr=_copy_metric_series(train_metrics, _LEARNING_RATE_KEY),
-        train_time=_copy_metric_series(train_metrics, _TIME_KEY),
-        validation_loss=_copy_metric_series(validation_metrics, _LOSS_KEY),
-        validation_accuracy=_copy_metric_series(validation_metrics, _ACCURACY_KEY),
-        validation_auc=_copy_metric_series(validation_metrics, _AUC_KEY),
-        test_accuracy=_copy_metric_series(test_metrics, _ACCURACY_KEY),
-        runtime_device=_runtime_device(plan, record),
-        class_weighting=getattr(record, "class_weighting", {}) or {},
-    )
+            epoch=epoch,
+            is_current_run=current,
+            stopped_early=stopped_early,
+        )
+        yield {
+            "identity": {"plan_index": plan_index, "run_index": run_index},
+            "group_name": f"Group {plan_index + 1}",
+            "run_name": str(run_index + 1),
+            "model_name": model_name,
+            "status": status,
+            "status_detail": _training_status_detail(
+                plan,
+                record,
+                status=status,
+                early_stopping=early_stopping if stopped_early else None,
+                max_epochs=max_epochs,
+            ),
+            "epoch": epoch,
+            "max_epochs": max_epochs,
+            "is_active": active,
+            "is_current_run": current,
+            "start_timestamp": _finite_float(getattr(record, "start_timestamp", None)),
+            "end_timestamp": _finite_float(getattr(record, "end_timestamp", None)),
+            "metrics": _metrics(record),
+            "runtime_device": _runtime_device(plan, record),
+            "class_weighting": deepcopy(getattr(record, "class_weighting", {}) or {}),
+        }
 
 
 def _runtime_device(plan: Any, record: Any) -> str:
@@ -212,47 +68,13 @@ def _runtime_device(plan: Any, record: Any) -> str:
     return ""
 
 
-def _row_plan_index(
-    source_row: Mapping[str, Any],
-    plan: Any,
-    fallback_plan_indexes: dict[int, int],
-) -> int:
-    explicit = _non_negative_int(source_row.get("plan_index"))
-    if explicit is not None:
-        return explicit
-    plan_key = id(plan) if plan is not None else id(source_row)
-    return fallback_plan_indexes.setdefault(plan_key, len(fallback_plan_indexes))
-
-
-def _row_run_index(
-    source_row: Mapping[str, Any],
-    plan_index: int,
-    next_run_index: dict[int, int],
-) -> int:
-    explicit = _non_negative_int(source_row.get("run_index"))
-    current = next_run_index.get(plan_index, 0)
-    run_index = current if explicit is None else explicit
-    next_run_index[plan_index] = max(current, run_index + 1)
-    return run_index
-
-
-def _record_epoch(record: Any, source_row: Mapping[str, Any]) -> int:
-    explicit = _non_negative_int(source_row.get("epoch"))
-    if explicit is not None:
-        return explicit
+def _record_epoch(record: Any) -> int:
     getter = getattr(record, "get_epoch", None)
     value = getter() if callable(getter) else getattr(record, "epoch", 0)
     return _non_negative_int(value) or 0
 
 
-def _maximum_epochs(
-    plan: Any,
-    record: Any,
-    source_row: Mapping[str, Any],
-) -> int:
-    explicit = _non_negative_int(source_row.get("max_epochs"))
-    if explicit is not None:
-        return explicit
+def _maximum_epochs(plan: Any, record: Any) -> int:
     plan_option = getattr(plan, "option", None)
     record_option = getattr(record, "option", None)
     value = getattr(plan_option, "epoch", getattr(record_option, "epoch", 0))
@@ -262,7 +84,6 @@ def _maximum_epochs(
 def _training_status(
     plan: Any,
     record: Any,
-    source_row: Mapping[str, Any],
     *,
     epoch: int,
     is_current_run: bool,
@@ -294,14 +115,12 @@ def _training_status(
         return "Running"
     if epoch == 0:
         return "Pending"
-    source_status = source_row.get("status")
-    return str(source_status) if isinstance(source_status, str) else "Stopped"
+    return "Stopped"
 
 
 def _training_status_detail(
     plan: Any,
     record: Any,
-    source_row: Mapping[str, Any],
     *,
     status: str,
     early_stopping: Mapping[str, Any] | None = None,
@@ -309,17 +128,23 @@ def _training_status_detail(
 ) -> str | None:
     """Detach the terminal explanation for the row that actually failed."""
     if status == "Completed early" and early_stopping is not None:
-        metric = getattr(getattr(plan, "option", None), "evaluation_option", None)
-        metric_name = str(getattr(metric, "value", metric) or "validation metric")
-        selected_epoch_key = {
-            "Best validation loss": "best_val_loss_epoch",
-            "Best validation performance": "best_val_accuracy_epoch",
-            "Best validation AUC": "best_val_auc_epoch",
-        }.get(metric_name)
+        # Keep the application projection importable without loading PyTorch.
+        from ..training.option import TrainingEvaluation  # noqa: PLC0415
+        from ..training.record.train import validation_metric  # noqa: PLC0415
+
+        strategy = getattr(getattr(plan, "option", None), "evaluation_option", None)
+        metric_name = str(getattr(strategy, "value", strategy) or "validation metric")
+        if not isinstance(strategy, TrainingEvaluation):
+            # Older history readers supply the serialized enum value.
+            try:
+                strategy = TrainingEvaluation(metric_name)
+            except ValueError:
+                strategy = None
+        metric = validation_metric(strategy) if strategy is not None else None
         best_record = getattr(record, "best_record", {})
         selected_epoch = (
-            best_record.get(selected_epoch_key)
-            if isinstance(best_record, Mapping) and selected_epoch_key is not None
+            best_record.get(f"best_val_{metric}_epoch")
+            if isinstance(best_record, Mapping) and metric is not None
             else None
         )
         if isinstance(selected_epoch, int) and not isinstance(selected_epoch, bool):
@@ -332,52 +157,36 @@ def _training_status_detail(
         )
     if status != "Failed":
         return None
-    explicit = source_row.get("status_detail")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
     error = getattr(plan, "error", None)
     if isinstance(error, str) and error.strip():
         return error.strip()
     return None
 
 
-def _metric_sources(
-    source_row: Mapping[str, Any],
-    record: Any,
-) -> tuple[Any, Any, Any]:
-    metrics = source_row.get("metrics")
-    if isinstance(metrics, Mapping):
-        return (
-            metrics.get("train", {}),
-            metrics.get("validation", {}),
-            metrics.get("test", {}),
-        )
-    return (
-        getattr(record, "train", {}),
-        getattr(record, "val", {}),
-        _final_test_metrics(record),
-    )
+def _metrics(record: Any) -> dict[str, dict[str, list[float | None]]]:
+    """Only saved test results supply held-out accuracy, expressed as a percent."""
+    train = getattr(record, "train", {})
+    validation = getattr(record, "val", {})
+    test = record.get_saved_evaluation_record("test")
+    get_accuracy = getattr(test, "get_acc", None)
+    accuracy = _finite_float(get_accuracy()) if callable(get_accuracy) else None
+    scores = ("loss", "accuracy", "auc")
+    return {
+        "train": {
+            key: _copy_metric_series(train, key) for key in (*scores, "lr", "time")
+        },
+        "validation": {key: _copy_metric_series(validation, key) for key in scores},
+        "test": {
+            "accuracy": [] if accuracy is None else [_finite_float(accuracy * 100.0)]
+        },
+    }
 
 
-def _final_test_metrics(record: Any) -> dict[str, list[float]]:
-    """Return the completed held-out test summary without exposing live objects."""
-    test_record = record.get_saved_evaluation_record("test")
-    if test_record is None:
-        return {}
-    get_accuracy = getattr(test_record, "get_acc", None)
-    if not callable(get_accuracy):
-        return {}
-    accuracy = _finite_float(get_accuracy())
-    if accuracy is None:
-        return {}
-    return {_ACCURACY_KEY: [accuracy * 100.0]}
-
-
-def _copy_metric_series(source: Any, key: str) -> tuple[MetricValue, ...]:
+def _copy_metric_series(source: Any, key: str) -> list[float | None]:
     values = source.get(key, ()) if hasattr(source, "get") else ()
     if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
-        return ()
-    return tuple(_finite_float(value) for value in values)
+        return []
+    return [_finite_float(value) for value in values]
 
 
 def _finite_float(value: Any) -> float | None:
@@ -400,8 +209,4 @@ def _non_negative_int(value: Any) -> int | None:
     return integer if integer >= 0 else None
 
 
-__all__ = [
-    "TrainingHistoryRow",
-    "TrainingHistoryRowIdentity",
-    "project_training_history_rows",
-]
+__all__ = ["project_plan_history"]

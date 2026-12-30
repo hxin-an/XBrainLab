@@ -22,12 +22,10 @@ from XBrainLab.backend.application.owned_work import (
     owned_work_checkpoint,
 )
 
-from .choices import VALUE_DECISION_FIELDS
+from . import review_contract as contract
 from .path_identity import (
     CanonicalPathIdentityScope,
-    deduplicate_resolved_paths,
-    resolved_path_identity,
-    resolved_path_value,
+    lexical_path_identity,
 )
 from .resource_reader import AdmittedResourceReader
 
@@ -101,20 +99,6 @@ _CURRENT_CONTENT_HASH_PROGRESS: ContextVar[_ContentHashProgress | None] = Contex
     default=None,
 )
 
-_PLAN_BINDING_FIELDS = (
-    "format",
-    "selected_target_file",
-    "selected_label_field",
-    "selected_anchor",
-    "selected_duration_field",
-    "time_model",
-    "sample_index_base",
-    "sample_index_origin",
-    "placement_method",
-    "granularity",
-    "role",
-)
-
 
 def build_review_content_identity(
     *,
@@ -134,66 +118,38 @@ def build_review_content_identity(
     """Bind every reviewed parser input and the choices interpreting those bytes."""
     if resource_reader is not None:
         path_identity_scope = resource_reader.path_identity_scope
-    bindings = _normalized_bindings(
+    bindings = contract.normalized_bindings(
         label_carrier_plan,
         path_identity_scope=path_identity_scope,
     )
-    selected_paths = _normalized_paths(
+    selected_paths = contract.normalized_paths(
         selected_eeg_files,
         path_identity_scope=path_identity_scope,
     )
-    parser_dependencies = _normalized_parser_dependencies(
+    parser_dependencies = contract.normalized_parser_dependencies(
         eeg_parser_dependencies,
         path_identity_scope=path_identity_scope,
     )
-    roles_by_identity = {
-        _path_key(path, path_identity_scope=path_identity_scope): (
-            path,
-            "selected_eeg",
-        )
-        for path in selected_paths
-    }
-    for dependency_binding in parser_dependencies:
-        for path in dependency_binding["dependencies"]:
-            roles_by_identity.setdefault(
-                _path_key(path, path_identity_scope=path_identity_scope),
-                (path, "eeg_parser_dependency"),
-            )
-    for binding in bindings:
-        path = binding["path"]
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "label_carrier"),
-        )
-    for raw_path in bids_events_json_files:
-        path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "bids_events_json"),
-        )
-    for raw_path in bids_eeg_json_files:
-        path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "bids_eeg_json"),
-        )
-    for raw_path in bids_channels_files:
-        path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        roles_by_identity.setdefault(
-            _path_key(path, path_identity_scope=path_identity_scope),
-            (path, "bids_channels"),
-        )
+    roles_by_path = contract.file_roles(
+        selected_paths,
+        parser_dependencies,
+        bindings,
+        {
+            "bids_events_json": bids_events_json_files,
+            "bids_eeg_json": bids_eeg_json_files,
+            "bids_channels": bids_channels_files,
+        },
+        path_identity_scope,
+    )
     admitted_identities = _normalized_admitted_file_identities(
         admitted_file_identities,
         path_identity_scope=path_identity_scope,
     )
 
-    identity_requests: list[tuple[Path, str, Mapping[str, Any] | None]] = []
-    for path_identity in sorted(roles_by_identity):
-        path, role = roles_by_identity[path_identity]
-        identity_requests.append(
-            (Path(path), role, admitted_identities.get(path_identity))
-        )
+    identity_requests: list[tuple[Path, str, Mapping[str, Any] | None]] = [
+        (Path(path), roles_by_path[path], admitted_identities.get(path))
+        for path in sorted(roles_by_path, key=lexical_path_identity)
+    ]
     files = _content_file_identities(
         identity_requests,
         resource_reader=resource_reader,
@@ -203,15 +159,23 @@ def build_review_content_identity(
         "selected_eeg_files": selected_paths,
         "parser_dependencies": parser_dependencies,
         "bindings": bindings,
-        "class_map": _normalized_string_mapping(class_map),
-        "event_roles": _normalized_string_mapping(event_roles),
-        "run_event_mappings": _normalized_nested_mapping(run_event_mappings),
+        "class_map": contract.normalized_string_mapping(class_map),
+        "event_roles": contract.normalized_string_mapping(event_roles),
+        "run_event_mappings": contract.normalized_nested_mapping(run_event_mappings),
     }
-    identity_files = _files_identity_payload(
+    return _review_digests(files, interpretation_contract, path_identity_scope)
+
+
+def _review_digests(
+    files: list[dict[str, Any]],
+    interpretation_contract: Mapping[str, Any],
+    path_identity_scope: CanonicalPathIdentityScope | None,
+) -> dict[str, Any]:
+    identity_files = contract.files_identity_payload(
         files,
         path_identity_scope=path_identity_scope,
     )
-    identity_contract = _contract_identity_payload(
+    identity_contract = contract.contract_identity_payload(
         interpretation_contract,
         path_identity_scope=path_identity_scope,
     )
@@ -232,10 +196,43 @@ def build_review_content_identity(
         "content_sha256": content_sha256,
         "review_contract_sha256": review_contract_sha256,
         "files": files,
-        "selected_eeg_files": selected_paths,
-        "parser_dependencies": parser_dependencies,
-        "bindings": bindings,
+        "selected_eeg_files": interpretation_contract["selected_eeg_files"],
+        "parser_dependencies": interpretation_contract["parser_dependencies"],
+        "bindings": interpretation_contract["bindings"],
     }
+
+
+def rebuild_review_content_identity(
+    previous: Mapping[str, Any],
+    *,
+    files: list[dict[str, Any]],
+    label_carrier_plan: Iterable[Mapping[str, Any]],
+    selected_eeg_files: Iterable[str],
+    class_map: Mapping[str, Any] | None,
+    event_roles: Mapping[str, Any] | None,
+    run_event_mappings: Mapping[str, Mapping[str, Any]] | None,
+    path_identity_scope: CanonicalPathIdentityScope | None = None,
+    admitted_file_identities: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Carry forward the parser dependencies and sidecars of a reviewed source."""
+    by_role: dict[str, list[str]] = {}
+    for row in files:
+        by_role.setdefault(row["role"], []).append(row["path"])
+    return build_review_content_identity(
+        label_carrier_plan=label_carrier_plan,
+        selected_eeg_files=selected_eeg_files,
+        eeg_parser_dependencies=contract.identity_parser_dependencies(
+            previous, path_identity_scope=path_identity_scope
+        ),
+        bids_events_json_files=by_role.get("bids_events_json", []),
+        bids_eeg_json_files=by_role.get("bids_eeg_json", []),
+        bids_channels_files=by_role.get("bids_channels", []),
+        admitted_file_identities=admitted_file_identities,
+        class_map=class_map,
+        event_roles=event_roles,
+        run_event_mappings=run_event_mappings,
+        path_identity_scope=path_identity_scope,
+    )
 
 
 def assert_review_content_unchanged(
@@ -250,87 +247,43 @@ def assert_review_content_unchanged(
 ) -> dict[str, Any]:
     """Rebuild one reviewed identity and fail closed when it no longer matches."""
     expected_identity = dict(expected or {})
-    raw_expected_files = expected_identity.get("files")
-    admitted_paths = (
-        [
-            str(row.get("path") or "").strip()
-            for row in raw_expected_files
-            if isinstance(row, Mapping) and str(row.get("path") or "").strip()
-        ]
-        if isinstance(raw_expected_files, list)
-        else []
-    )
-    path_identity_scope = CanonicalPathIdentityScope.from_admitted_paths(
-        admitted_paths,
-    )
-    expected_files = _identity_files(
+    path_identity_scope = _expected_scope(expected_identity)
+    expected_files = contract.identity_files(
         expected_identity,
         path_identity_scope=path_identity_scope,
     )
-    bindings = _normalized_bindings(
-        label_carrier_plan,
-        path_identity_scope=path_identity_scope,
-    )
-    selected_paths = (
-        _normalized_paths(
-            selected_eeg_files,
-            path_identity_scope=path_identity_scope,
+    if selected_eeg_files is None:
+        selected_eeg_files = contract.identity_selected_eeg_files(
+            expected_identity, path_identity_scope=path_identity_scope
         )
-        if selected_eeg_files is not None
-        else _identity_selected_eeg_files(
-            expected_identity,
-            path_identity_scope=path_identity_scope,
-        )
-    )
     if not expected_identity:
-        if bindings or selected_paths:
-            raise _content_changed_error(
-                expected=expected_identity,
-                observed={},
-                changed_paths=sorted(
-                    {
-                        *selected_paths,
-                        *(binding["path"] for binding in bindings),
-                    }
-                ),
-                reason="reviewed_content_identity_missing",
-                candidate_id=candidate_id,
-            )
-        return {}
-
-    size_changed_paths = _size_changed_paths(expected_files)
-    if size_changed_paths:
+        selected = contract.normalized_paths(selected_eeg_files)
+        bindings = contract.normalized_bindings(label_carrier_plan)
+        if not selected and not bindings:
+            return {}
         raise _content_changed_error(
             expected=expected_identity,
             observed={},
-            changed_paths=size_changed_paths,
+            changed_paths=[*selected, *(binding["path"] for binding in bindings)],
+            reason="reviewed_content_identity_missing",
+            candidate_id=candidate_id,
+        )
+
+    if changed := _size_changed_paths(expected_files):
+        raise _content_changed_error(
+            expected=expected_identity,
+            observed={},
+            changed_paths=changed,
             reason="reviewed_content_size_changed",
             candidate_id=candidate_id,
         )
 
-    selected_eeg_files = selected_paths
-    parser_dependencies = _identity_parser_dependencies(
-        expected_identity,
-        path_identity_scope=path_identity_scope,
-    )
-
-    sidecar_paths = [
-        row["path"] for row in expected_files if row.get("role") == "bids_events_json"
-    ]
-    channels_paths = [
-        row["path"] for row in expected_files if row.get("role") == "bids_channels"
-    ]
-    eeg_json_paths = [
-        row["path"] for row in expected_files if row.get("role") == "bids_eeg_json"
-    ]
     try:
-        observed = build_review_content_identity(
-            label_carrier_plan=bindings,
+        observed = rebuild_review_content_identity(
+            expected_identity,
+            files=expected_files,
+            label_carrier_plan=label_carrier_plan,
             selected_eeg_files=selected_eeg_files,
-            eeg_parser_dependencies=parser_dependencies,
-            bids_events_json_files=sidecar_paths,
-            bids_eeg_json_files=eeg_json_paths,
-            bids_channels_files=channels_paths,
             class_map=class_map,
             event_roles=event_roles,
             run_event_mappings=run_event_mappings,
@@ -347,24 +300,13 @@ def assert_review_content_unchanged(
             candidate_id=candidate_id,
         ) from exc
 
-    if (
-        expected_identity.get("version") != CONTENT_IDENTITY_VERSION
-        or expected_identity.get("algorithm") != CONTENT_IDENTITY_ALGORITHM
-        or expected_identity.get("scope_sha256") != observed["scope_sha256"]
-    ):
-        raise _content_changed_error(
-            expected=expected_identity,
-            observed=observed,
-            changed_paths=_changed_paths(expected_files, observed["files"]),
-            reason="reviewed_content_or_contract_changed",
-            candidate_id=candidate_id,
-        )
+    _verify_digests(expected_identity, observed, expected_files, candidate_id)
     return observed
 
 
 def identity_paths(identity: Mapping[str, Any] | None) -> list[str]:
     """Return the exact reviewed file scope stored in a content identity."""
-    return [row["path"] for row in _identity_files(identity)]
+    return [row["path"] for row in contract.identity_files(identity)]
 
 
 def _content_file_identity(
@@ -375,12 +317,7 @@ def _content_file_identity(
     admitted_identity: Mapping[str, Any] | None = None,
     path_identity_scope: CanonicalPathIdentityScope | None = None,
 ) -> dict[str, Any]:
-    path_identity = (
-        resource_reader.canonical_key(path)
-        if resource_reader is not None and resource_reader.admits(path)
-        else _path_key(path, path_identity_scope=path_identity_scope)
-    )
-    path_value = _path_value(
+    path_value = contract.path_value(
         path,
         path_identity_scope=(
             resource_reader.path_identity_scope
@@ -400,8 +337,7 @@ def _content_file_identity(
     # files that belong to its exact admitted scope.
     guard = (
         resource_reader.guard([path], purpose="reviewed label content fingerprint")
-        if resource_reader is not None
-        and path_identity in resource_reader.admitted_files
+        if resource_reader is not None and resource_reader.admits(path)
         else nullcontext()
     )
     try:
@@ -523,11 +459,7 @@ def _normalized_admitted_file_identities(
 ) -> dict[str, dict[str, int | str]]:
     result: dict[str, dict[str, int | str]] = {}
     for raw_path, identity in (identities or {}).items():
-        path = _path_value(raw_path, path_identity_scope=path_identity_scope)
-        path_identity = _path_key(
-            path,
-            path_identity_scope=path_identity_scope,
-        )
+        path = contract.path_value(raw_path, path_identity_scope=path_identity_scope)
         file_bytes = identity.get("file_bytes")
         sha256 = str(identity.get("sha256") or "").strip().lower()
         if (
@@ -544,7 +476,7 @@ def _normalized_admitted_file_identities(
                     "path": path,
                 },
             )
-        result[path_identity] = {"file_bytes": file_bytes, "sha256": sha256}
+        result[path] = {"file_bytes": file_bytes, "sha256": sha256}
     return result
 
 
@@ -573,235 +505,28 @@ def _stable_stream_sha256(path: Path) -> tuple[int, str]:
     return total, digest.hexdigest()
 
 
-def _normalized_bindings(
-    plans: Iterable[Mapping[str, Any]],
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for plan in plans:
-        raw_path = str(plan.get("path") or "").strip()
-        if not raw_path:
-            continue
-        binding: dict[str, Any] = {
-            "path": _path_value(
-                raw_path,
-                path_identity_scope=path_identity_scope,
-            )
-        }
-        for field in _PLAN_BINDING_FIELDS:
-            value = str(plan.get(field) or "").strip()
-            if not value:
-                continue
-            if field == "selected_target_file":
-                value = _path_value(
-                    value,
-                    path_identity_scope=path_identity_scope,
-                )
-            binding[field] = value
-        target_files = _normalized_paths(
-            (
-                str(item)
-                for item in plan.get("selected_target_files", []) or []
-                if str(item).strip()
-            ),
-            path_identity_scope=path_identity_scope,
-        )
-        if target_files:
-            binding["selected_target_files"] = target_files
-        target_codes = sorted(
-            {
-                str(item).strip()
-                for item in plan.get("selected_target_event_codes", []) or []
-                if str(item).strip()
-            }
-        )
-        if target_codes:
-            binding["selected_target_event_codes"] = target_codes
-        run_class_map = _normalized_string_mapping(plan.get("run_class_map"))
-        if run_class_map:
-            binding["run_class_map"] = run_class_map
-        value_decisions = _normalized_value_decisions(plan.get("value_decisions"))
-        if value_decisions:
-            binding["value_decisions"] = value_decisions
-        result.append(binding)
-    return sorted(result, key=lambda item: item["path"])
-
-
-def _normalized_paths(
-    paths: Iterable[str],
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> list[str]:
-    if path_identity_scope is not None:
-        deduplicated = list(
-            dict.fromkeys(
-                path_identity_scope.value(path)
-                for raw_path in paths
-                if (path := str(raw_path).strip())
-            )
-        )
-    else:
-        deduplicated = deduplicate_resolved_paths(
-            path for raw_path in paths if (path := str(raw_path).strip())
-        )
-    return sorted(
-        deduplicated,
-        key=lambda path: (
-            _path_key(path, path_identity_scope=path_identity_scope),
-            path,
-        ),
-    )
-
-
-def _normalized_parser_dependencies(
-    dependencies: Mapping[str, Iterable[str]] | None,
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for raw_owner, raw_dependencies in (dependencies or {}).items():
-        owner = str(raw_owner).strip()
-        if not owner:
-            continue
-        dependency_paths = _normalized_paths(
-            raw_dependencies,
-            path_identity_scope=path_identity_scope,
-        )
-        if not dependency_paths:
-            continue
-        result.append(
-            {
-                "path": _path_value(
-                    owner,
-                    path_identity_scope=path_identity_scope,
-                ),
-                "dependencies": dependency_paths,
-            }
-        )
-    return sorted(result, key=lambda item: item["path"])
-
-
-def _identity_selected_eeg_files(
-    identity: Mapping[str, Any],
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> list[str]:
-    rows = identity.get("selected_eeg_files")
-    if isinstance(rows, list):
-        selected = _normalized_paths(
-            (str(item) for item in rows),
-            path_identity_scope=path_identity_scope,
-        )
-        if selected:
-            return selected
-    return [
-        row["path"]
-        for row in _identity_files(
-            identity,
-            path_identity_scope=path_identity_scope,
-        )
-        if row.get("role") == "selected_eeg"
-    ]
-
-
-def _identity_parser_dependencies(
-    identity: Mapping[str, Any],
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> dict[str, list[str]]:
-    rows = identity.get("parser_dependencies")
-    if not isinstance(rows, list):
-        return {}
-    result: dict[str, list[str]] = {}
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        owner = str(row.get("path") or "").strip()
-        raw_dependencies = row.get("dependencies")
-        if not owner or not isinstance(raw_dependencies, list):
-            continue
-        normalized = _normalized_paths(
-            (str(item) for item in raw_dependencies),
-            path_identity_scope=path_identity_scope,
-        )
-        if normalized:
-            result[_path_value(owner, path_identity_scope=path_identity_scope)] = (
-                normalized
-            )
-    return result
-
-
-def _identity_files(
-    identity: Mapping[str, Any] | None,
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> list[dict[str, Any]]:
-    if not isinstance(identity, Mapping):
-        return []
-    rows = identity.get("files")
-    if not isinstance(rows, list):
-        return []
-    result: list[tuple[str, dict[str, Any]]] = []
-    seen: set[str] = set()
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        path = str(row.get("path") or "").strip()
-        if not path:
-            continue
-        path_value = _path_value(
-            path,
-            path_identity_scope=path_identity_scope,
-        )
-        path_identity = _path_key(
-            path_value,
-            path_identity_scope=path_identity_scope,
-        )
-        if path_identity in seen:
-            continue
-        seen.add(path_identity)
-        normalized = {
-            "path": path_value,
-            "role": str(row.get("role") or "label_carrier"),
-            "file_bytes": row.get("file_bytes"),
-            "sha256": str(row.get("sha256") or ""),
-        }
-        result.append((path_identity, normalized))
-    return [
-        row
-        for _identity, row in sorted(
-            result,
-            key=lambda item: (item[0], item[1]["path"]),
-        )
-    ]
-
-
 def _changed_paths(
     expected_files: Iterable[Mapping[str, Any]],
     observed_files: Iterable[Mapping[str, Any]],
 ) -> list[str]:
-    expected_rows = list(expected_files)
-    observed_rows = list(observed_files)
-    expected = {
-        _path_key(str(row.get("path") or "")): _file_identity_payload(row)
-        for row in expected_rows
-        if str(row.get("path") or "").strip()
-    }
-    observed = {
-        _path_key(str(row.get("path") or "")): _file_identity_payload(row)
-        for row in observed_rows
-        if str(row.get("path") or "").strip()
-    }
-    display_paths = {
-        _path_key(str(row.get("path") or "")): _path_value(str(row.get("path") or ""))
-        for row in [*expected_rows, *observed_rows]
-        if str(row.get("path") or "").strip()
-    }
+    display_paths: dict[str, str] = {}
+
+    def index(rows: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+        indexed = {}
+        for row in rows:
+            if path := str(row.get("path") or "").strip():
+                payload = contract.file_identity_payload(row)
+                key = payload["path"]
+                display_paths[key] = contract.path_value(path)
+                indexed[key] = payload
+        return indexed
+
+    expected = index(expected_files)
+    observed = index(observed_files)
     return sorted(
-        display_paths[identity]
-        for identity in set(expected) | set(observed)
-        if expected.get(identity) != observed.get(identity)
+        path
+        for key, path in display_paths.items()
+        if expected.get(key) != observed.get(key)
     )
 
 
@@ -813,7 +538,7 @@ def _size_changed_paths(expected_files: Iterable[Mapping[str, Any]]) -> list[str
         try:
             observed = path.stat()
         except OSError:
-            changed.append(_path_value(path))
+            changed.append(contract.path_value(path))
             continue
         if (
             not isinstance(expected_bytes, int)
@@ -821,7 +546,7 @@ def _size_changed_paths(expected_files: Iterable[Mapping[str, Any]]) -> list[str
             or not stat.S_ISREG(observed.st_mode)
             or max(int(observed.st_size), 0) != expected_bytes
         ):
-            changed.append(_path_value(path))
+            changed.append(contract.path_value(path))
     return sorted(set(changed))
 
 
@@ -853,45 +578,6 @@ def _content_changed_error(
     )
 
 
-def _normalized_string_mapping(payload: Any) -> dict[str, str]:
-    if not isinstance(payload, Mapping):
-        return {}
-    return {
-        str(key): str(value).strip()
-        for key, value in sorted(payload.items(), key=lambda item: str(item[0]))
-        if str(value).strip()
-    }
-
-
-def _normalized_nested_mapping(payload: Any) -> dict[str, dict[str, str]]:
-    if not isinstance(payload, Mapping):
-        return {}
-    return {
-        str(key): normalized
-        for key, value in sorted(payload.items(), key=lambda item: str(item[0]))
-        if (normalized := _normalized_string_mapping(value))
-    }
-
-
-def _normalized_value_decisions(payload: Any) -> dict[str, dict[str, Any]]:
-    if not isinstance(payload, Mapping):
-        return {}
-    result: dict[str, dict[str, Any]] = {}
-    for raw_value, raw_decision in sorted(
-        payload.items(), key=lambda item: str(item[0])
-    ):
-        if not isinstance(raw_decision, Mapping):
-            continue
-        decision = {
-            field: raw_decision[field]
-            for field in VALUE_DECISION_FIELDS
-            if field in raw_decision
-        }
-        if decision:
-            result[str(raw_value)] = decision
-    return result
-
-
 def canonical_sha256(payload: Any) -> str:
     """Hash JSON import identities with the stable ASCII recipe encoding."""
     encoded = json.dumps(
@@ -903,108 +589,35 @@ def canonical_sha256(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _file_identity_payload(
-    row: Mapping[str, Any],
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> dict[str, Any]:
-    payload = dict(row)
-    payload["path"] = _path_key(
-        str(row.get("path") or ""),
-        path_identity_scope=path_identity_scope,
-    )
-    return payload
-
-
-def _files_identity_payload(
-    files: Iterable[Mapping[str, Any]],
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> list[dict[str, Any]]:
-    return sorted(
-        (
-            _file_identity_payload(
-                row,
-                path_identity_scope=path_identity_scope,
-            )
+def _expected_scope(expected_identity: Mapping[str, Any]) -> CanonicalPathIdentityScope:
+    files = expected_identity.get("files")
+    paths = (
+        [
+            str(row.get("path") or "").strip()
             for row in files
-        ),
-        key=lambda row: str(row["path"]),
+            if isinstance(row, Mapping)
+        ]
+        if isinstance(files, list)
+        else []
     )
+    return CanonicalPathIdentityScope.from_admitted_paths(paths)
 
 
-def _contract_identity_payload(
-    contract: Mapping[str, Any],
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> dict[str, Any]:
-    bindings: list[dict[str, Any]] = []
-    for raw_binding in contract.get("bindings", []) or []:
-        binding = dict(raw_binding)
-        binding["path"] = _path_key(
-            str(binding.get("path") or ""),
-            path_identity_scope=path_identity_scope,
+def _verify_digests(
+    expected_identity: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    expected_files: list[dict[str, Any]],
+    candidate_id: str | None,
+) -> None:
+    if (
+        expected_identity.get("version") != CONTENT_IDENTITY_VERSION
+        or expected_identity.get("algorithm") != CONTENT_IDENTITY_ALGORITHM
+        or expected_identity.get("scope_sha256") != observed["scope_sha256"]
+    ):
+        raise _content_changed_error(
+            expected=expected_identity,
+            observed=observed,
+            changed_paths=_changed_paths(expected_files, observed["files"]),
+            reason="reviewed_content_or_contract_changed",
+            candidate_id=candidate_id,
         )
-        if binding.get("selected_target_file"):
-            binding["selected_target_file"] = _path_key(
-                str(binding["selected_target_file"]),
-                path_identity_scope=path_identity_scope,
-            )
-        if binding.get("selected_target_files"):
-            binding["selected_target_files"] = sorted(
-                _path_key(
-                    str(path),
-                    path_identity_scope=path_identity_scope,
-                )
-                for path in binding["selected_target_files"]
-            )
-        bindings.append(binding)
-    parser_dependencies = [
-        {
-            **dict(row),
-            "path": _path_key(
-                str(row.get("path") or ""),
-                path_identity_scope=path_identity_scope,
-            ),
-            "dependencies": sorted(
-                _path_key(
-                    str(path),
-                    path_identity_scope=path_identity_scope,
-                )
-                for path in row.get("dependencies", [])
-            ),
-        }
-        for row in contract.get("parser_dependencies", []) or []
-    ]
-    return {
-        **dict(contract),
-        "selected_eeg_files": sorted(
-            _path_key(str(path), path_identity_scope=path_identity_scope)
-            for path in contract.get("selected_eeg_files", []) or []
-        ),
-        "parser_dependencies": sorted(
-            parser_dependencies,
-            key=lambda row: str(row["path"]),
-        ),
-        "bindings": sorted(bindings, key=lambda row: str(row["path"])),
-    }
-
-
-def _path_key(
-    path: str | Path,
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> str:
-    if path_identity_scope is not None:
-        return path_identity_scope.identity(path)
-    return resolved_path_identity(path)
-
-
-def _path_value(
-    path: str | Path,
-    *,
-    path_identity_scope: CanonicalPathIdentityScope | None = None,
-) -> str:
-    if path_identity_scope is not None:
-        return path_identity_scope.value(path)
-    return resolved_path_value(path)

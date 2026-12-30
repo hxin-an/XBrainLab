@@ -167,7 +167,6 @@ def data_split_capture_dialog(
     """Build a settled Step 2 example; the successful caller owns its lifetime."""
     from PyQt6.QtCore import QSize, Qt
 
-    from XBrainLab.backend.splitting.config import DataSplitter, DataSplittingConfig
     from XBrainLab.backend.splitting.options import (
         SplitByType,
         TrainingType,
@@ -182,12 +181,10 @@ def data_split_capture_dialog(
         "Data Splitting Step 2",
         split_context=data_split_capture_context(),
         publication_generation=1,
-        config=DataSplittingConfig(
-            TrainingType.FULL,
-            cross_validation,
-            [DataSplitter(ValSplitByType.TRIAL)],
-            [DataSplitter(SplitByType.TRIAL)],
-        ),
+        train_type=TrainingType.FULL,
+        is_cross_validation=cross_validation,
+        test_strategy=SplitByType.TRIAL,
+        validation_strategy=ValSplitByType.TRIAL,
         preview_provider=data_split_capture_provider,
         preview_canceller=lambda _request_id: True,
     )

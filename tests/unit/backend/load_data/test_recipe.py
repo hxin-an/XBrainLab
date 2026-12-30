@@ -25,6 +25,13 @@ from XBrainLab.backend.load_data.recipe import (
 from XBrainLab.backend.load_data.scan import ScanResult
 
 
+def _roundtrip(target, recipe):
+    recipe.write_json(str(target))
+    assert target.stat().st_size <= IMPORT_RECIPE_MAX_BYTES
+    assert target.read_bytes().endswith(b"\n")
+    return load_import_recipe(str(target))
+
+
 @pytest.mark.parametrize("names", [{" 12 ": "A"}, {"12": "A", " 12 ": "B"}])
 def test_replayed_class_keys_are_not_silently_merged(monkeypatch, names):
     stub_internal_event_counts(monkeypatch, {"12": 4})
@@ -49,7 +56,22 @@ def test_replayed_class_keys_are_not_silently_merged(monkeypatch, names):
     assert candidate.confirmation_items
 
 
-def test_import_recipe_from_dict_rehydrates_metadata_and_mappings():
+@pytest.fixture
+def stale_label_fields():
+    return {
+        "label_sources": ["/external-labels"],
+        "label_carriers": ["/data/events.tsv"],
+        "label_carrier_plan": [{"path": "/data/events.tsv"}],
+        "label_carrier": "external_files",
+        "excluded_label_carriers": ["/data/rejected_events.tsv"],
+        "event_roles": {"trial_type": "class cue"},
+        "class_map": {"left": "0"},
+        "run_event_mappings": {"S001R04.edf": {"T1": "left fist", "T2": "right fist"}},
+        "label_imports": [{"status": "applied"}],
+    }
+
+
+def test_import_recipe_from_dict_rehydrates_metadata_and_mappings(stale_label_fields):
     recipe = import_recipe_from_dict(
         {
             "recipe_id": "recipe-1",
@@ -62,11 +84,6 @@ def test_import_recipe_from_dict_rehydrates_metadata_and_mappings():
                 "selected_scope": {"events_files": ["/data/events.tsv"]},
             },
             "skip_labels": True,
-            "label_sources": ["/external-labels"],
-            "label_carriers": ["/data/events.tsv"],
-            "label_carrier_plan": [{"path": "/data/events.tsv"}],
-            "label_carrier": "external_files",
-            "excluded_label_carriers": ["/data/rejected_events.tsv"],
             "metadata": [
                 {
                     "file": "/data/sub-01.fif",
@@ -78,16 +95,17 @@ def test_import_recipe_from_dict_rehydrates_metadata_and_mappings():
                     },
                 }
             ],
-            "event_roles": {"trial_type": "class cue"},
-            "class_map": {"left": "0"},
-            "run_event_mappings": {
-                "S001R04.edf": {"T1": "left fist", "T2": "right fist"},
-            },
+            **stale_label_fields,
         }
     )
 
     assert isinstance(recipe, ImportRecipe)
     assert recipe.metadata[0].subject.value == "01"
+    _assert_labels_skipped(recipe)
+
+
+def _assert_labels_skipped(recipe):
+    assert recipe.label_imports == []
     assert recipe.skip_labels is True
     assert recipe.bids == {
         "root": "/data",
@@ -103,7 +121,9 @@ def test_import_recipe_from_dict_rehydrates_metadata_and_mappings():
     assert recipe.run_event_mappings == {}
 
 
-def test_build_import_recipe_preserves_applied_trace_and_writes_json(tmp_path):
+def test_build_import_recipe_preserves_applied_trace_and_writes_json(
+    tmp_path, stale_label_fields
+):
     @dataclass(frozen=True, kw_only=True)
     class WithEpochSettings(AppliedInterpretation):
         epoch_settings: dict[str, float]
@@ -119,26 +139,15 @@ def test_build_import_recipe_preserves_applied_trace_and_writes_json(tmp_path):
         source_path="/data",
         source_kind="folder",
         loaded_files=["/data/sample.fif"],
-        label_sources=["/external-labels"],
-        label_carriers=["/data/events.tsv"],
         bids={
             "root": "/data",
             "selected_scope": {"events_files": ["/data/events.tsv"]},
         },
-        label_carrier_plan=[{"path": "/data/events.tsv"}],
-        metadata=[],
         format_capabilities=[{"format": "MNE FIF"}],
         skip_labels=True,
-        label_carrier="external_files",
-        excluded_label_carriers=["/data/rejected_events.tsv"],
         validation_decision="needs_confirmation",
         confirmations=["Confirm metadata."],
-        event_roles={"trial_type": "class cue"},
-        class_map={"left": "0"},
-        run_event_mappings={
-            "S001R04.edf": {"T1": "left fist", "T2": "right fist"},
-        },
-        label_imports=[{"status": "applied"}],
+        **stale_label_fields,
         recipe_trace=["scan", "apply"],
     )
 
@@ -148,26 +157,10 @@ def test_build_import_recipe_preserves_applied_trace_and_writes_json(tmp_path):
         warnings=["Review labels."],
     )
     target = tmp_path / "recipe.json"
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
-
-    assert target.read_bytes().endswith(b"\n")
-    assert loaded.label_sources == []
-    assert loaded.bids == {
-        "root": "/data",
-        "selected_scope": {"events_files": ["/data/events.tsv"]},
-    }
-    assert loaded.skip_labels is True
-    assert loaded.label_carriers == []
-    assert loaded.label_carrier_plan == []
-    assert loaded.label_carrier == ""
-    assert loaded.excluded_label_carriers == []
-    assert loaded.event_roles == {}
-    assert loaded.class_map == {}
+    loaded = _roundtrip(target, recipe)
+    _assert_labels_skipped(loaded)
     assert loaded.recipe_trace == ["scan", "apply", "recipe:recipe-1"]
     assert loaded.warnings == ["Review labels."]
-    assert loaded.label_imports == []
-    assert loaded.run_event_mappings == {}
     assert {
         "epoch",
         "epoch_settings",
@@ -204,19 +197,12 @@ def test_recipe_preserves_reviewed_label_content_identity(tmp_path):
         loaded_files=["/data/sample.fif"],
         label_sources=["/data"],
         label_carriers=["/data/events.tsv"],
-        bids={},
         label_carrier_plan=[{"path": "/data/events.tsv"}],
-        metadata=[],
-        format_capabilities=[],
-        skip_labels=False,
         label_carrier="external_files",
-        excluded_label_carriers=[],
         validation_decision="needs_confirmation",
         confirmations=["Confirm labels."],
         event_roles={"trial_type": "class label"},
         class_map={"left": "Left"},
-        internal_event_selection={},
-        run_event_mappings={},
         label_imports=[{"status": "applied"}],
         recipe_trace=["content:scope-digest", "applied:interp-identity"],
     )
@@ -228,8 +214,7 @@ def test_recipe_preserves_reviewed_label_content_identity(tmp_path):
         content_identity=content_identity,
     )
     target = tmp_path / "identity-recipe.json"
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
+    loaded = _roundtrip(target, recipe)
 
     assert loaded.content_identity == content_identity
     assert loaded.recipe_trace == [
@@ -314,10 +299,7 @@ def test_recipe_bounds_derived_placement_evidence_but_replays_literal_values(
     )
     target = tmp_path / "large-preview.json"
 
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
-
-    assert target.stat().st_size <= IMPORT_RECIPE_MAX_BYTES
+    loaded = _roundtrip(target, recipe)
     [plan] = loaded.label_carrier_plan
     review = plan["placement_reviews"]["event_code"]
     assert review["code_mapping_count"] == mapping_count
@@ -375,10 +357,7 @@ def test_recipe_dense_timing_stats_roundtrip_preserves_choices(tmp_path, stats_k
     original_choices = choices_from_import_recipe(recipe)
     target = tmp_path / "dense-timing.json"
 
-    recipe.write_json(str(target))
-    loaded = load_import_recipe(str(target))
-
-    assert target.stat().st_size <= IMPORT_RECIPE_MAX_BYTES
+    loaded = _roundtrip(target, recipe)
     assert choices_from_import_recipe(loaded) == original_choices
     assert loaded.content_identity == recipe.content_identity
     assert loaded.label_carrier_plan[0][stats_key] == {
@@ -562,9 +541,7 @@ def test_recipe_roundtrip_retains_sample_coordinate_contract(tmp_path, base, ori
         ],
     )
     target = tmp_path / "recipe.json"
-    recipe.write_json(str(target))
-
-    choices = choices_from_import_recipe(load_import_recipe(str(target)))
+    choices = choices_from_import_recipe(_roundtrip(target, recipe))
 
     carrier = choices["label_carrier_choices"]["/data/events.tsv"]
     assert carrier["sample_index_base"] == base
@@ -581,23 +558,13 @@ def test_choices_from_import_recipe_skip_labels_suppresses_label_choices():
 
     choices = choices_from_import_recipe(recipe)
 
-    assert choices["recipe_id"] == "recipe-1"
-    assert choices["selected_eeg_files"] == ["/data/sub-01.fif"]
-    assert choices["metadata_overrides"] == {"sub-01.fif": {"subject": "S01"}}
-    assert choices["skip_labels"] is True
+    assert choices == {
+        "recipe_id": "recipe-1",
+        "selected_eeg_files": ["/data/sub-01.fif"],
+        "metadata_overrides": {"sub-01.fif": {"subject": "S01"}},
+        "skip_labels": True,
+    }
     assert recipe_module.required_label_carriers_from_recipe(recipe) == []
-    for key in (
-        "label_sources",
-        "label_carrier",
-        "excluded_label_carriers",
-        "required_label_carriers",
-        "label_carrier_choices",
-        "event_roles",
-        "class_map",
-        "internal_event_selection",
-        "run_event_mappings",
-    ):
-        assert key not in choices
 
 
 def test_choices_from_import_recipe_preserves_event_order_targets():

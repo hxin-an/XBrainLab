@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
+from PyQt6.QtWidgets import QStatusBar
 
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.llm.agent.ui_handoff import (
@@ -23,17 +23,26 @@ from XBrainLab.ui.interaction_outcome import (
 from XBrainLab.ui.panel_navigation import PanelPreparationFailure
 
 
+@pytest.fixture(autouse=True)
+def _qt(qapp):
+    """Construct the production status surface under Qt."""
+
+
 class _DeferredWindow:
     def __init__(self, open_epoching: Callable[[], InteractionOutcome]) -> None:
         self.ready_callbacks: list[Callable[[object], None]] = []
         self.failed_callbacks: list[Callable[[object], None]] = []
         self.navigation_calls: list[int] = []
         self.navigation_sessions: list[Any] = []
-        self.status_bar = MagicMock()
+        self.status_bar = QStatusBar()
+        self.opened = []
+
+        def show_dialog():
+            self.opened.append(current_interaction_completion())
+            return open_epoching()
+
         self.preprocess_panel = SimpleNamespace(
-            sidebar=SimpleNamespace(
-                open_epoching=MagicMock(side_effect=open_epoching),
-            )
+            sidebar=SimpleNamespace(open_epoching=show_dialog)
         )
 
     def switch_page(
@@ -77,135 +86,83 @@ class _SynchronouslyFailedWindow(_DeferredWindow):
         return False
 
 
-def test_restart_detaches_assistant_without_losing_desktop_command_result() -> None:
-    callbacks = []
-    desktop_results = []
+def _epoch_request():
+    return WorkflowUiHandoffRequest.for_decision(
+        "create_epoch", decision_fields=("epoch_window",)
+    )
 
-    def open_epoching():
-        completion = current_interaction_completion()
-        assert completion is not None
-        command = completion.prepare_command(
-            context=object(),
-            on_result=desktop_results.append,
-            on_error=None,
+
+@pytest.mark.parametrize("detach", [True, False])
+def test_deferred_completion_preserves_desktop_delivery_across_restart(detach):
+    callbacks = []
+    desktop = []
+
+    def schedule():
+        session = current_interaction_completion()
+        assert session is not None
+        command = session.prepare_command(
+            context=object(), on_result=desktop.append, on_error=None
         )
         command.mark_started(True)
         callbacks.append(command)
-        return InteractionOutcome.accepted("Scheduled")
-
-    window = _DeferredWindow(open_epoching)
-    host = WorkflowUiHandoffHost(window)
-    old = WorkflowUiHandoffRequest.for_decision(
-        "create_epoch", decision_fields=("epoch_window",)
-    )
-    old_results = []
-    host.open(old, on_terminal=old_results.append)
-    window.deliver_ready()
-    host.detach_assistant()
-    assert host.active_request is None
-
-    new = WorkflowUiHandoffRequest.for_decision(
-        "create_epoch", decision_fields=("epoch_window",)
-    )
-    new_results = []
-    host.open(new, on_terminal=new_results.append)
-    result = CommandResult.success_result(
-        command_name="create_epoch",
-        message="Completed",
-        state={},
-        changed_state=ChangedState(epoch_changed=True),
-    )
-    callbacks[0].on_result(result)
-    callbacks[0].on_result(result)
-    assert desktop_results == [result]
-    assert old_results == []
-    assert new_results == []
-    assert host.active_request is new
-
-
-def test_restart_detach_prevents_unstarted_deferred_dialog_from_opening() -> None:
-    window = _DeferredWindow(lambda: InteractionOutcome.cancelled())
-    host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision(
-        "create_epoch", decision_fields=("epoch_window",)
-    )
-    host.open(request)
-    host.detach_assistant()
-    window.deliver_ready()
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
-    assert host.active_request is None
-
-
-def test_deferred_modal_rebinds_original_session_until_async_terminal() -> None:
-    scheduled_callbacks: list[Any] = []
-    bound_sessions: list[Any] = []
-
-    def _open_epoching() -> InteractionOutcome:
-        completion = current_interaction_completion()
-        assert completion is not None
-        bound_sessions.append(completion)
-
-        def _on_result(_result: CommandResult) -> None:
-            return None
-
-        callbacks = completion.prepare_command(
-            context=object(),
-            on_result=_on_result,
-            on_error=None,
-        )
-        callbacks.mark_started(True)
-        scheduled_callbacks.append(callbacks)
         return InteractionOutcome.accepted("Epoch creation was scheduled.")
 
-    window = _DeferredWindow(_open_epoching)
+    window = _DeferredWindow(schedule)
     host = WorkflowUiHandoffHost(window)
-    request = WorkflowUiHandoffRequest.for_decision(
-        "create_epoch",
-        decision_fields=("epoch_window",),
-    )
-    terminal: list[WorkflowUiHandoffResolution] = []
-
+    request = _epoch_request()
+    terminal = []
     initial = host.open(request, on_terminal=terminal.append)
-
     assert initial.status is WorkflowUiHandoffResolutionStatus.COMMAND_PENDING
-    assert initial.status.is_terminal is False
+    assert not initial.status.is_terminal
     assert host.active_request is request
-    assert terminal == []
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
-
+    assert not terminal and not window.opened
     window.deliver_ready()
-
     assert host.active_request is request
-    assert terminal == []
-    assert len(bound_sessions) == 1
-    assert bound_sessions[0] is window.navigation_sessions[0]
-    assert bound_sessions[0].request_id == request.request_id
-    assert bound_sessions[0].command_name == request.command_name
-    window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
+    assert not terminal
+    (session,) = window.opened
+    assert session is window.navigation_sessions[0]
+    assert session.request_id == request.request_id
+    assert session.command_name == request.command_name
+    if detach:
+        host.detach_assistant()
+        assert host.active_request is None
+        new = _epoch_request()
+        new_results = []
+        host.open(new, on_terminal=new_results.append)
 
-    scheduled_callbacks[0].on_result(
-        CommandResult.success_result(
+    def completed(message):
+        return CommandResult.success_result(
             command_name="create_epoch",
-            message="Epoch creation completed.",
+            message=message,
             state={},
             changed_state=ChangedState(epoch_changed=True),
         )
-    )
-    window.deliver_ready()
-    scheduled_callbacks[0].on_result(
-        CommandResult.success_result(
-            command_name="create_epoch",
-            message="Duplicate epoch completion.",
-            state={},
-            changed_state=ChangedState(epoch_changed=True),
-        )
-    )
 
-    assert len(terminal) == 1
-    assert terminal[0].status is WorkflowUiHandoffResolutionStatus.COMPLETED
-    assert terminal[0].matches(request)
+    result = completed("Epoch creation completed.")
+    (command,) = callbacks
+    command.on_result(result)
+    window.deliver_ready()
+    command.on_result(result if detach else completed("Duplicate epoch completion."))
+    assert desktop == [result]
+    assert len(window.opened) == 1
+    if detach:
+        assert not terminal and not new_results
+        assert host.active_request is new
+    else:
+        (outcome,) = terminal
+        assert outcome.status is WorkflowUiHandoffResolutionStatus.COMPLETED
+        assert outcome.matches(request)
+        assert host.active_request is None
+
+
+def test_restart_detach_prevents_unstarted_deferred_dialog_from_opening():
+    window = _DeferredWindow(lambda: InteractionOutcome.cancelled())
+    host = WorkflowUiHandoffHost(window)
+    host.open(_epoch_request())
+    host.detach_assistant()
+    window.deliver_ready()
+    assert not window.opened
     assert host.active_request is None
-    window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -247,7 +204,7 @@ def test_deferred_modal_delivers_one_immediate_terminal_outcome(
     assert terminal[0].status is expected_status
     assert terminal[0].matches(request)
     assert host.active_request is None
-    window.preprocess_panel.sidebar.open_epoching.assert_called_once_with()
+    assert len(window.opened) == 1
 
 
 @pytest.mark.parametrize("abandon", [True, False])
@@ -282,7 +239,7 @@ def test_late_ready_after_preparation_failure_never_opens_dialog(abandon):
         assert outcome.status is WorkflowUiHandoffResolutionStatus.FAILED
         assert outcome.matches(request)
     assert host.active_request is None
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
+    assert not window.opened
 
 
 @pytest.mark.parametrize(
@@ -301,4 +258,4 @@ def test_synchronous_prepare_start_failure_returns_correlated_terminal(window_ty
     assert outcome.status is WorkflowUiHandoffResolutionStatus.FAILED
     assert outcome.matches(request)
     assert host.active_request is None
-    window.preprocess_panel.sidebar.open_epoching.assert_not_called()
+    assert not window.opened

@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
 import pytest
 
@@ -17,28 +17,25 @@ from scripts.validation.inspect_local_assistant_runtime import (
 )
 from tests.model_cache import create_hf_cache
 from XBrainLab.llm.core.config import LLMConfig
+from XBrainLab.llm.core.engine import LLMEngine
 from XBrainLab.llm.core.generation import GenerationProfile
 
 
-def test_classify_runtime_reports_cpu_fallback(tmp_path: Path, monkeypatch):
-    config = LLMConfig()
-    config.device = "cuda"
-    config.cache_dir = str(tmp_path / "models")
-    config.load_in_4bit = True
-    create_hf_cache(Path(config.cache_dir), config.model_name, monkeypatch)
+@pytest.fixture
+def runtime(tmp_path, monkeypatch):
+    config = LLMConfig(device="cpu", cache_dir=str(tmp_path / "models"))
+    monkeypatch.setattr(config, "missing_local_runtime_packages", list)
+    return config
 
-    with (
-        patch(
-            "XBrainLab.llm.core.config.importlib.util.find_spec",
-            return_value=object(),
-        ),
-        patch.object(
-            LLMConfig,
-            "local_backend_cpu_fallback_reason",
-            return_value="no kernel image",
-        ) as probe,
-    ):
-        result = classify_runtime(config)
+
+def test_classify_runtime_reports_cpu_fallback(runtime, monkeypatch):
+    runtime.device = "cuda"
+    runtime.load_in_4bit = True
+    create_hf_cache(Path(runtime.cache_dir), runtime.model_name, monkeypatch)
+    with patch.object(
+        runtime, "local_backend_cpu_fallback_reason", return_value="no kernel image"
+    ) as probe:
+        result = classify_runtime(runtime)
 
     probe.assert_called_once_with()
     assert result["classification"] == "cpu-fallback"
@@ -47,18 +44,8 @@ def test_classify_runtime_reports_cpu_fallback(tmp_path: Path, monkeypatch):
     assert result["gpu_fallback_reason"] == "no kernel image"
 
 
-def test_classify_runtime_reports_missing_cache(tmp_path: Path):
-    config = LLMConfig()
-    config.device = "cpu"
-    config.cache_dir = str(tmp_path / "models")
-    config.load_in_4bit = False
-
-    with patch(
-        "XBrainLab.llm.core.config.importlib.util.find_spec",
-        return_value=object(),
-    ):
-        result = classify_runtime(config)
-
+def test_classify_runtime_reports_missing_cache(runtime):
+    result = classify_runtime(runtime)
     assert result["classification"] == "missing-cache"
     assert result["has_local_cache"] is False
 
@@ -148,13 +135,22 @@ def test_smoke_skips_when_local_runtime_unavailable(tmp_path: Path, run_smoke):
 
 
 @pytest.fixture
-def engine_type():
-    with (
-        patch.object(LLMConfig, "has_local_model_cache", return_value=True),
-        patch.object(LLMConfig, "missing_local_runtime_packages", return_value=[]),
-        patch("scripts.validation.inspect_local_assistant_runtime.LLMEngine") as engine,
-    ):
+def engine_type(runtime, monkeypatch):
+    create_hf_cache(Path(runtime.cache_dir), runtime.model_name, monkeypatch)
+    with patch(
+        "scripts.validation.inspect_local_assistant_runtime.LLMEngine"
+    ) as engine:
         yield engine
+
+
+def _separate_engines(engine_type, streams):
+    engines = []
+    for stream in streams:
+        engine = create_autospec(LLMEngine, instance=True)
+        engine.generate_stream.return_value = stream
+        engines.append(engine)
+    engine_type.side_effect = engines
+    return engines
 
 
 def _proposal(action="switch_panel", parameters=None, **extra):
@@ -162,31 +158,34 @@ def _proposal(action="switch_panel", parameters=None, **extra):
     return json.dumps({"tool_name": action, "parameters": values, **extra})
 
 
-def test_smokes_use_independent_budgets_and_close_both_engines(engine_type):
-    config = LLMConfig(device="cpu", max_new_tokens=512)
-    engine = engine_type.return_value
-    engine.generate_stream.side_effect = [iter(["READY"]), iter([_proposal()])]
+def test_smokes_use_independent_budgets_and_close_both_engines(engine_type, runtime):
+    config = runtime
+    prompt_engine, structured_engine = _separate_engines(
+        engine_type, [iter(["READY"]), iter([_proposal()])]
+    )
     prompt = run_prompt_smoke(config, prompt="Ready?")
     assert prompt["status"] == "passed"
     assert prompt["response"] == "READY"
-    engine.close.assert_called_once_with()
+    prompt_engine.close.assert_called_once_with()
     assert run_structured_output_smoke(config)["status"] == "passed"
-    assert engine.close.call_count == 2
+    for engine in (prompt_engine, structured_engine):
+        engine.close.assert_called_once_with()
     configs = [call.args[0] for call in engine_type.call_args_list]
     assert [item.max_new_tokens for item in configs] == [32, 256]
     assert all(not item.do_sample for item in configs)
     assert config.max_new_tokens == 512
     assert config.do_sample
-    first, second = engine.generate_stream.call_args_list
+    [first] = prompt_engine.generate_stream.call_args_list
+    [second] = structured_engine.generate_stream.call_args_list
     assert first.args[0][-1]["content"] == "Ready?"
     assert first.kwargs["profile"] is GenerationProfile.INFORMATIONAL_TEXT
     assert second.kwargs["profile"] is GenerationProfile.STRUCTURED_DECISION
     assert _proposal() in second.args[0][-1]["content"]
 
 
-def test_structured_smoke_closes_engine_when_generation_fails(engine_type):
+def test_structured_smoke_closes_engine_when_generation_fails(engine_type, runtime):
     engine_type.return_value.generate_stream.side_effect = RuntimeError("failed")
-    result = run_structured_output_smoke(LLMConfig(device="cpu"))
+    result = run_structured_output_smoke(runtime)
     assert result["status"] == "failed"
     engine_type.return_value.close.assert_called_once_with()
 
@@ -206,66 +205,54 @@ def test_structured_smoke_closes_engine_when_generation_fails(engine_type):
         ("Here is the action:\n```json\n" + _proposal() + "\n```", "output_format"),
     ],
 )
-def test_structured_smoke_rejects_non_target_tool_call(engine_type, response, failure):
+def test_structured_smoke_rejects_non_target_tool_call(
+    engine_type, runtime, response, failure
+):
     engine_type.return_value.generate_stream.return_value = iter([response])
-    result = run_structured_output_smoke(LLMConfig(device="cpu"))
+    result = run_structured_output_smoke(runtime)
     assert result["status"] == "failed"
     assert result["failure_type"] == failure
     engine_type.return_value.close.assert_called_once_with()
 
 
-def test_json_main_suppresses_product_info_logs(capsys):
-    config = LLMConfig()
-    runtime = {"classification": "gpu-ready"}
+@pytest.mark.parametrize(
+    ("options", "replies", "expected", "exit_code"),
+    [
+        (["--prompt-smoke"], ["READY"], {"prompt_smoke": "passed"}, 0),
+        (["--structured-smoke"], ["bad"], {"structured_output_smoke": "failed"}, 1),
+        (
+            ["--prompt-smoke", "--structured-smoke"],
+            ["", _proposal()],
+            {"prompt_smoke": "failed", "structured_output_smoke": "passed"},
+            1,
+        ),
+    ],
+)
+def test_strict_cli_runs_requested_smokes_without_polluting_json(
+    runtime, engine_type, capsys, options, replies, expected, exit_code
+):
     logger = logging.getLogger("XBrainLab.LLM")
     handler = logging.StreamHandler(sys.stdout)
     logger.addHandler(handler)
     original_level = logger.level
     logger.setLevel(logging.INFO)
 
-    def _prompt_smoke(_config):
+    def generate(reply):
         logger.info("runtime detail that must not corrupt JSON")
-        return {"status": "passed", "message": "ok", "response": "READY"}
+        yield reply
 
+    engines = _separate_engines(engine_type, map(generate, replies))
     try:
-        with (
-            patch.object(LLMConfig, "load_from_file", return_value=config),
-            patch(
-                "scripts.validation.inspect_local_assistant_runtime.classify_runtime",
-                return_value=runtime,
-            ),
-            patch(
-                "scripts.validation.inspect_local_assistant_runtime.run_prompt_smoke",
-                side_effect=_prompt_smoke,
-            ),
-        ):
-            exit_code = main(["--format", "json", "--prompt-smoke", "--strict"])
+        with patch.object(LLMConfig, "load_from_file", return_value=runtime):
+            status = main(["--format", "json", *options, "--strict"])
     finally:
         logger.removeHandler(handler)
         logger.setLevel(original_level)
 
-    assert exit_code == 0
-    assert json.loads(capsys.readouterr().out)["prompt_smoke"]["status"] == "passed"
-
-
-def test_strict_main_fails_when_requested_smoke_fails(capsys):
-    config = LLMConfig()
-
-    with (
-        patch.object(LLMConfig, "load_from_file", return_value=config),
-        patch(
-            "scripts.validation.inspect_local_assistant_runtime.classify_runtime",
-            return_value={"classification": "gpu-ready"},
-        ),
-        patch(
-            "scripts.validation.inspect_local_assistant_runtime.run_structured_output_smoke",
-            return_value={"status": "failed", "message": "bad", "response": ""},
-        ),
-    ):
-        exit_code = main(["--format", "json", "--structured-smoke", "--strict"])
-
-    assert exit_code == 1
-    assert (
-        json.loads(capsys.readouterr().out)["structured_output_smoke"]["status"]
-        == "failed"
-    )
+    assert status == exit_code
+    result = json.loads(capsys.readouterr().out)
+    assert {
+        key: row["status"] for key, row in result.items() if key.endswith("_smoke")
+    } == expected
+    for engine in engines:
+        engine.close.assert_called_once_with()

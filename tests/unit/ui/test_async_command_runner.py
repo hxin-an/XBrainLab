@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -15,8 +16,6 @@ from PyQt6.QtWidgets import QWidget
 from XBrainLab.backend.application import ChangedState, CommandResult, QueryStateCommand
 from XBrainLab.ui import async_command_runner
 from XBrainLab.ui.async_command_runner import (
-    AsyncCommandCleanup,
-    AsyncCommandDelivery,
     AsyncCommandRegistry,
     QtApplicationCommandRunner,
 )
@@ -53,9 +52,17 @@ class _FinishedOnlyWorker(Worker):
         self.signals.finished.emit()
 
 
-class _FailingRegistry(AsyncCommandRegistry):
+class _TrackingRegistry(AsyncCommandRegistry):
+    def __init__(self, *, reject=False):
+        super().__init__()
+        self.reject = reject
+        self.receivers: list[QObject] = []
+
     def register(self, handle) -> None:
-        raise RuntimeError("registry rejected command handle")
+        super().register(handle)
+        self.receivers.append(handle)
+        if self.reject:
+            raise RuntimeError("registry rejected command handle after append")
 
 
 def _is_gui_thread() -> bool:
@@ -68,8 +75,6 @@ def _is_gui_thread() -> bool:
     [
         "worker",
         "active_append",
-        "delivery",
-        "cleanup",
         "result_connect",
         "error_connect",
         "finished_connect",
@@ -87,31 +92,12 @@ def test_partial_setup_failure_rolls_back_every_acquired_resource(
     qtbot.addWidget(context)
     busy_states: list[bool] = []
     cast(Any, context).set_busy = lambda busy: busy_states.append(bool(busy))
-    registry = (
-        _FailingRegistry()
-        if failure_stage == "active_append"
-        else AsyncCommandRegistry()
-    )
-    receivers: list[QObject] = []
+    registry = _TrackingRegistry(reject=failure_stage == "active_append")
 
     def worker_factory(_execute):
         if failure_stage == "worker":
             raise RuntimeError("worker construction failed")
         return _FakeWorker(failure_stage)
-
-    def delivery_factory(**kwargs):
-        if failure_stage == "delivery":
-            raise RuntimeError("delivery construction failed")
-        receiver = AsyncCommandDelivery(**kwargs)
-        receivers.append(receiver)
-        return receiver
-
-    def cleanup_factory(finish):
-        if failure_stage == "cleanup":
-            raise RuntimeError("cleanup construction failed")
-        receiver = AsyncCommandCleanup(finish)
-        receivers.append(receiver)
-        return receiver
 
     class _Pool:
         def start(self, _worker) -> None:
@@ -131,8 +117,6 @@ def test_partial_setup_failure_rolls_back_every_acquired_resource(
         on_error=None,
         busy_target=None,
         allow_during_shutdown=False,
-        delivery_factory=delivery_factory,
-        cleanup_factory=cleanup_factory,
         thread_pool_factory=cast(Any, thread_pool_factory),
         worker_factory=cast(Any, worker_factory),
         registry=registry,
@@ -141,9 +125,9 @@ def test_partial_setup_failure_rolls_back_every_acquired_resource(
     assert started is False
     assert busy_states == [True, False]
     assert registry.active_count(context) == 0
-    if receivers:
+    if registry.receivers:
         qtbot.waitUntil(
-            lambda: all(sip.isdeleted(receiver) for receiver in receivers),
+            lambda: all(sip.isdeleted(receiver) for receiver in registry.receivers),
             timeout=1_000,
         )
 
@@ -166,10 +150,9 @@ def test_real_threadpool_contains_callback_exceptions_and_cleans_up(
         busy_threads.append(_is_gui_thread())
 
     cast(Any, context).set_busy = set_busy
-    registry = AsyncCommandRegistry()
+    registry = _TrackingRegistry()
     worker_started = threading.Event()
     worker_release = threading.Event()
-    receivers: list[QObject] = []
     uncaught: list[tuple[Any, ...]] = []
     callback_threads: list[bool] = []
     result_attempts: list[CommandResult] = []
@@ -195,16 +178,6 @@ def test_real_threadpool_contains_callback_exceptions_and_cleans_up(
         if failure_stage == "error":
             raise RuntimeError("error callback failed")
 
-    def delivery_factory(**kwargs):
-        receiver = AsyncCommandDelivery(**kwargs)
-        receivers.append(receiver)
-        return receiver
-
-    def cleanup_factory(finish):
-        receiver = AsyncCommandCleanup(finish)
-        receivers.append(receiver)
-        return receiver
-
     runner = QtApplicationCommandRunner(
         context=context,
         command=QueryStateCommand(),
@@ -213,8 +186,6 @@ def test_real_threadpool_contains_callback_exceptions_and_cleans_up(
         on_error=on_error,
         busy_target=None,
         allow_during_shutdown=False,
-        delivery_factory=delivery_factory,
-        cleanup_factory=cleanup_factory,
         registry=registry,
     )
 
@@ -224,7 +195,7 @@ def test_real_threadpool_contains_callback_exceptions_and_cleans_up(
     worker_release.set()
     qtbot.waitUntil(lambda: registry.active_count(context) == 0, timeout=2_000)
     qtbot.waitUntil(
-        lambda: all(sip.isdeleted(receiver) for receiver in receivers),
+        lambda: all(sip.isdeleted(receiver) for receiver in registry.receivers),
         timeout=2_000,
     )
 
@@ -245,76 +216,53 @@ def _result() -> CommandResult:
     )
 
 
-def test_cleanup_defers_finished_during_reentrant_outcome_delivery(qtbot) -> None:
+@pytest.mark.parametrize(
+    "error_first", [False, True], ids=["nested-result", "unhandled-error"]
+)
+def test_only_first_outcome_precedes_reentrant_cleanup(qtbot, error_first) -> None:
     context = QWidget()
     qtbot.addWidget(context)
     events: list[str] = []
-    cleanup = AsyncCommandCleanup(lambda: events.append("finished"))
+    registry = AsyncCommandRegistry()
+    worker = Worker(_result)
 
     def on_result(_result: CommandResult) -> None:
         events.append("result-start")
-        cleanup.handle_finished()
-        assert events == ["result-start"]
+        if len(events) == 1:
+            # A nested event loop can deliver another outcome and finished
+            # before the original callback returns.
+            worker.signals.result.emit(_result)
+            worker.signals.error.emit((ValueError, ValueError("late error"), ""))
+            worker.signals.finished.emit()
+            events.append(f"active={registry.active_count(context)}")
         events.append("result-end")
 
-    delivery = AsyncCommandDelivery(
-        context=context,
-        command=QueryStateCommand(),
-        on_result=on_result,
-        on_error=None,
-        allow_during_shutdown=False,
-        parent=context,
-    )
-    cleanup.bind_delivery(delivery)
+    class InlinePool:
+        def start(self, task):
+            if error_first:
+                task.signals.error.emit((ValueError, ValueError("unhandled"), ""))
+            task.run()
 
-    cleanup.handle_result(_result())
-    cleanup.handle_finished()
-
-    assert events == ["result-start", "result-end", "finished"]
-
-
-def test_finished_only_worker_fails_interaction_session_and_releases_ownership(
-    qtbot,
-) -> None:
-    context = QWidget()
-    cast(Any, context).main_window = SimpleNamespace()
-    qtbot.addWidget(context)
-    cast(Any, context).set_busy = lambda _busy: None
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id="request-finished-only",
-        command_name="query_state",
-        on_terminal=terminal.append,
-    )
-    callbacks = session.prepare_command(
-        context=context,
-        on_result=lambda _result: None,
-        on_error=None,
-    )
-    registry = AsyncCommandRegistry()
     runner = QtApplicationCommandRunner(
         context=context,
         command=QueryStateCommand(),
         execute=_result,
-        on_result=callbacks.on_result,
-        on_error=callbacks.on_error,
-        on_finished=callbacks.on_finished,
+        on_result=on_result,
+        on_error=None if error_first else lambda _error: events.append("error"),
+        on_finished=lambda: events.append("finished"),
         busy_target=context,
         allow_during_shutdown=False,
-        worker_factory=_FinishedOnlyWorker,
+        worker_factory=lambda _execute: worker,
+        thread_pool_factory=cast(Any, InlinePool),
         registry=registry,
     )
-
-    assert runner.start() is True
-    callbacks.mark_started(True)
-    qtbot.waitUntil(lambda: bool(terminal), timeout=2_000)
-    qtbot.waitUntil(lambda: registry.active_count(context) == 0, timeout=2_000)
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
-    assert terminal[0].message == (
-        "The asynchronous UI command finished without returning a result."
-    )
+    assert runner.start()
+    worker.signals.result.emit(_result())
+    if error_first:
+        assert events == ["finished"]
+    else:
+        assert events == ["result-start", "active=1", "result-end", "finished"]
+    assert registry.active_count(context) == 0
 
 
 def test_chained_commands_keep_shared_busy_target_disabled_until_both_finish(
@@ -338,7 +286,7 @@ def test_chained_commands_keep_shared_busy_target_disabled_until_both_finish(
         QtApplicationCommandRunner(
             context=target,
             command=QueryStateCommand(),
-            execute=lambda index=index: execute(index),
+            execute=partial(execute, index),
             on_result=lambda _result: None,
             on_error=None,
             busy_target=target,
@@ -361,113 +309,75 @@ def test_chained_commands_keep_shared_busy_target_disabled_until_both_finish(
     assert busy_states == [True, False]
 
 
-def _blocked_query(
-    context,
-    registry,
-    worker_started,
-    worker_release,
-    *,
-    on_result,
-    on_error,
-    on_finished=None,
-):
-    def execute() -> CommandResult:
-        worker_started.set()
-        assert worker_release.wait(timeout=2.0)
+@pytest.mark.parametrize(
+    "teardown", ["finished-only", "deleted-owner", "shutdown", "shutdown-direct"]
+)
+def test_unfinished_query_releases_busy_state_and_session(qtbot, teardown):
+    context = QWidget()
+    window = SimpleNamespace(_closing_in_progress=False)
+    context.main_window = window
+    qtbot.addWidget(context)
+    busy = []
+    context.set_busy = busy.append
+    registry = AsyncCommandRegistry()
+    started = threading.Event()
+    release = threading.Event()
+    delivered = []
+    terminal = []
+    callbacks = None
+    if teardown != "shutdown-direct":
+        session = InteractionCompletionSession(
+            request_id=f"request-{teardown}",
+            command_name="query_state",
+            on_terminal=terminal.append,
+        )
+        callbacks = session.prepare_command(
+            context=context, on_result=delivered.append, on_error=None
+        )
+
+    def execute():
+        started.set()
+        assert release.wait(timeout=2)
         return _result()
 
-    return QtApplicationCommandRunner(
+    finished_only = teardown == "finished-only"
+    options = {"worker_factory": _FinishedOnlyWorker} if finished_only else {}
+    runner = QtApplicationCommandRunner(
         context=context,
         command=QueryStateCommand(),
-        execute=execute,
-        on_result=on_result,
-        on_error=on_error,
-        on_finished=on_finished,
+        execute=_result if finished_only else execute,
+        on_result=callbacks.on_result if callbacks else delivered.append,
+        on_error=callbacks.on_error if callbacks else None,
+        on_finished=callbacks.on_finished if callbacks else None,
         busy_target=context,
         allow_during_shutdown=False,
         registry=registry,
+        **options,
     )
-
-
-@pytest.mark.parametrize("teardown", ["deleted-owner", "shutdown"])
-def test_teardown_drops_screen_callback_and_settles_interaction_session(
-    qtbot, teardown
-) -> None:
-    context = QWidget()
-    main_window = SimpleNamespace(_closing_in_progress=False)
-    cast(Any, context).main_window = main_window
-    qtbot.addWidget(context)
-    cast(Any, context).set_busy = lambda _busy: None
-    registry = AsyncCommandRegistry()
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    delivered: list[CommandResult] = []
-    terminal = []
-    session = InteractionCompletionSession(
-        request_id=f"request-{teardown}",
-        command_name="query_state",
-        on_terminal=terminal.append,
-    )
-    callbacks = session.prepare_command(
-        context=context,
-        on_result=delivered.append,
-        on_error=None,
-    )
-
-    runner = _blocked_query(
-        context,
-        registry,
-        worker_started,
-        worker_release,
-        on_result=callbacks.on_result,
-        on_error=callbacks.on_error,
-        on_finished=callbacks.on_finished,
-    )
-
-    assert runner.start() is True
-    callbacks.mark_started(True)
-    assert worker_started.wait(timeout=1.0)
-    if teardown == "deleted-owner":
-        context.deleteLater()
-        qtbot.waitUntil(lambda: sip.isdeleted(context), timeout=1_000)
-    else:
-        main_window._closing_in_progress = True
-    worker_release.set()
-    qtbot.waitUntil(lambda: bool(terminal), timeout=2_000)
-    qtbot.waitUntil(lambda: registry.active_count(context) == 0, timeout=2_000)
-
-    assert delivered == []
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
+    assert runner.start()
+    if callbacks:
+        callbacks.mark_started(True)
+    if not finished_only:
+        try:
+            assert started.wait(timeout=1)
+            if teardown == "deleted-owner":
+                context.deleteLater()
+                qtbot.waitUntil(lambda: sip.isdeleted(context), timeout=1000)
+            else:
+                window._closing_in_progress = True
+        finally:
+            release.set()
+    if callbacks:
+        qtbot.waitUntil(lambda: bool(terminal), timeout=2000)
+        [event] = terminal
+        assert event.status is InteractionCompletionStatus.FAILED
+        if finished_only:
+            assert (
+                event.message
+                == "The asynchronous UI command finished without returning a result."
+            )
+    qtbot.waitUntil(lambda: registry.active_count(context) == 0, timeout=2000)
+    assert not delivered
     assert async_command_runner._ASYNC_BUSY_STATE.active_count(context) == 0
-
-
-def test_shutdown_drops_result_and_still_clears_busy_state(qtbot) -> None:
-    context = QWidget()
-    main_window = SimpleNamespace(_closing_in_progress=False)
-    cast(Any, context).main_window = main_window
-    qtbot.addWidget(context)
-    busy_states: list[bool] = []
-    cast(Any, context).set_busy = lambda busy: busy_states.append(bool(busy))
-    registry = AsyncCommandRegistry()
-    worker_started = threading.Event()
-    worker_release = threading.Event()
-    delivered: list[CommandResult] = []
-
-    runner = _blocked_query(
-        context,
-        registry,
-        worker_started,
-        worker_release,
-        on_result=delivered.append,
-        on_error=None,
-    )
-
-    assert runner.start() is True
-    assert worker_started.wait(timeout=1.0)
-    main_window._closing_in_progress = True
-    worker_release.set()
-    qtbot.waitUntil(lambda: registry.active_count(context) == 0, timeout=2_000)
-
-    assert delivered == []
-    assert busy_states == [True, False]
+    if teardown != "deleted-owner":
+        assert busy == [True, False]

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Mapping
-from typing import Any, cast
+from typing import Any, TypeGuard, cast
 
 from PIL import Image
+
+from scripts.dev.evidence_io import same_json
+from scripts.validation.capture_artifacts import dpi_scale, qt_physical_dimension
 
 RESPONSE_SCREEN = "main-window-dock-420-response-visible.png"
 DPI_CONTENT_REGIONS = {"message_content", "warning_or_error", "confirmation_card"}
@@ -72,6 +76,41 @@ FULL_WINDOW_CHECKS = {
     "dock_is_not_floating",
     "render_content_ready",
 }
+
+
+def positive_dimensions(
+    value: object, *, width: int | None = None
+) -> TypeGuard[list[int]]:
+    return bool(
+        isinstance(value, list)
+        and len(value) == 2
+        and (width is None or value[0] == width)
+        and all(type(item) is int and 0 < item <= 2**31 - 1 for item in value)
+    )
+
+
+def matches_scale(value: object, expected: object, tolerance: float) -> bool:
+    try:
+        return math.isclose(
+            dpi_scale(value), dpi_scale(expected), rel_tol=0, abs_tol=tolerance
+        )
+    except ValueError:
+        return False
+
+
+def matches_pixel_size(record: Mapping[str, Any], ratio: object) -> bool:
+    """Only complete, positive Qt sizes and a numeric DPR can prove scaling."""
+    logical = record.get("logical_size")
+    pixels = record.get("pixel_size")
+    if not positive_dimensions(logical) or not positive_dimensions(pixels):
+        return False
+    if type(ratio) not in (int, float):
+        return False
+    try:
+        scale = dpi_scale(ratio)
+        return pixels == [qt_physical_dimension(n, scale) for n in logical]
+    except (ValueError, OverflowError):
+        return False
 
 
 def capture_passed(payload: Mapping[str, Any]) -> bool:
@@ -162,6 +201,35 @@ def image_content_evidence(
     }
 
 
+def widget_content(
+    image: Image.Image, regions: Mapping[str, tuple[int, int, int, int]]
+) -> dict[str, Any]:
+    """Only the known text controls can use the two-color threshold."""
+    return image_content_evidence(
+        image,
+        required_regions=regions,
+        text_region_names=regions.keys()
+        & {"assistant_activity", "empty_state", "heading"},
+    )
+
+
+def content_matches_pixels(content: object, image: Image.Image) -> bool:
+    """Replay clipped region edges against the retained PNG, including its thresholds."""
+    if image.mode != "RGB" or not isinstance(content, dict):
+        return False
+    regions = {}
+    try:
+        for name, region in content["regions"].items():
+            left, top, right, bottom = region["box"]
+            if not all(type(n) is int for n in (left, top, right, bottom)):
+                return False
+            regions[name] = (left, top, right - left, bottom - top)
+        observed = widget_content(image, regions)
+        return observed["passed"] and same_json(content, observed)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _region_passed(region: object) -> bool:
     if not isinstance(region, dict) or region.get("passed") is not True:
         return False
@@ -207,25 +275,10 @@ _SETTINGS_CHECKS = {
     "spinbox_strips_absent",
     "status_text_fits",
 }
-_PANEL_CHECKS = {
+_PANEL_LIVE_CHECKS = {
     "render_content_ready",
-    "code_block_scrolls_inside_message",
-    "expected_actions_present",
-    "expected_activity_title_present",
-    "expected_activity_visibility_present",
-    "expected_cancelability_present",
-    "expected_composer_height_present",
-    "expected_composer_text_present",
-    "expected_confirmation_actions_present",
-    "expected_confirmation_title_present",
-    "expected_confirmation_values_present",
-    "expected_confirmation_visibility_present",
-    "expected_input_state_present",
-    "expected_message_kinds_present",
     "expected_runtime_title_present",
     "expected_runtime_visibility_present",
-    "expected_send_enabled_present",
-    "expected_send_state_present",
     "legacy_muted_status_hidden",
     "prose_has_no_horizontal_scroll",
     "send_accessible_name_present",
@@ -467,9 +520,10 @@ def _geometry_inside(record: object) -> bool:
     ):
         return False
     try:
-        return record == widget_geometry(
+        observed = widget_geometry(
             record["bounds"], record["panel_size"], visible=record["visible"]
         )
+        return same_json(record, observed)
     except (KeyError, TypeError, ValueError):
         return False
 
@@ -528,7 +582,11 @@ def panel_layout_checks(record: dict[str, Any]) -> dict[str, bool]:
 
 
 def screen_observation_failures(
-    record: dict[str, Any], label: str, *, settings: bool = False
+    record: dict[str, Any],
+    label: str,
+    *,
+    settings: bool = False,
+    scenario: Mapping[str, bool] | None = None,
 ) -> list[str]:
     checks = record.get("checks")
     is_dock = record.get("file") in _DOCK_SCREEN_FILES
@@ -538,7 +596,7 @@ def screen_observation_failures(
         else (
             FULL_WINDOW_CHECKS | {"assistant_uses_product_standard_width"}
             if is_dock
-            else _PANEL_CHECKS
+            else _PANEL_LIVE_CHECKS
         )
     )
     if not isinstance(checks, dict):
@@ -551,8 +609,11 @@ def screen_observation_failures(
         f"{label}: {key}" for key, passed in checks.items() if passed is not True
     ]
     if not settings:
+        if not is_dock and not scenario:
+            failures.append(f"{label}: scenario observations are missing or invalid")
         try:
             layout = panel_layout_checks(record)
+            layout.update(scenario or {})
         except (KeyError, TypeError, AttributeError, ValueError):
             failures.append(f"{label}: panel measurements are missing or invalid")
         else:

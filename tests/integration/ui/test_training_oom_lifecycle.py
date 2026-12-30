@@ -9,17 +9,16 @@ import numpy as np
 import torch
 from PyQt6.QtCore import Qt
 
-from tests.integration.data_interpretation_support import save_trial_split
+from tests.integration.data_interpretation_support import (
+    bandpass_for_training,
+    execute_ok,
+    import_graz_mat,
+    save_trial_split,
+)
 from XBrainLab.backend.application import (
     ApplicationService,
-    ApplyInterpretationCommand,
     ConfigureTrainingCommand,
     CreateEpochCommand,
-    PreprocessCommand,
-    PreprocessOperation,
-    PreviewInterpretationCommand,
-    ScanSourceCommand,
-    ValidateInterpretationCommand,
 )
 from XBrainLab.backend.application.runtime import get_application_service
 from XBrainLab.backend.study import Study
@@ -34,69 +33,27 @@ from XBrainLab.ui.async_command_runner import application_command_registry
 from XBrainLab.ui.main_window import MainWindow
 from XBrainLab.ui.panels.training.panel import TrainingPanel
 
-FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "data"
-
 
 def _prepare_real_training_service(tmp_path: Path) -> ApplicationService:
     service = get_application_service(Study())
-    gdf_path = str(FIXTURE_ROOT / "A01T.gdf")
-    label_path = str(FIXTURE_ROOT / "label" / "A01T.mat")
-    class_names = {
-        "1": "left hand",
-        "2": "right hand",
-        "3": "feet",
-        "4": "tongue",
-    }
-
-    reviewed_import_commands = (
-        ScanSourceCommand(
-            source_path=gdf_path,
-            source_hint="file",
-            label_sources=[label_path],
-        ),
-        PreviewInterpretationCommand(
-            choices={
-                "selected_eeg_files": [gdf_path],
-                "label_carrier_choices": {
-                    label_path: {
-                        "label_field": "classlabel",
-                        "target_event_codes": ["769", "770", "771", "772"],
-                        "placement_method": "eeg_event",
-                        "time_model": "trial_order",
-                        "granularity": "trial",
-                        "value_decisions": {
-                            value: {
-                                "role": "stimulus",
-                                "keep_event": True,
-                                "use_as_class": True,
-                                "class_name": class_name,
-                            }
-                            for value, class_name in class_names.items()
-                        },
-                    }
-                },
-            }
-        ),
-        ValidateInterpretationCommand(),
-        ApplyInterpretationCommand(confirmed=True),
+    import_graz_mat(
+        service,
+        source_hint="file",
+        target_event_codes=["769", "770", "771", "772"],
+        time_model="trial_order",
+        granularity="trial",
     )
-    for command in reviewed_import_commands:
-        result = service.execute(command)
-        assert result.ok, result.message
-
-    assert service.execute(
-        PreprocessCommand(
-            operation=PreprocessOperation.BANDPASS,
-            low_freq=4,
-            high_freq=38,
-        )
-    ).ok
-    assert service.execute(
-        CreateEpochCommand(0, 4, event_ids=list(class_names.values()))
-    ).ok
+    bandpass_for_training(service)
+    execute_ok(
+        service,
+        CreateEpochCommand(
+            0, 4, event_ids=["left hand", "right hand", "feet", "tongue"]
+        ),
+    )
     save_trial_split(service)
-    assert service.execute(ConfigureTrainingCommand(model_name="EEGNet")).ok
-    assert service.execute(
+    execute_ok(
+        service,
+        ConfigureTrainingCommand(model_name="EEGNet"),
         ConfigureTrainingCommand(
             output_dir=str(tmp_path / "oom-ui-output"),
             device="cpu",
@@ -105,8 +62,8 @@ def _prepare_real_training_service(tmp_path: Path) -> ApplicationService:
             learning_rate=0.001,
             save_checkpoints_every=0,
             evaluation_option="val_acc",
-        )
-    ).ok
+        ),
+    )
     return service
 
 

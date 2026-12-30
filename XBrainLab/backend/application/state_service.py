@@ -6,14 +6,11 @@ import os
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import replace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from XBrainLab.backend.dataset.state import DatasetStateReadPort
 from XBrainLab.backend.evaluation.results import result_name
 from XBrainLab.backend.preprocessor.state import PreprocessStateReadPort
-from XBrainLab.backend.training.lifecycle import (
-    resolve_training_missing_requirements,
-)
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingReadBoundary,
@@ -24,14 +21,10 @@ from .epoch_context import (
     EPOCH_CONTEXT_AVAILABILITY_KEY,
     EpochContextAvailability,
     EpochContextAvailabilityCode,
-    _sampling_frequencies_hz,
-    _sampling_frequency_warning,
 )
+from .epoch_hints import sampling_frequencies_hz, sampling_frequency_warning
 from .errors import PreconditionError
-from .montage_capability import (
-    MontageCoordinateDimension,
-    project_montage_geometry,
-)
+from .montage_capability import project_montage_geometry, read_effective_montage
 from .pipeline_stage import pipeline_stage_from_snapshots
 from .saliency_coverage import SaliencyCoverageProjector
 from .serialization import serialize_json_value
@@ -50,14 +43,15 @@ from .state import (
     SaliencyRunCoverageSnapshot,
     TrainingStateSnapshot,
     VisualizationStateSnapshot,
+    training_split_counts,
 )
-from .training_history import project_training_history_rows
+from .training_history import project_plan_history
 from .training_recommendation import (
     TrainingRecommendation,
     TrainingRecommendationContext,
     TrainingRecommendationService,
 )
-from .training_runtime import TrainingStateReadPort
+from .training_runtime import TrainingConfigurationSnapshot, TrainingStateReadPort
 from .training_snapshot import (
     model_name as snapshot_model_name,
 )
@@ -67,6 +61,9 @@ from .training_snapshot import (
 )
 from .view_publication import training_change_diagnostics
 
+if TYPE_CHECKING:
+    from XBrainLab.backend.study import Study
+
 
 class StateSnapshotService:
     """Build serializable backend state snapshots from the active study."""
@@ -74,10 +71,9 @@ class StateSnapshotService:
     def __init__(
         self,
         *,
-        study: Any,
+        study: Study,
         dataset: DatasetStateReadPort,
         preprocess: PreprocessStateReadPort,
-        training: Any,
         training_runtime: TrainingStateReadPort,
         dataset_split_state: Callable[[list[Any]], DatasetStateSnapshot],
         interpretation_snapshot: Callable[[], InterpretationStateSnapshot],
@@ -91,7 +87,6 @@ class StateSnapshotService:
         self.dataset = dataset
         self.preprocess = preprocess
         self.training_runtime = training_runtime
-        self.training_state = training
         self._dataset_split_state = dataset_split_state
         self._interpretation_snapshot = interpretation_snapshot
         self.saliency_coverage_projector = saliency_coverage_projector
@@ -123,120 +118,31 @@ class StateSnapshotService:
         boundary: TrainingReadBoundary,
         *,
         last_error: ErrorSnapshot | None = None,
-    ) -> ApplicationStateSnapshot:
-        """Project one read. The view coordinator verifies the full interval."""
+    ) -> tuple[ApplicationStateSnapshot, tuple[dict[str, Any], ...]]:
+        """Return state and detached history from the same training records."""
         read_errors: list[str] = []
-        raw_data = list(getattr(self.study, "loaded_data_list", []) or [])
-        preprocessed = list(getattr(self.study, "preprocessed_data_list", []) or [])
-        epoch_data = getattr(self.study, "epoch_data", None)
-        datasets = list(getattr(self.study, "datasets", []) or [])
+        raw_data = self.dataset.get_loaded_data_list()
+        preprocessed = list(self.preprocess.get_preprocessed_data_list())
+        epoch_data = self.study.epoch_data
+        datasets = list(self.study.datasets)
         training_configuration = self.training_runtime.configuration_snapshot()
         has_trainer = self.training_runtime.has_trainer()
-        model_holder = training_configuration.model_holder
-        training_option = training_configuration.training_option
         interpretation = self._interpretation_snapshot()
 
-        raw_diagnostics = (
-            self._read_optional_dict(
-                self.dataset.get_runtime_diagnostics,
-                label="dataset.runtime_diagnostics",
-            )
-            if raw_data
-            else {}
+        # Detection populates the shared event cache before the raw summary reads it.
+        preprocessed_state = self._preprocess_snapshot(
+            preprocessed, epoch_data is not None, read_errors
         )
-        preprocess_diagnostics = dict(
-            self._read_optional_dict(
-                self.preprocess.get_runtime_diagnostics,
-                label="preprocess.runtime_diagnostics",
-            )
-            if preprocessed
-            else {}
-        )
-        if preprocessed and epoch_data is None:
-            # Detection populates the same cache used by the import table and
-            # the prepared-command snapshot. Do not recount or copy the events.
-            for recording in preprocessed:
-                with suppress(Exception):
-                    recording.get_event_list()
-            reason = _sampling_frequency_warning(_sampling_frequencies_hz(preprocessed))
-            if reason:
-                blocker = EpochContextAvailability.unavailable(
-                    EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH, reason
-                )
-                preprocess_diagnostics[EPOCH_CONTEXT_AVAILABILITY_KEY] = (
-                    blocker.to_payload()
-                )
-        event_info = (
-            self._read_optional_dict(
-                self.dataset.get_event_info,
-                label="dataset.event_summary",
-            )
-            if raw_data
-            else {}
-        )
+        raw = self._raw_snapshot(raw_data, read_errors)
+        plans = self._read_training_plans(read_errors)
         evaluation, saliency_coverage = self._evaluation_snapshot(
+            plans,
             read_errors,
             label_items=self.saliency_coverage_projector.label_items_from_epoch(
                 epoch_data,
             ),
         )
         post_training_saliency = self._post_training_saliency_status(read_errors)
-        filenames = [self.data_filename(item) for item in raw_data]
-        extensions = {os.path.splitext(name)[1].lower() for name in filenames}
-        raw = RawStateSnapshot(
-            loaded=bool(raw_data),
-            count=len(raw_data),
-            files=filenames,
-            formats=sorted(extensions - {""}),
-            channels=self._raw_channels(raw_data),
-            metadata=[
-                {
-                    "index": str(index),
-                    "file": filenames[index],
-                    "subject": self._safe_string_attr(item, "get_subject_name"),
-                    "session": self._safe_string_attr(item, "get_session_name"),
-                }
-                for index, item in enumerate(raw_data)
-            ],
-            event_total=int(event_info.get("total", 0) or 0),
-            unique_events=[
-                str(item) for item in event_info.get("unique_labels", []) or []
-            ],
-            locked=self._read_authoritative_bool(
-                getattr(self.study, "is_locked", lambda: False),
-                label="dataset.is_locked",
-                errors=read_errors,
-                default=True,
-            ),
-            diagnostics=raw_diagnostics,
-        )
-        has_preprocess_context = bool(preprocessed) or epoch_data is not None
-        preprocessed_state = PreprocessedStateSnapshot(
-            available=bool(preprocessed),
-            count=len(preprocessed),
-            files=[self.data_filename(item) for item in preprocessed],
-            is_epoched=(
-                self._read_authoritative_bool(
-                    getattr(self.preprocess, "is_epoched", None),
-                    label="preprocess.is_epoched",
-                    errors=read_errors,
-                    default=False,
-                )
-                if has_preprocess_context
-                else False
-            ),
-            channel_names=(
-                self._read_authoritative_list(
-                    getattr(self.preprocess, "get_channel_names", None),
-                    label="preprocess.channel_names",
-                    errors=read_errors,
-                )
-                if has_preprocess_context
-                else []
-            ),
-            operations=self._preprocess_history(preprocessed, read_errors),
-            diagnostics=preprocess_diagnostics,
-        )
         epoch = self._epoch_snapshot(epoch_data, read_errors)
         dataset = replace(
             self._dataset_split_state(datasets),
@@ -244,51 +150,16 @@ class StateSnapshotService:
             count=len(datasets),
             names=[self._dataset_name(item, idx) for idx, item in enumerate(datasets)],
             locked=raw.locked,
-            generator_exists=getattr(self.study, "dataset_generator", None) is not None,
+            generator_exists=self.study.dataset_generator is not None,
         )
-        model_name = snapshot_model_name(model_holder)
-        model_params = model_params_snapshot(model_holder)
-        training_option_values = training_option_snapshot(training_option)
-        recommendation = self._training_recommendation(
-            epoch=epoch,
-            dataset=dataset,
-            model_name=model_name,
-            model_params=model_params,
-            training_option=training_option,
-            training_option_values=training_option_values,
-        )
-        materialized_missing_requirements = self._read_authoritative_list(
-            getattr(self.training_state, "get_missing_requirements", None),
-            label="training.missing_requirements",
-            errors=read_errors,
-        )
-        training = TrainingStateSnapshot(
-            has_model=model_holder is not None,
-            model_name=model_name,
-            model_params=model_params,
-            has_training_option=training_option is not None,
-            training_option=training_option_values,
-            recommendation=recommendation,
+        training = self._training_snapshot(
+            training_configuration,
+            epoch,
+            dataset,
+            evaluation,
+            boundary,
+            read_errors,
             has_trainer=has_trainer,
-            is_running=self._read_authoritative_bool(
-                getattr(self.training_state, "is_training", None),
-                label="training.is_running",
-                errors=read_errors,
-                default=True,
-            ),
-            plan_count=evaluation.total_plans,
-            run_count=evaluation.total_runs,
-            finished_run_count=evaluation.finished_runs,
-            read_generation=boundary.token.generation,
-            progress_message=self._read_optional_string(
-                getattr(self.training_state, "get_progress_text", None),
-                label="training.progress",
-            ),
-            terminal_outcome=self.training_runtime.terminal_outcome(),
-            missing_requirements=resolve_training_missing_requirements(
-                materialized_missing_requirements,
-                data_splitting_ready=dataset.split_spec_saved,
-            ),
         )
 
         visualization, electrode_layout = self._visualization_snapshot(
@@ -342,8 +213,98 @@ class StateSnapshotService:
 
         identity_error = self._training_identity_error(snapshot, boundary)
         if identity_error is not None:
-            return snapshot.with_unreliable_training(identity_error)
-        return snapshot
+            return snapshot.with_unreliable_training(identity_error), ()
+        if not snapshot.state_reliable or not boundary.stable:
+            return snapshot, ()
+        return snapshot, tuple(self._history_rows(plans, training.is_running))
+
+    def _raw_snapshot(
+        self, raw_data: list[Any], read_errors: list[str]
+    ) -> RawStateSnapshot:
+        event_info, raw_diagnostics = {}, {}
+        if raw_data:
+            raw_diagnostics = self._read_optional_dict(
+                self.dataset.get_runtime_diagnostics,
+                label="dataset.runtime_diagnostics",
+            )
+            event_info = self._read_optional_dict(
+                self.dataset.get_event_info, label="dataset.event_summary"
+            )
+        filenames = [self.data_filename(item) for item in raw_data]
+        extensions = {os.path.splitext(name)[1].lower() for name in filenames}
+        return RawStateSnapshot(
+            loaded=bool(raw_data),
+            count=len(raw_data),
+            files=filenames,
+            formats=sorted(extensions - {""}),
+            channels=self._raw_channels(raw_data),
+            metadata=[
+                {
+                    "index": str(index),
+                    "file": filenames[index],
+                    "subject": self._safe_string_attr(item, "get_subject_name"),
+                    "session": self._safe_string_attr(item, "get_session_name"),
+                }
+                for index, item in enumerate(raw_data)
+            ],
+            event_total=int(event_info.get("total", 0) or 0),
+            unique_events=[
+                str(item) for item in event_info.get("unique_labels", []) or []
+            ],
+            locked=self._read_authoritative_bool(
+                self.study.is_locked,
+                label="dataset.is_locked",
+                errors=read_errors,
+                default=True,
+            ),
+            diagnostics=raw_diagnostics,
+        )
+
+    def _preprocess_snapshot(
+        self, preprocessed: list[Any], has_epochs: bool, read_errors: list[str]
+    ) -> PreprocessedStateSnapshot:
+        if not preprocessed and not has_epochs:
+            return PreprocessedStateSnapshot()
+        preprocess_diagnostics = {}
+        if preprocessed:
+            preprocess_diagnostics = self._read_optional_dict(
+                self.preprocess.get_runtime_diagnostics,
+                label="preprocess.runtime_diagnostics",
+            ).copy()
+        if preprocessed and not has_epochs:
+            for recording in preprocessed:
+                with suppress(Exception):
+                    recording.get_event_list()
+            reason = sampling_frequency_warning(sampling_frequencies_hz(preprocessed))
+            if reason:
+                blocker = EpochContextAvailability.unavailable(
+                    EpochContextAvailabilityCode.SAMPLING_FREQUENCY_MISMATCH, reason
+                )
+                preprocess_diagnostics[EPOCH_CONTEXT_AVAILABILITY_KEY] = (
+                    blocker.to_payload()
+                )
+        is_epoched = self._read_authoritative_bool(
+            self.preprocess.is_epoched,
+            label="preprocess.is_epoched",
+            errors=read_errors,
+            default=False,
+        )
+        try:
+            names = self.preprocess.get_channel_names()
+        except Exception as exc:
+            read_errors.append(f"preprocess.channel_names: {exc}")
+            channels = []
+        else:
+            channels = list(names) if names is not None else []
+        return PreprocessedStateSnapshot(
+            available=bool(preprocessed),
+            count=len(preprocessed),
+            files=[self.data_filename(item) for item in preprocessed],
+            is_epoched=is_epoched,
+            channel_names=channels,
+            operations=self._preprocess_history(preprocessed, read_errors),
+            diagnostics=preprocess_diagnostics,
+        )
 
     def _visualization_snapshot(
         self,
@@ -361,46 +322,17 @@ class StateSnapshotService:
             for method in run.methods
         )
 
-        effective = self._effective_montage()
+        effective = read_effective_montage(self.effective_montage_provider)
         layout_names = epoch_channels or raw_channels
-        positioned, coordinates = self._positioned_channels(effective, layout_names)
-        montage_channels = list(epoch_channels)
-        montage_positions = self._epoch_montage_positions(epoch_data, montage_channels)
-        montage_source = None
-        coordinate_dimension: MontageCoordinateDimension = 3
-        # Automatic BIDS positions may already have been projected onto the
-        # epoch. Only a distinct epoch layout overrides the effective geometry.
-        if montage_positions and montage_positions != coordinates:
-            montage_source = "manual"
-        elif epoch_channels and coordinates:
-            montage_channels, montage_positions = positioned, coordinates
-            montage_source = str(getattr(effective, "source", "bids"))
-            if getattr(effective, "coordinate_dimension", 3) == 2:
-                coordinate_dimension = 2
         geometry = project_montage_geometry(
-            montage_positions,
-            coordinate_dimension=coordinate_dimension,
+            layout_names, getattr(epoch_data, "channel_position", None), effective
         )
-        complete_layout = bool(epoch_channels) and (
-            len(montage_channels) == len(epoch_channels)
-            and len(montage_positions) == len(epoch_channels)
-        )
-        supports_topographic = complete_layout and geometry.supports_topographic
-        supports_three_dimensional = (
-            complete_layout and geometry.supports_three_dimensional
-        )
-        if montage_source == "bids":
-            supports_topographic = supports_topographic and bool(
-                getattr(effective, "supports_topographic", True)
-            )
-            supports_three_dimensional = supports_three_dimensional and bool(
-                getattr(effective, "supports_three_dimensional", True)
-            )
+        has_layout = bool(epoch_channels and geometry.positions)
         preparation_state, preparation_reason = self._montage_preparation_status()
         layout_source = str(getattr(effective, "source", "")) or None
         layout_status = (
             "ready"
-            if layout_source and len(positioned) == len(layout_names)
+            if layout_source and geometry.positioned_count == len(layout_names)
             else "limited"
             if layout_source or preparation_state == "ready"
             else preparation_state
@@ -412,7 +344,7 @@ class StateSnapshotService:
         electrode_layout = ElectrodeLayoutStateSnapshot(
             source=layout_source,
             status=layout_status,
-            positioned_channel_count=len(positioned),
+            positioned_channel_count=geometry.positioned_count,
             channel_count=len(layout_names),
             coordinate_summary=(str(coordinate_frame) if coordinate_frame else None),
             name=str(layout_name) if layout_name else None,
@@ -426,14 +358,17 @@ class StateSnapshotService:
         visualization = VisualizationStateSnapshot(
             saliency_configured=bool(saliency_params),
             saliency_available=saliency_output_available,
-            montage_available=bool(montage_positions),
-            channel_positions_available=supports_topographic,
-            three_dimensional_positions_available=supports_three_dimensional,
+            montage_available=has_layout,
+            channel_positions_available=has_layout and geometry.supports_topographic,
+            three_dimensional_positions_available=has_layout
+            and geometry.supports_three_dimensional,
             channel_count=len(epoch_channels),
             saliency_params=self._json_mapping(saliency_params),
-            montage_channels=(montage_channels if montage_positions else []),
-            montage_positions=montage_positions,
-            montage_source=montage_source,
+            montage_channels=list(geometry.channels) if has_layout else [],
+            montage_positions=[list(row) for row in geometry.positions]
+            if has_layout
+            else [],
+            montage_source=geometry.source if has_layout else None,
             montage_preparation_state=preparation_state,
             montage_preparation_reason=preparation_reason,
             saliency_coverage=saliency_coverage,
@@ -441,35 +376,68 @@ class StateSnapshotService:
         )
         return visualization, electrode_layout
 
-    def _training_recommendation(
+    def _training_snapshot(
         self,
-        *,
+        configuration: TrainingConfigurationSnapshot,
         epoch: EpochStateSnapshot,
         dataset: DatasetStateSnapshot,
-        model_name: str | None,
-        model_params: dict[str, Any],
-        training_option: Any | None,
-        training_option_values: dict[str, Any],
-    ) -> TrainingRecommendation | None:
-        """Project a matching cached starting point without recomputing it."""
-        service = self.training_recommendation
-        if service is None or not (
+        evaluation: EvaluationStateSnapshot,
+        boundary: TrainingReadBoundary,
+        read_errors: list[str],
+        *,
+        has_trainer: bool,
+    ) -> TrainingStateSnapshot:
+        """Use one configuration for cached advice and published training fields."""
+        model_holder = configuration.model_holder
+        training_option = configuration.training_option
+        model_name = snapshot_model_name(model_holder)
+        model_params = model_params_snapshot(model_holder)
+        training_option_values = training_option_snapshot(training_option)
+        recommendation = None
+        if self.training_recommendation is not None and (
             epoch.exists
             or dataset.available
             or model_name is not None
             or training_option is not None
         ):
-            return None
-        context = self._training_recommendation_context(
-            epoch=epoch,
-            dataset=dataset,
+            context = self._training_recommendation_context(
+                epoch=epoch,
+                dataset=dataset,
+                model_name=model_name,
+                model_params=model_params,
+                training_option_values=training_option_values,
+            )
+            recommendation = self.training_recommendation.for_state_snapshot(
+                context, current_option=training_option
+            )
+        missing: list[str] = []
+        if not (dataset.available or dataset.split_spec_saved):
+            missing.append("Data Splitting")
+        if model_holder is None:
+            missing.append("Model Selection")
+        if training_option is None:
+            missing.append("Training Settings")
+        return TrainingStateSnapshot(
+            has_model=model_holder is not None,
             model_name=model_name,
             model_params=model_params,
-            training_option_values=training_option_values,
-        )
-        return service.for_state_snapshot(
-            context,
-            current_option=training_option,
+            has_training_option=training_option is not None,
+            training_option=training_option_values,
+            recommendation=recommendation,
+            has_trainer=has_trainer,
+            is_running=self._read_authoritative_bool(
+                self.training_runtime.is_training,
+                label="training.is_running",
+                errors=read_errors,
+                default=True,
+            ),
+            plan_count=evaluation.total_plans,
+            run_count=evaluation.total_runs,
+            finished_run_count=evaluation.finished_runs,
+            read_generation=boundary.token.generation,
+            progress_message=self._training_progress(),
+            terminal_outcome=self.training_runtime.terminal_outcome(),
+            missing_requirements=missing,
         )
 
     def refresh_training_recommendation(
@@ -531,9 +499,8 @@ class StateSnapshotService:
         )
         return service.preview(context)
 
-    @classmethod
+    @staticmethod
     def _training_recommendation_context(
-        cls,
         *,
         epoch: EpochStateSnapshot,
         dataset: DatasetStateSnapshot,
@@ -541,50 +508,18 @@ class StateSnapshotService:
         model_params: dict[str, Any],
         training_option_values: dict[str, Any],
     ) -> TrainingRecommendationContext:
-        split_summary = dataset.active_split_summary
-        split_preview_summary = dataset.split_preview_summary
-        train_count = cls._positive_summary_count(
-            split_summary, "train_count"
-        ) or cls._positive_summary_count(split_preview_summary, "train_count")
-        validation_count = cls._positive_summary_count(
-            split_summary, "val_count", allow_zero=True
-        )
-        if validation_count is None:
-            validation_count = cls._positive_summary_count(
-                split_preview_summary, "validation_count", allow_zero=True
-            )
-        preview_dataset_count = cls._positive_summary_count(
-            split_preview_summary, "dataset_count"
-        )
+        counts = training_split_counts(dataset)
         return TrainingRecommendationContext(
             model_name=model_name,
             model_params=dict(model_params),
             epoch_count=epoch.epoch_count,
             n_channels=epoch.n_channels,
             n_times=epoch.n_times,
-            dataset_count=dataset.count or preview_dataset_count or 0,
-            training_sample_count=train_count or epoch.epoch_count,
-            validation_sample_count=validation_count,
+            dataset_count=counts.datasets,
+            training_sample_count=counts.training or epoch.epoch_count,
+            validation_sample_count=counts.validation,
             device=str(training_option_values.get("device") or "auto"),
         )
-
-    @staticmethod
-    def _positive_summary_count(
-        summary: dict[str, Any],
-        key: str,
-        *,
-        allow_zero: bool = False,
-    ) -> int | None:
-        value = summary.get(key)
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            parsed = int(cast(Any, value))
-        except (TypeError, ValueError):
-            return None
-        if parsed > 0 or (allow_zero and parsed == 0):
-            return parsed
-        return None
 
     def _post_training_saliency_status(
         self,
@@ -653,23 +588,29 @@ class StateSnapshotService:
         target_count = params.get("target_count")
         if target_index is None or target_count is None:
             raise PreconditionError("target_index and target_count are required.")
-        data_list = list(self.dataset.get_loaded_data_list() or [])
+        data_list = self.dataset.get_loaded_data_list()
         index = int(target_index)
         if index < 0 or index >= len(data_list):
             raise PreconditionError("target_index does not reference a loaded file.")
-        return [
-            int(item)
-            for item in self.dataset.get_smart_filter_suggestions(
-                data_list[index],
-                int(target_count),
-            )
-        ]
+        return self.dataset.get_smart_filter_suggestions(
+            data_list[index], int(target_count)
+        )
 
     def training_history(self) -> list[dict[str, Any]]:
         """Return detached training-history rows for UI or headless queries."""
-        getter = getattr(self.training_state, "get_formatted_history", None)
-        rows = list(cast(Callable[[], Any], getter)() or []) if callable(getter) else []
-        return project_training_history_rows(rows)
+        plans = self._read_training_plans()
+        return list(self._history_rows(plans, self.training_runtime.is_training()))
+
+    def _history_rows(
+        self, plans: list[tuple[Any, list[Any]]], running: bool
+    ) -> Iterable[dict[str, Any]]:
+        active = (
+            self.training_runtime.current_training_plan_index() if running else None
+        )
+        for index, (plan, runs) in enumerate(plans):
+            yield from project_plan_history(
+                plan, runs, index, self._plan_model_name(plan), index == active
+            )
 
     @staticmethod
     def _raw_channels(raw_data: list[Any]) -> list[str]:
@@ -682,11 +623,8 @@ class StateSnapshotService:
 
     @staticmethod
     def _safe_string_attr(item: Any, method_name: str) -> str:
-        method = getattr(item, method_name, None)
-        if not callable(method):
-            return ""
         try:
-            return str(method())
+            return str(getattr(item, method_name)())
         except Exception:
             return ""
 
@@ -713,7 +651,7 @@ class StateSnapshotService:
         read_errors: list[str],
     ) -> list[str]:
         """Read capability-driving preprocess history without hiding failures."""
-        history: list[str] = []
+        history: dict[str, None] = {}
         for index, item in enumerate(preprocessed):
             getter = getattr(item, "get_preprocess_history", None)
             if not callable(getter):
@@ -724,8 +662,8 @@ class StateSnapshotService:
                     continue
                 for step in cast(Iterable[Any], steps):
                     text = str(step)
-                    if text and text not in history:
-                        history.append(text)
+                    if text:
+                        history[text] = None
             except Exception as exc:
                 read_errors.append(f"preprocess.history[{index}]: {exc}")
                 logger.debug(
@@ -733,8 +671,7 @@ class StateSnapshotService:
                     StateSnapshotService.data_filename(item),
                     exc,
                 )
-                continue
-        return history
+        return list(history)
 
     @staticmethod
     def _dataset_name(dataset: Any, idx: int) -> str:
@@ -750,24 +687,41 @@ class StateSnapshotService:
                 logger.debug("Dataset name lookup failed", exc_info=True)
         return f"Dataset {idx + 1}"
 
+    def _read_training_plans(
+        self, read_errors: list[str] | None = None
+    ) -> list[tuple[Any, list[Any]]]:
+        """Keep indexes on snapshot errors. Standalone queries require all runs."""
+        try:
+            holders = self.training_runtime.training_plan_holders()
+        except Exception as exc:
+            if read_errors is None:
+                raise
+            read_errors.append(f"evaluation.plans: {exc}")
+            return []
+        plans = []
+        for index, plan in enumerate(holders):
+            try:
+                runs = list(plan.get_plans())
+            except Exception as exc:
+                if read_errors is None:
+                    raise
+                read_errors.append(f"evaluation.plan[{index}].runs: {exc}")
+                runs = []
+            plans.append((plan, runs))
+        return plans
+
     def _evaluation_snapshot(
         self,
+        plans: list[tuple[Any, list[Any]]],
         read_errors: list[str],
         *,
         label_items: Iterable[tuple[object, object]] | None = None,
     ) -> tuple[EvaluationStateSnapshot, list[SaliencyRunCoverageSnapshot]]:
-        """Read evaluation truth once and record every plan/run read failure."""
-        try:
-            plans = self.training_runtime.training_plan_holders()
-        except Exception as exc:
-            read_errors.append(f"evaluation.plans: {exc}")
-            plans = ()
         total_runs = 0
         finished_runs = 0
         metrics_available = False
         saliency_coverage: list[SaliencyRunCoverageSnapshot] = []
-        for plan_index, plan in enumerate(plans):
-            runs = self._read_plan_runs(plan, plan_index, read_errors)
+        for plan_index, (plan, runs) in enumerate(plans):
             total_runs += len(runs)
             for run_index, run in enumerate(runs):
                 run_context = f"evaluation.plan[{plan_index}].run[{run_index}]"
@@ -815,18 +769,6 @@ class StateSnapshotService:
             ),
             saliency_coverage,
         )
-
-    @staticmethod
-    def _read_plan_runs(
-        plan: Any,
-        plan_index: int,
-        read_errors: list[str],
-    ) -> list[Any]:
-        try:
-            return list(plan.get_plans() or [])
-        except Exception as exc:
-            read_errors.append(f"evaluation.plan[{plan_index}].runs: {exc}")
-            return []
 
     @staticmethod
     def _plan_model_name(plan: Any) -> str:
@@ -888,8 +830,6 @@ class StateSnapshotService:
         read_errors: list[str],
     ) -> float | None:
         """Read model-compatibility sampling rate when the field is present."""
-        if epoch_data is None:
-            return None
         try:
             value = getattr(epoch_data, "sfreq", None)
         except Exception as exc:
@@ -905,8 +845,6 @@ class StateSnapshotService:
 
     @staticmethod
     def _epoch_channel_names(epoch_data: Any) -> list[str]:
-        if epoch_data is None:
-            return []
         getter = getattr(epoch_data, "get_channel_names", None)
         if callable(getter):
             try:
@@ -917,43 +855,6 @@ class StateSnapshotService:
             return [str(ch) for ch in epoch_data.get_mne().ch_names]
         except Exception:
             return []
-
-    @classmethod
-    def _epoch_montage_positions(
-        cls,
-        epoch_data: Any,
-        channel_names: Iterable[str],
-    ) -> list[list[float]]:
-        names = tuple(str(name) for name in channel_names)
-        if epoch_data is None or not names:
-            return []
-        positions = getattr(epoch_data, "channel_position", None)
-        if isinstance(positions, dict):
-            ordered: list[list[float]] = []
-            for name in names:
-                normalized = cls._float_position(positions.get(name))
-                if normalized is None:
-                    return []
-                ordered.append(normalized)
-            return ordered
-        if not isinstance(positions, (list, tuple)):
-            return []
-        values = [
-            row
-            for position in positions
-            if (row := cls._float_position(position)) is not None
-        ]
-        return values if len(values) == len(names) else []
-
-    def _effective_montage(self) -> Any | None:
-        provider = self.effective_montage_provider
-        if provider is None:
-            return None
-        try:
-            return provider()
-        except Exception:
-            logger.debug("Automatic montage lookup failed", exc_info=True)
-            return None
 
     def _montage_preparation_status(self) -> tuple[str, str | None]:
         provider = self.montage_snapshot_provider
@@ -967,37 +868,6 @@ class StateSnapshotService:
         except Exception:
             logger.debug("Montage preparation status lookup failed", exc_info=True)
             return "failed", "Electrode-position preparation status is unavailable."
-
-    @classmethod
-    def _positioned_channels(
-        cls,
-        montage: Any | None,
-        channel_names: Iterable[str],
-    ) -> tuple[list[str], list[list[float]]]:
-        if montage is None:
-            return [], []
-        names = tuple(str(name) for name in getattr(montage, "channel_names", ()))
-        positions = tuple(getattr(montage, "positions_m", ()))
-        if len(names) != len(positions) or len(set(names)) != len(names):
-            return [], []
-        by_name = dict(zip(names, positions, strict=True))
-        selected_names: list[str] = []
-        result: list[list[float]] = []
-        for channel_name in channel_names:
-            name = str(channel_name)
-            normalized = cls._float_position(by_name.get(name))
-            if normalized is None:
-                continue
-            selected_names.append(name)
-            result.append(normalized)
-        return selected_names, result
-
-    @staticmethod
-    def _float_position(position: Any) -> list[float] | None:
-        try:
-            return [float(value) for value in position]
-        except (TypeError, ValueError):
-            return None
 
     @staticmethod
     def _json_mapping(value: Any) -> dict[str, Any]:
@@ -1020,24 +890,6 @@ class StateSnapshotService:
         return value if isinstance(value, dict) else {}
 
     @staticmethod
-    def _read_authoritative_list(
-        call: Callable[[], Any] | None,
-        *,
-        label: str,
-        errors: list[str],
-    ) -> list[Any]:
-        """Read workflow truth and label failures so policy can fail closed."""
-        if not callable(call):
-            errors.append(f"{label}: reader unavailable")
-            return []
-        try:
-            value = call()
-        except Exception as exc:
-            errors.append(f"{label}: {exc}")
-            return []
-        return list(value) if value is not None else []
-
-    @staticmethod
     def _read_authoritative_bool(
         call: Callable[[], Any] | None,
         *,
@@ -1055,21 +907,10 @@ class StateSnapshotService:
             errors.append(f"{label}: {exc}")
             return default
 
-    @staticmethod
-    def _read_optional_string(
-        call: Callable[[], Any] | None,
-        *,
-        label: str,
-    ) -> str | None:
-        """Read presentation text without treating its absence as state failure."""
-        if not callable(call):
-            return None
+    def _training_progress(self) -> str | None:
+        """A missing progress label does not invalidate the training state."""
         try:
-            value = call()
-        except Exception as exc:
-            logger.debug("Optional state read %s failed: %s", label, exc)
+            return self.training_runtime.progress_text() or None
+        except Exception:
+            logger.debug("Optional state read training.progress failed", exc_info=True)
             return None
-        if value is None:
-            return None
-        text = str(value)
-        return text if text else None

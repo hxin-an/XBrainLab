@@ -32,34 +32,26 @@ class ScanPathMatch:
 class CanonicalPathIdentityScope:
     """Canonical values retained only for one verified admission scope."""
 
-    values_by_lexical_path: dict[str, str]
+    paths: frozenset[str]
 
     @classmethod
     def from_admitted_paths(
         cls,
         paths: Iterable[Any],
     ) -> CanonicalPathIdentityScope:
-        """Retain paths already canonicalized by discovery or admission."""
-        values: dict[str, str] = {}
-        for value in paths:
-            text = str(value).strip()
-            if not text:
-                continue
-            canonical = os.path.normpath(
-                os.path.abspath(os.path.expanduser(text)),
-            )
-            values[lexical_path_identity(canonical)] = canonical
-        return cls(values_by_lexical_path=values)
-
-    def contains(self, value: Any) -> bool:
-        return lexical_path_identity(value) in self.values_by_lexical_path
+        """Keep distinct spellings on case-sensitive volumes."""
+        return cls(frozenset(absolute_path_value(p) for p in paths if str(p).strip()))
 
     def value(self, value: Any) -> str:
-        lexical = lexical_path_identity(value)
-        return self.values_by_lexical_path.get(lexical) or resolved_path_value(value)
+        lexical = absolute_path_value(value)
+        if lexical in self.paths and ".." not in Path(value).parts:
+            return lexical
+        return resolved_path_value(value)
 
-    def identity(self, value: Any) -> str:
-        return _native_path_key(self.value(value))
+
+def absolute_path_value(value: Any) -> str:
+    """Absolute spelling without case folding or filesystem access."""
+    return os.path.abspath(os.path.expanduser(str(value)))
 
 
 def path_basename(value: str) -> str:
@@ -129,11 +121,7 @@ def _native_path_key(path: str) -> str:
 
 def lexical_path_identity(value: Any) -> str:
     """Compare a native path without walking the filesystem."""
-    return _native_path_key(
-        os.path.normpath(
-            os.path.abspath(os.path.expanduser(str(value))),
-        )
-    )
+    return _native_path_key(absolute_path_value(value))
 
 
 def resolved_path_value(value: Any) -> str:
@@ -148,18 +136,11 @@ def resolved_path_identity(value: Any) -> str:
 
 def deduplicate_resolved_paths(values: Iterable[Any]) -> list[str]:
     """Deduplicate native paths by identity while preserving the first spelling."""
-    result: list[str] = []
-    seen: set[str] = set()
+    first: dict[str, str] = {}
     for value in values:
         path = resolved_path_value(value)
-        # ``path`` is already canonical. Resolving it again is particularly costly
-        # on WSL-mounted drives and adds no identity information.
-        identity = _native_path_key(path)
-        if identity in seen:
-            continue
-        seen.add(identity)
-        result.append(path)
-    return result
+        first.setdefault(_native_path_key(path), path)
+    return list(first.values())
 
 
 def resolve_scan_paths(requested: list[str], scanned: list[str]) -> list[ScanPathMatch]:
@@ -224,9 +205,6 @@ def resolve_required_paths(
         elif match.accepted:
             source = full_paths.get(path.casefold()) or normalized_path_identity(path)
             sources.setdefault(match.resolved, set()).add(source)
-    active_keys = (
-        None if active is None else {normalized_path_identity(path) for path in active}
-    )
     for index, match in enumerate(matches):
         if not match.accepted:
             continue
@@ -237,9 +215,20 @@ def resolve_required_paths(
             and original.casefold() != path_basename(match.resolved).casefold()
         ):
             matches[index] = ScanPathMatch(original, "missing")
-        elif active_keys is not None and target not in active_keys:
-            matches[index] = ScanPathMatch(match.requested, "missing")
-    return matches
+    return matches if active is None else active_scan_matches(matches, active)
+
+
+def active_scan_matches(
+    matches: list[ScanPathMatch], active: list[str]
+) -> list[ScanPathMatch]:
+    """Narrow accepted matches without resolving aliases against a smaller scan."""
+    keys = {normalized_path_identity(path) for path in active}
+    return [
+        ScanPathMatch(match.requested, "missing")
+        if match.accepted and normalized_path_identity(match.resolved) not in keys
+        else match
+        for match in matches
+    ]
 
 
 def unresolved_scan_path_descriptions(
@@ -269,3 +258,82 @@ def describe_unresolved_matches(
         if description not in issues:
             issues.append(description)
     return issues
+
+
+def exclude_paths(paths: list[str], excluded: list[str]) -> list[str]:
+    if not excluded:
+        return list(paths)
+    excluded_paths = set(excluded)
+    names = [Path(path).name or path for path in paths]
+    counts = Counter(names)
+    return [
+        path
+        for path, name in zip(paths, names, strict=True)
+        if path not in excluded_paths
+        and not (counts[name] == 1 and name in excluded_paths)
+    ]
+
+
+def remap_paths(
+    paths: list[str], remap: dict[str, str], known: list[str] | None = None
+) -> dict[str, str]:
+    """Resolve saved aliases once per selection, preserving explicit full paths."""
+    if not remap:
+        return {path: path.strip() for path in paths}
+    mapped: dict[str, str] = {}
+    unresolved: list[str] = []
+    for path in paths:
+        key = path.strip()
+        mapped[path] = remap[key] if key and key in remap else key
+        if key and key not in remap:
+            unresolved.append(path)
+    if not unresolved:
+        return mapped
+
+    # A partial remap must not redirect another recording with the same name.
+    identities: dict[str, set[str]] = {}
+    for item in [*(known or paths), *remap]:
+        name = path_basename(item)
+        if name != item:
+            identities.setdefault(name.casefold(), set()).add(
+                normalized_path_identity(item)
+            )
+    for path, match in zip(
+        unresolved, resolve_scan_paths(unresolved, list(remap)), strict=True
+    ):
+        if match.status == "exact" or (
+            match.status == "unique_basename"
+            and len(identities.get(path_basename(path).casefold(), ())) <= 1
+        ):
+            mapped[path] = remap[match.resolved]
+    return mapped
+
+
+def match_dependency_path(
+    root: Path, relative: Path, *, use_native_lookup: bool
+) -> Path | None:
+    """Find the literal spelling or a unique case-insensitive match per component.
+
+    BrainVision can use the native lookup first. EEGLAB requires the directory
+    entry spelling even on a case-insensitive volume. Callers validate containment
+    and the format's link policy before admitting the result.
+    """
+    current = root
+    for part in relative.parts:
+        candidate = current / part
+        if use_native_lookup and candidate.exists():
+            current = candidate
+            continue
+        folded = part.casefold()
+        matches = [
+            child for child in current.iterdir() if child.name.casefold() == folded
+        ]
+        if not use_native_lookup:
+            exact = [child for child in matches if child.name == part]
+            if len(exact) == 1:
+                current = exact[0]
+                continue
+        if len(matches) != 1:
+            return None
+        current = matches[0]
+    return current

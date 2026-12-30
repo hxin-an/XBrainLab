@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from XBrainLab.ui.components.presentation import ElidingLabel
+from XBrainLab.ui.dialogs.dataset.wizard_widgets import wizard_label
 
 _ROLE_CHOICES = (
     ("Choose role", ""),
@@ -120,16 +121,8 @@ class EventValueDecisionEditor(QWidget):
             return
 
         self.setVisible(True)
-        title = QLabel("Event value decisions")
-        title.setObjectName("DataImportSubsectionTitle")
-        self._layout.addWidget(title)
+        self._layout.addWidget(wizard_label("SubsectionTitle", "Event value decisions"))
 
-        table = QFrame()
-        table.setObjectName("DataImportValueDecisionTable")
-        grid = QGridLayout(table)
-        grid.setContentsMargins(10, 8, 10, 9)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(7)
         headers = (
             "Label value",
             "Use as",
@@ -138,13 +131,30 @@ class EventValueDecisionEditor(QWidget):
             "Event role",
             "Source evidence",
         )
+        table = QFrame()
+        table.setObjectName("DataImportValueDecisionTable")
+        grid = QGridLayout(table)
+        grid.setContentsMargins(10, 8, 10, 9)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(7)
         for column, header in enumerate(headers):
-            label = QLabel(header)
-            label.setObjectName("DataImportPairingHeaderLabel")
+            label = wizard_label("PairingHeaderLabel", header)
             grid.addWidget(label, 0, column)
             if column >= 4:
                 self._advanced_widgets.append(label)
 
+        self._populate_table(grid, occurrences)
+        for column, stretch in enumerate((5, 0, 3, 2, 3, 4)):
+            grid.setColumnStretch(column, stretch)
+        for column, width in enumerate((110, 115, 96), start=1):
+            grid.setColumnMinimumWidth(column, width)
+        self._layout.addWidget(table)
+        self.set_advanced_visible(self._advanced_visible)
+        self.updateGeometry()
+
+    def _populate_table(
+        self, grid: QGridLayout, occurrences: list[_Occurrence]
+    ) -> None:
         grouped_occurrences = self._group_occurrences(occurrences)
         grouped_value_counts = Counter(
             grouped[0].raw_value for grouped in grouped_occurrences
@@ -163,19 +173,6 @@ class EventValueDecisionEditor(QWidget):
             grid.addWidget(row.role_selector, row_index, 4)
             grid.addWidget(row.evidence_label, row_index, 5)
             self._advanced_widgets.extend((row.role_selector, row.evidence_label))
-
-        grid.setColumnStretch(0, 5)
-        grid.setColumnMinimumWidth(1, 110)
-        grid.setColumnStretch(1, 0)
-        grid.setColumnMinimumWidth(2, 115)
-        grid.setColumnStretch(2, 3)
-        grid.setColumnMinimumWidth(3, 96)
-        grid.setColumnStretch(3, 2)
-        grid.setColumnStretch(4, 3)
-        grid.setColumnStretch(5, 4)
-        self._layout.addWidget(table)
-        self.set_advanced_visible(self._advanced_visible)
-        self.updateGeometry()
 
     def has_rows(self) -> bool:
         return bool(self._rows)
@@ -284,23 +281,13 @@ class EventValueDecisionEditor(QWidget):
         file_count = len({item.carrier_key for item in occurrences})
         total_files = max(self._carrier_count, 1)
         full_coverage_text = f"{count} occurrences · {file_count}/{total_files} files"
-        coverage_label = QLabel(f"{count} · {file_count}/{total_files}")
-        coverage_label.setObjectName("DataImportValueDecisionCoverage")
-        coverage_label.setToolTip(full_coverage_text)
-        coverage_label.setWordWrap(True)
-        coverage_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Preferred,
+        coverage_label = _detail_label(
+            "DataImportValueDecisionCoverage",
+            f"{count} · {file_count}/{total_files}",
+            full_coverage_text,
         )
-
-        evidence = initial.evidence
-        evidence_label = QLabel(evidence)
-        evidence_label.setObjectName("DataImportValueDecisionEvidence")
-        evidence_label.setWordWrap(True)
-        evidence_label.setToolTip(evidence)
-        evidence_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored,
-            QSizePolicy.Policy.Preferred,
+        evidence_label = _detail_label(
+            "DataImportValueDecisionEvidence", initial.evidence, initial.evidence
         )
 
         row = _DecisionRow(
@@ -508,3 +495,12 @@ class EventValueDecisionEditor(QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+
+
+def _detail_label(name: str, text: str, tooltip: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName(name)
+    label.setWordWrap(True)
+    label.setToolTip(tooltip)
+    label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+    return label

@@ -10,8 +10,8 @@ import math
 import os
 import stat
 from collections.abc import Iterable
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from heapq import merge
 from pathlib import Path
 from typing import Literal
 
@@ -20,6 +20,7 @@ from XBrainLab.backend.load_data.bids_dataset_index import (
     build_bids_dataset_index,
     current_bids_dataset_index_for_path,
 )
+from XBrainLab.backend.load_data.file_observation import file_stat_key
 from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
 
 from .errors import PreconditionError
@@ -292,55 +293,29 @@ def prepare_bids_montage(
     recordings: Iterable[BidsMontageRecordingRequest],
     *,
     generation: int,
-    resource_reader: AdmittedResourceReader | None = None,
-    resource_receipt: BidsMontageResourceReceipt | None = None,
-    bids_index: BidsDatasetIndex | None = None,
+    resource_receipt: BidsMontageResourceReceipt,
 ) -> MontagePreparationSnapshot:
-    """Resolve and parse per-recording BIDS geometry without mutating import state."""
+    """Parse the admitted geometry after revalidating inheritance and content."""
     requests = tuple(recordings)
-    if not requests:
-        return MontagePreparationSnapshot.not_applicable(
-            generation=generation,
-            reason="No selected recordings require BIDS montage preparation.",
-        )
     paths = tuple(_canonical_or_lexical(item.recording_path) for item in requests)
-    if len(set(paths)) != len(paths):
-        raise ValueError("selected montage recording paths must be unique")
-    if resource_receipt is not None:
-        if resource_receipt.recording_paths != paths:
-            raise PreconditionError(
-                "BIDS montage preparation was denied because the selected recordings "
-                "do not match the admitted resource receipt."
-            )
-        if (
-            resource_reader is not None
-            and resource_reader is not resource_receipt.resource_reader
-        ):
-            raise ValueError("resource reader and BIDS montage receipt do not match")
-        resource_reader = resource_receipt.resource_reader
+    if resource_receipt.recording_paths != paths:
+        raise PreconditionError(
+            "BIDS montage preparation was denied because the selected recordings "
+            "do not match the admitted resource receipt."
+        )
 
-    # Both sets of keys are unique and complete by receipt construction.
-    rows = dict(resource_receipt.recording_resources) if resource_receipt else {}
-    digests = dict(resource_receipt.resource_sha256) if resource_receipt else {}
+    digests = dict(resource_receipt.resource_sha256)
     prepared: list[RecordingMontagePreparation] = []
     non_bids_count = 0
-    for request in requests:
-        recording_path = _canonical_or_lexical(request.recording_path)
-        expected = rows.get(recording_path)
-        if resource_receipt is not None and expected is None:
-            raise PreconditionError(
-                "BIDS montage preparation was denied because the recording is outside "
-                "the admitted resource receipt."
-            )
+    for request, (recording_path, expected) in zip(
+        requests, resource_receipt.recording_resources, strict=True
+    ):
         result, not_applicable = _prepare_one_recording(
             request,
             recording_path,
-            bids_index=bids_index,
-            resource_reader=resource_reader,
+            resource_reader=resource_receipt.resource_reader,
             expected_resource_paths=expected,
-            expected_resource_sha256=tuple(digests[path] for path in expected)
-            if expected
-            else None,
+            expected_resource_sha256=tuple(digests[path] for path in expected),
         )
         prepared.append(result)
         non_bids_count += int(not_applicable)
@@ -432,10 +407,9 @@ def _prepare_one_recording(
     request: BidsMontageRecordingRequest,
     recording_path: str,
     *,
-    bids_index: BidsDatasetIndex | None,
     resource_reader: AdmittedResourceReader | None,
-    expected_resource_paths: tuple[str, ...] | None,
-    expected_resource_sha256: tuple[str, ...] | None,
+    expected_resource_paths: tuple[str, ...],
+    expected_resource_sha256: tuple[str, ...],
 ) -> tuple[RecordingMontagePreparation, bool]:
     base = RecordingMontagePreparation(
         recording_path=recording_path,
@@ -443,23 +417,16 @@ def _prepare_one_recording(
         state="failed",
     )
     try:
-        resolved = _resolve_resources(
-            Path(request.recording_path), bids_index=bids_index
-        )
-    except _MontageResourceError as exc:
-        reason = (
-            str(exc)
-            if expected_resource_paths is None
-            else (
+        resolved = _resolve_resources(Path(request.recording_path))
+    except _MontageResourceError:
+        return replace(
+            base,
+            reason=(
                 "BIDS montage resources could not be revalidated after admission; "
                 "review the import again."
-            )
-        )
-        return replace(base, reason=reason), False
-    if (
-        expected_resource_paths is not None
-        and _resolved_resource_paths(resolved) != expected_resource_paths
-    ):
+            ),
+        ), False
+    if _resolved_resource_paths(resolved) != expected_resource_paths:
         return replace(
             base,
             reason=(
@@ -477,18 +444,14 @@ def _prepare_one_recording(
     coordsystem_digest: str | None = None
     parsed: tuple[_ElectrodeRow, ...] = ()
     metadata: _CoordinateMetadata | None = None
-    guard = (
-        resource_reader.guard(paths, purpose="BIDS montage preparation")
-        if resource_reader is not None
-        else nullcontext()
-    )
+    if resource_reader is None:
+        raise PreconditionError("BIDS montage resources require an admitted reader.")
     try:
-        with guard:
+        with resource_reader.guard(paths, purpose="BIDS montage preparation"):
             electrodes_payload, electrodes_digest = _read_bounded_resource(paths[0])
             coordsystem_payload, coordsystem_digest = _read_bounded_resource(paths[1])
             _assert_resource_content_unchanged(
-                observed=(electrodes_digest, coordsystem_digest),
-                expected=expected_resource_sha256,
+                (electrodes_digest, coordsystem_digest), expected_resource_sha256
             )
             metadata = _parse_coordinate_metadata(coordsystem_payload)
             parsed = _parse_electrodes(
@@ -521,6 +484,16 @@ def _prepare_one_recording(
     return _map_recording_electrodes(
         request, replace(result, state="unavailable"), parsed
     ), False
+
+
+def _assert_resource_content_unchanged(
+    observed: tuple[str, str], expected: tuple[str, ...]
+) -> None:
+    if observed != expected:
+        raise _MontageResourceError(
+            "BIDS montage resource content changed after admission; review the "
+            "import again before preparing electrode positions."
+        )
 
 
 def _map_recording_electrodes(
@@ -592,18 +565,6 @@ class _CoordinateMetadata:
     coordinate_frame: MontageCoordinateFrame
     source_units: Literal["m", "cm", "mm"]
     scale_to_meters: float
-
-
-def _assert_resource_content_unchanged(
-    *,
-    observed: tuple[str, str],
-    expected: tuple[str, ...] | None,
-) -> None:
-    if expected is not None and observed != expected:
-        raise _MontageResourceError(
-            "BIDS montage resource content changed after admission; review the "
-            "import again before preparing electrode positions."
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -832,14 +793,7 @@ def _resolve_resources(
             "Selected recording resolves outside its BIDS dataset root."
         )
 
-    recording_entities = _filename_entities(recording.name, suffix="eeg")
-    candidates = _discover_candidates(
-        dataset_root=dataset_root,
-        recording=recording,
-        recording_entities=recording_entities,
-        indexed_files=active_index.indexed_files,
-    )
-    return _select_resources(candidates)
+    return _select_resources(_discover_candidates(active_index, recording))
 
 
 def _select_resources(candidates: tuple[_ResourceCandidate, ...]) -> _ResolvedResources:
@@ -911,45 +865,40 @@ def _select_resources(candidates: tuple[_ResourceCandidate, ...]) -> _ResolvedRe
 
 
 def _discover_candidates(
-    *,
-    dataset_root: Path,
-    recording: Path,
-    recording_entities: dict[str, str],
-    indexed_files: Iterable[str],
+    index: BidsDatasetIndex, recording: Path
 ) -> tuple[_ResourceCandidate, ...]:
-    directories = _inheritance_directories(dataset_root, recording.parent)
-    directory_depths = {directory: depth for depth, directory in enumerate(directories)}
-    directory_entry_counts: dict[Path, int] = {}
-    for path_text in indexed_files:
-        path = Path(path_text)
-        if path.parent in directory_depths:
-            directory_entry_counts[path.parent] = (
-                directory_entry_counts.get(path.parent, 0) + 1
-            )
-    oversized = next(
+    dataset_root = Path(index.root)
+    recording_entities = _filename_entities(recording.name)
+    # Containment was verified before lookup. Count every indexed entry, even
+    # unrelated files, but only resolve candidate sidecars in this ancestry.
+    ancestors = recording.relative_to(dataset_root).parents
+    depth_by_directory = {
+        dataset_root / parent: depth for depth, parent in enumerate(reversed(ancestors))
+    }
+    buckets = [
+        index.indexed_files_by_directory.get(directory, ())
+        for directory in depth_by_directory
+    ]
+    # Report the first offending directory in the original inventory order.
+    offender = min(
         (
-            directory
-            for directory, count in directory_entry_counts.items()
-            if count > _MAX_INHERITANCE_DIRECTORY_ENTRIES
+            files[0]
+            for files in buckets
+            if len(files) > _MAX_INHERITANCE_DIRECTORY_ENTRIES
         ),
-        None,
+        default=None,
     )
-    if oversized is not None:
+    if offender is not None:
         raise _MontageResourceError(
-            f"BIDS inheritance directory has too many entries: {oversized}."
+            f"BIDS inheritance directory has too many entries: {Path(offender).parent}."
         )
     candidates: list[_ResourceCandidate] = []
-    for entry in sorted(
-        (Path(path) for path in indexed_files), key=lambda path: str(path)
-    ):
+    for entry in map(Path, merge(*buckets)):
         directory = entry.parent
-        depth = directory_depths.get(directory)
-        if depth is None:
-            continue
         kind = _resource_kind(entry.name)
         if kind is None:
             continue
-        entities = _filename_entities(entry.name, suffix=kind)
+        entities = _filename_entities(entry.name)
         if not _entities_apply(entities, recording_entities):
             continue
         try:
@@ -967,7 +916,7 @@ def _discover_candidates(
                 path=resolved,
                 kind=kind,
                 entities=tuple(sorted(entities.items())),
-                directory_depth=depth,
+                directory_depth=depth_by_directory[directory],
                 inheritance_level=_inheritance_level(
                     directory,
                     dataset_root=dataset_root,
@@ -976,23 +925,6 @@ def _discover_candidates(
             )
         )
     return tuple(candidates)
-
-
-def _inheritance_directories(dataset_root: Path, local: Path) -> tuple[Path, ...]:
-    directories: list[Path] = []
-    current = local
-    while True:
-        directories.append(current)
-        if current == dataset_root:
-            break
-        parent = current.parent
-        if parent == current:
-            raise _MontageResourceError(
-                "BIDS inheritance scope does not reach the dataset root."
-            )
-        current = parent
-    directories.reverse()
-    return tuple(directories)
 
 
 def _find_dataset_root(recording: Path) -> Path | None:
@@ -1020,14 +952,9 @@ def _resource_kind(name: str) -> MontageResourceKind | None:
     return None
 
 
-def _filename_entities(filename: str, *, suffix: str) -> dict[str, str]:
+def _filename_entities(filename: str) -> dict[str, str]:
+    # A terminal eeg, electrodes or coordsystem token contains no key-value pair.
     lowered = filename.lower()
-    suffixes = {
-        "eeg": "_eeg",
-        "electrodes": "_electrodes",
-        "coordsystem": "_coordsystem",
-    }
-    semantic_suffix = suffixes[suffix]
     without_extensions = filename
     extensions = (
         ".gz",
@@ -1045,8 +972,6 @@ def _filename_entities(filename: str, *, suffix: str) -> dict[str, str]:
         if lowered.endswith(extension):
             without_extensions = without_extensions[: -len(extension)]
             lowered = lowered[: -len(extension)]
-    if lowered.endswith(semantic_suffix):
-        without_extensions = without_extensions[: -len(semantic_suffix)]
     entities: dict[str, str] = {}
     for part in without_extensions.split("_"):
         if "-" not in part:
@@ -1105,21 +1030,11 @@ def _read_bounded_resource(path: Path) -> tuple[bytes, str]:
         raise _MontageResourceError(
             f"BIDS montage resource could not be read: {path}."
         ) from exc
-    opened_identity = (
-        opened.st_dev,
-        opened.st_ino,
-        opened.st_size,
-        opened.st_mtime_ns,
-        opened.st_ctime_ns,
-    )
-    final_identity = (
-        final.st_dev,
-        final.st_ino,
-        final.st_size,
-        final.st_mtime_ns,
-        final.st_ctime_ns,
-    )
-    if opened_identity != final_identity or len(payload) != file_bytes:
+    if (
+        file_stat_key(opened) != file_stat_key(final)
+        or opened.st_ctime_ns != final.st_ctime_ns
+        or len(payload) != file_bytes
+    ):
         raise _MontageResourceError(
             f"BIDS montage resource changed while it was read: {path}."
         )

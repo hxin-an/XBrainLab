@@ -1,8 +1,10 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from tests.unit.backend.application.preprocess_test_support import _minimal_raw
 from XBrainLab.backend.application.epoch_context import (
     EpochContextAvailabilityCode,
     EpochWindowMode,
@@ -12,90 +14,65 @@ from XBrainLab.backend.application.epoch_context import (
 )
 
 
-class _Data:
-    def __init__(self, events, event_id, hint=None, *, sfreq=None):
-        self._events = events
-        self._event_id = event_id
-        self._hint = dict(hint) if isinstance(hint, dict) else hint
-        if (
-            isinstance(self._hint, dict)
-            and "bids" in str(self._hint.get("source") or "").casefold()
-        ):
-            self._hint.setdefault("time_field", "onset")
-            if "duration_stats" in self._hint:
-                self._hint.setdefault("duration_field", "duration")
-                stats = self._hint.get("duration_stats")
-                if isinstance(stats, dict):
-                    numeric_count = stats.get("numeric_count")
-                    if isinstance(numeric_count, int) and numeric_count > 0:
-                        self._hint.setdefault("placement_event_count", numeric_count)
-                        self._hint.setdefault("unknown_duration_count", 0)
-        self._sfreq = sfreq
-
-    def get_event_list(self):
-        return self._events, self._event_id
-
-    def get_runtime_detail(self, name):
-        if name == "data_interpretation_epoch_hint":
-            return self._hint
-        return None
-
-    def get_filename(self):
-        return "A01T.gdf"
-
-    def get_sfreq(self):
-        if self._sfreq is None:
+def _recording(events, event_id, hint=None, *, sfreq=None):
+    if sfreq is None:
+        # Exercise evidence without a trustworthy sampling grid.
+        def no_rate():
             raise RuntimeError("sampling frequency unavailable")
-        return self._sfreq
+
+        return SimpleNamespace(
+            get_event_list=lambda: (events, event_id),
+            get_runtime_detail=lambda name: hint
+            if name == "data_interpretation_epoch_hint"
+            else None,
+            get_sfreq=no_rate,
+        )
+    data = _minimal_raw(Path("reviewed.fif"), sfreq=sfreq)
+    data.set_event(events, event_id)
+    if hint is not None:
+        data.set_runtime_detail("data_interpretation_epoch_hint", hint)
+    return data
 
 
-def _single_interval(source, duration_stats, *, sfreq, **evidence):
-    return _Data(
+def _bids_hint(stats, **fields):
+    """Start with reviewed onsets. Counts must remain absent for missing evidence."""
+    hint = {
+        "source": "BIDS events.tsv",
+        "placement_method": "interval",
+        "time_field": "onset",
+        "duration_field": "duration",
+        "duration_stats": stats,
+    }
+    count = stats.get("numeric_count")
+    if isinstance(count, int) and count > 0:
+        hint.update(placement_event_count=count, unknown_duration_count=0)
+    return {**hint, **fields}
+
+
+def _single_interval(duration_stats, *, sfreq=250.0, **evidence):
+    return _recording(
         np.array([[0, 0, 1]], dtype=np.int32),
         {"left": 1},
-        {
-            "source": source,
-            "placement_method": "interval",
-            "duration_field": "duration",
-            "duration_stats": duration_stats,
-            **evidence,
-        },
+        _bids_hint(duration_stats, **evidence),
         sfreq=sfreq,
     )
 
 
-def _ready_handoff(
-    *,
-    label_source: str,
-    placement_modes: list[str],
-) -> dict[str, object]:
+def _ready_handoff(label_source="bids_events", placement="interval", **fields):
     return {
         "ready": True,
         "supervised_ready": True,
         "label_source": label_source,
-        "placement_modes": placement_modes,
+        "placement_modes": [placement],
         "default_epoch_events": ["left"],
         "selected_event_names": ["left"],
+        **fields,
     }
 
 
-def _build_ready_context(data_list: list[_Data]) -> dict[str, object]:
-    """Build the same admitted context the product receives after import."""
-    hint = data_list[0]._hint or {}
-    placement = str(hint.get("placement_method") or "internal_events")
-    source = str(hint.get("source") or "").casefold()
-    if "bids" in source:
-        label_source = "bids_events"
-    elif placement == "internal_events":
-        label_source = "internal_events"
-    else:
-        label_source = "loaded_label_files"
+def _context(recordings, source="bids_events", placement="interval", **fields):
     return build_epoching_context(
-        data_list,
-        epoch_handoff=_ready_handoff(
-            label_source=label_source,
-            placement_modes=[placement],
-        ),
+        recordings, epoch_handoff=_ready_handoff(source, placement, **fields)
     )
 
 
@@ -126,7 +103,7 @@ def test_validated_epoch_window_mode_rejects_unknown_or_coerced_values(raw_mode)
     ("data", "expected_code"),
     [
         (
-            _Data(np.array([[0, 0, 1]]), {"left": 1}, None),
+            _recording(np.array([[0, 0, 1]]), {"left": 1}, None),
             EpochContextAvailabilityCode.HINT_MISSING,
         ),
         (
@@ -146,14 +123,7 @@ def test_epoch_context_fails_closed_when_runtime_hint_is_unavailable(
     data,
     expected_code,
 ):
-    context = build_epoching_context(
-        [data],
-        epoch_handoff=_ready_handoff(
-            label_source="internal_events",
-            placement_modes=["internal_events"],
-        ),
-    )
-
+    context = _context([data], "internal_events", "internal_events")
     availability = validated_epoch_context_availability(context)
 
     assert availability.available is False
@@ -163,46 +133,36 @@ def test_epoch_context_fails_closed_when_runtime_hint_is_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("handoff", "expected_code"),
+    ("source", "placement", "expected_code"),
     [
         (
-            _ready_handoff(
-                label_source="loaded_label_files",
-                placement_modes=["interval"],
-            ),
+            "loaded_label_files",
+            "interval",
             EpochContextAvailabilityCode.HANDOFF_SOURCE_MISMATCH,
         ),
         (
-            _ready_handoff(
-                label_source="bids_events",
-                placement_modes=["time_field"],
-            ),
+            "bids_events",
+            "time_field",
             EpochContextAvailabilityCode.HANDOFF_PLACEMENT_MISMATCH,
         ),
     ],
 )
 def test_epoch_context_rejects_handoff_hint_semantic_mismatch(
-    handoff,
-    expected_code,
+    source, placement, expected_code
 ):
     data = _single_interval(
-        "BIDS events.tsv",
-        {"numeric_count": 1, "min": 0.5, "max": 0.5},
-        sfreq=250.0,
-        class_map={"left": "left"},
+        {"numeric_count": 1, "min": 0.5, "max": 0.5}, class_map={"left": "left"}
     )
-
     availability = validated_epoch_context_availability(
-        build_epoching_context([data], epoch_handoff=handoff)
+        _context([data], source, placement)
     )
-
     assert availability.available is False
     assert availability.code is expected_code
     assert availability.window_mode is None
 
 
 def test_epoch_context_rejects_ready_handoff_with_blockers():
-    data = _Data(
+    data = _recording(
         np.array([[0, 0, 1]]),
         {"left": 1},
         {
@@ -212,16 +172,13 @@ def test_epoch_context_rejects_ready_handoff_with_blockers():
         },
         sfreq=250.0,
     )
-    handoff = _ready_handoff(
-        label_source="internal_events",
-        placement_modes=["internal_events"],
+    context = _context(
+        [data],
+        "internal_events",
+        "internal_events",
+        supervised_blockers=["Event role mapping is incomplete."],
     )
-    handoff["supervised_blockers"] = ["Event role mapping is incomplete."]
-
-    availability = validated_epoch_context_availability(
-        build_epoching_context([data], epoch_handoff=handoff)
-    )
-
+    availability = validated_epoch_context_availability(context)
     assert availability.available is False
     assert availability.code is EpochContextAvailabilityCode.HANDOFF_UNAVAILABLE
     assert availability.reason == "Event role mapping is incomplete."
@@ -229,13 +186,12 @@ def test_epoch_context_rejects_ready_handoff_with_blockers():
 
 def test_epoch_context_rejects_multi_run_with_partial_bids_semantics():
     complete = _single_interval(
-        "BIDS events.tsv",
         {"row_count": 1, "numeric_count": 1, "min": 0.5, "max": 0.5},
         sfreq=250.0,
         placement_event_count=1,
         unknown_duration_count=0,
     )
-    missing_duration_semantics = _Data(
+    missing_duration_semantics = _recording(
         np.array([[250, 0, 1]]),
         {"left": 1},
         {
@@ -247,93 +203,116 @@ def test_epoch_context_rejects_multi_run_with_partial_bids_semantics():
     )
 
     availability = validated_epoch_context_availability(
-        build_epoching_context(
-            [complete, missing_duration_semantics],
-            epoch_handoff=_ready_handoff(
-                label_source="bids_events",
-                placement_modes=["interval"],
-            ),
-        )
+        _context([complete, missing_duration_semantics])
     )
-
     assert availability.available is False
     assert availability.code is EpochContextAvailabilityCode.HINT_SEMANTICS_INVALID
 
 
-def _bids_interval_availability(data):
-    return validated_epoch_context_availability(
-        build_epoching_context(
-            [data],
-            epoch_handoff=_ready_handoff(
-                label_source="bids_events",
-                placement_modes=["interval"],
-            ),
-        )
+@pytest.mark.parametrize(
+    ("numeric", "low", "high", "placed", "unknown"),
+    [
+        (0, None, 0.5, 1, 0),
+        (1, 1.0, 0.5, 1, 0),
+        (1, None, 0.5, 1, 0),
+        (1.5, 0.5, 0.5, 1, 0),
+        (1, 0.5, 0.5, 1.5, 0),
+        (1, 0.5, 0.5, 1, -0.5),
+    ],
+)
+def test_inconsistent_bounds_and_fractional_counts_block_duration(
+    numeric, low, high, placed, unknown
+):
+    data = _single_interval(
+        {"numeric_count": numeric, "min": low, "max": high},
+        placement_event_count=placed,
+        unknown_duration_count=unknown,
     )
+    availability = validated_epoch_context_availability(_context([data]))
+    assert availability.available is False
+    assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
+
+
+def test_bids_duration_errors_cannot_cancel_across_recordings():
+    # Both runs claim two events. Their combined count hides both errors.
+    recordings = [
+        _single_interval(
+            {"numeric_count": count, "min": 0.5, "max": 0.5},
+            sfreq=250.0,
+            placement_event_count=2,
+            unknown_duration_count=0,
+            class_map={"left": "left"},
+        )
+        for count in (1, 3)
+    ]
+    context = _context(recordings)
+    availability = validated_epoch_context_availability(context)
+    assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
+    assert context["recommended_events"] == []
+    assert context["confirmation_requirement"] is None
+
+
+def test_bids_partial_unknown_run_keeps_known_durations_and_per_run_aliases():
+    known = {
+        "min": 0.5,
+        "max": 0.5,
+        "numeric_count": 1,
+        "row_count": 1,
+        "value_counts": {"0.5": 1},
+    }
+    recordings = [
+        _recording(
+            np.array([[100, 0, 1]]),
+            {name: 1},
+            _bids_hint(
+                stats,
+                class_map={"1": name},
+                placement_event_count=1,
+                unknown_duration_count=int(not stats),
+            ),
+            sfreq=100.0,
+        )
+        for name, stats in (("right", {}), ("left", known))
+    ]
+    context = _context(recordings)
+    assert context == _context(recordings[::-1])
+    assert context["recommended_events"] == ["left", "right"]
+    assert context["suggested_t_max"] == 0.49
+    assert context["duration_stats"] == known
+    assert context["confirmation_requirement"] is None
 
 
 @pytest.mark.parametrize(
-    "duration_stats",
-    [
-        {"numeric_count": 0, "min": None, "max": 0.5},
-        {"numeric_count": 1, "min": 1.0, "max": 0.5},
-        {"numeric_count": 1, "min": None, "max": 0.5},
-    ],
+    ("duration", "sfreq"), [(None, 250.0), (0.5, 250.0), (12.0, 100.0)]
 )
-def test_epoch_context_rejects_inconsistent_bids_duration_evidence(duration_stats):
-    data = _single_interval(
-        "BIDS events.tsv",
-        duration_stats,
-        sfreq=250.0,
-        placement_event_count=1,
-        unknown_duration_count=0,
+def test_external_interval_uses_exact_positive_duration_without_bids_confirmation(
+    duration, sfreq
+):
+    hint = {
+        "source": "Loaded label file",
+        "placement_method": "interval",
+        "duration_field": "duration",
+        "duration_stats": {
+            "numeric_count": int(duration is not None),
+            "min": duration,
+            "max": duration,
+        },
+    }
+    if duration is None:
+        hint["class_map"] = {"left": "left"}
+    data = _recording(
+        np.array([[0, 0, 1]], dtype=np.int32), {"left": 1}, hint, sfreq=sfreq
     )
-
-    availability = _bids_interval_availability(data)
-
-    assert availability.available is False
-    assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
-
-
-def test_non_bids_interval_without_positive_duration_is_unavailable():
-    data = _single_interval(
-        "Loaded label file",
-        {"numeric_count": 0, "min": None, "max": None},
-        sfreq=250.0,
-        class_map={"left": "left"},
-    )
-
-    context = build_epoching_context(
-        [data],
-        epoch_handoff=_ready_handoff(
-            label_source="loaded_label_files",
-            placement_modes=["interval"],
-        ),
-    )
+    context = _context([data], "loaded_label_files")
     availability = validated_epoch_context_availability(context)
-
-    assert availability.available is False
-    assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
-    assert availability.window_mode is None
-
-
-def test_bids_event_locked_explanation_uses_reviewed_anchor_not_fixed_cause():
-    data = _single_interval(
-        "BIDS events.tsv",
-        {"numeric_count": 0, "min": None, "max": None},
-        sfreq=250.0,
-        placement_event_count=1,
-        unknown_duration_count=1,
-        class_map={"left": "left"},
-    )
-
-    availability = _bids_interval_availability(data)
-
-    assert availability.available is True
-    assert availability.window_mode is EpochWindowMode.EVENT_LOCKED
-    assert "reviewed BIDS event onset" in availability.window_explanation
-    assert "missing" not in availability.window_explanation.casefold()
-    assert "not usable" not in availability.window_explanation.casefold()
+    assert context["confirmation_requirement"] is None
+    if duration is None:
+        assert availability.available is False
+        assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
+        assert availability.window_mode is None
+    else:
+        assert availability.available
+        assert context["suggested_t_max"] == duration
 
 
 @pytest.mark.parametrize(
@@ -353,7 +332,6 @@ def test_bids_interval_window_ends_at_last_sample_inside_half_open_duration(
     expected_tmax,
 ):
     data = _single_interval(
-        "BIDS events.tsv",
         {
             "numeric_count": 1,
             "min": duration,
@@ -362,74 +340,43 @@ def test_bids_interval_window_ends_at_last_sample_inside_half_open_duration(
         sfreq=sfreq,
     )
 
-    context = _build_ready_context([data])
+    context = _context([data])
 
     assert context["suggested_t_max"] == pytest.approx(expected_tmax)
 
 
 def test_bids_explicit_zero_duration_keeps_event_locked_default():
     duration_stats = {"numeric_count": 1, "min": 0.0, "max": 0.0}
-    data = _single_interval("BIDS events.tsv", duration_stats, sfreq=250.0)
+    data = _single_interval(duration_stats, sfreq=250.0)
 
-    context = _build_ready_context([data])
+    context = _context([data])
 
     assert context["suggested_t_min"] == -0.2
     assert context["suggested_t_max"] == 1.0
     assert context["window_mode"] is EpochWindowMode.EVENT_LOCKED
 
 
-def test_bids_reviewed_unknown_duration_uses_event_locked_policy():
-    data = _single_interval(
-        "BIDS events.tsv",
-        {},
-        sfreq=250.0,
-        time_field="onset",
-        placement_event_count=1,
-        unknown_duration_count=1,
-    )
-
-    context = _build_ready_context([data])
-
-    assert context["window_mode"] is EpochWindowMode.EVENT_LOCKED
-    evidence = context["window_evidence"]
-    assert isinstance(evidence, str) and "unknown" in evidence.casefold()
-
-
 def test_bids_missing_duration_evidence_is_unavailable():
-    data = _single_interval("BIDS events.tsv", {}, sfreq=250.0, time_field="onset")
+    data = _single_interval({}, sfreq=250.0, time_field="onset")
 
-    availability = validated_epoch_context_availability(_build_ready_context([data]))
+    availability = validated_epoch_context_availability(_context([data]))
 
     assert availability.available is False
     assert availability.code is EpochContextAvailabilityCode.DURATION_UNAVAILABLE
 
 
-def test_non_bids_interval_keeps_existing_duration_window_semantics():
-    data = _single_interval(
-        "Loaded label file", {"numeric_count": 1, "min": 0.5, "max": 0.5}, sfreq=250.0
-    )
-
-    context = _build_ready_context([data])
-
-    assert context["suggested_t_max"] == 0.5
-
-
 def test_epoching_context_uses_interval_duration_for_default_window():
-    data = _Data(
+    data = _recording(
         np.array([[0, 0, 1], [250, 0, 2], [500, 0, 1]], dtype=np.int32),
         {"Left hand": 1, "Right hand": 2},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "label_field": "trial_type",
-            "time_field": "onset",
-            "duration_field": "duration",
-            "duration_stats": {"numeric_count": 3, "min": 0.5, "max": 1.25},
-            "class_map": {"left": "Left hand", "right": "Right hand"},
-        },
+        _bids_hint(
+            {"numeric_count": 3, "min": 0.5, "max": 1.25},
+            label_field="trial_type",
+            class_map={"left": "Left hand", "right": "Right hand"},
+        ),
     )
 
-    context = _build_ready_context([data])
+    context = _context([data])
 
     assert context["source"] == "BIDS events.tsv"
     assert context["placement_label"] == "Label interval"
@@ -442,24 +389,21 @@ def test_epoching_context_uses_interval_duration_for_default_window():
 
 
 def _two_event_bids_context(duration_stats, *, sfreq=None, **evidence):
-    data = _Data(
+    data = _recording(
         np.array([[0, 0, 1], [250, 0, 2]], dtype=np.int32),
         {"left": 1, "right": 2},
-        {
-            "source": "BIDS events.tsv",
-            "placement_method": "interval",
-            "duration_stats": duration_stats,
-            "class_map": {"left": "left", "right": "right"},
-            **evidence,
-        },
+        _bids_hint(
+            duration_stats, class_map={"left": "left", "right": "right"}, **evidence
+        ),
         sfreq=sfreq,
     )
-    return _build_ready_context([data])
+    return _context([data])
 
 
-def test_bids_epoching_context_missing_duration_uses_event_locked_default():
+@pytest.mark.parametrize("stats", [{}, {"numeric_count": 0, "min": None, "max": None}])
+def test_bids_reviewed_unknown_duration_uses_event_locked_default(stats):
     context = _two_event_bids_context(
-        {"numeric_count": 0, "min": None, "max": None},
+        stats,
         label_field="trial_type",
         placement_event_count=2,
         unknown_duration_count=2,
@@ -468,7 +412,12 @@ def test_bids_epoching_context_missing_duration_uses_event_locked_default():
     assert context["suggested_t_min"] == -0.2
     assert context["suggested_t_max"] == 1.0
     assert context["suggested_baseline"] == (-0.2, 0.0)
-    assert context["window_mode"] == "event_locked"
+    availability = validated_epoch_context_availability(context)
+    assert availability.available
+    assert availability.window_mode is EpochWindowMode.EVENT_LOCKED
+    assert "reviewed BIDS event onset" in availability.window_explanation
+    assert "missing" not in availability.window_explanation.casefold()
+    assert "not usable" not in availability.window_explanation.casefold()
     evidence = context["window_evidence"]
     assert isinstance(evidence, str) and "durations are unknown" in evidence
 
@@ -509,39 +458,23 @@ def test_bids_long_and_uneven_duration_policies_each_require_confirmation(
     assert context["confirmation_requirement"] is not None
 
 
-def test_ordinary_epoch_context_does_not_issue_confirmation_requirement():
-    data = _single_interval(
-        "Loaded label file", {"numeric_count": 1, "min": 12.0, "max": 12.0}, sfreq=100.0
-    )
-
-    context = _build_ready_context([data])
-
-    assert context["confirmation_requirement"] is None
-
-
 def test_bids_multi_run_epoch_hint_uses_all_runs_independent_of_file_order():
     def run(label, code, duration):
         name = f"{label.title()} hand"
-        return _Data(
+        return _recording(
             np.array([[0, 0, code]], dtype=np.int32),
             {name: code},
-            {
-                "source": "BIDS events.tsv",
-                "placement_method": "interval",
-                "label_field": "trial_type",
-                "duration_stats": {
-                    "numeric_count": 1,
-                    "min": duration,
-                    "max": duration,
-                },
-                "class_map": {label: name},
-            },
+            _bids_hint(
+                {"numeric_count": 1, "min": duration, "max": duration},
+                label_field="trial_type",
+                class_map={label: name},
+            ),
         )
 
     run_one = run("left", 1, 0.5)
     run_two = run("right", 2, 3.0)
-    forward = _build_ready_context([run_one, run_two])
-    reversed_order = _build_ready_context([run_two, run_one])
+    forward = _context([run_one, run_two])
+    reversed_order = _context([run_two, run_one])
 
     assert forward == reversed_order
     assert forward["recommended_events"] == ["Left hand", "Right hand"]
@@ -565,10 +498,9 @@ def test_bids_multi_run_epoch_hint_uses_all_runs_independent_of_file_order():
 def test_mixed_rates_require_resampling_regardless_of_bids_duration(
     duration_stats, unknown_count
 ):
-    context = _build_ready_context(
+    context = _context(
         [
             _single_interval(
-                "BIDS events.tsv",
                 duration_stats,
                 sfreq=rate,
                 placement_event_count=1,
@@ -594,7 +526,7 @@ def test_mixed_rates_require_resampling_regardless_of_bids_duration(
 
 
 def test_epoching_context_maps_internal_class_codes_to_event_names():
-    data = _Data(
+    data = _recording(
         np.array([[0, 0, 769], [250, 0, 770], [500, 0, 768]], dtype=np.int32),
         {"769": 769, "770": 770, "768": 768},
         {
@@ -604,7 +536,7 @@ def test_epoching_context_maps_internal_class_codes_to_event_names():
         },
     )
 
-    context = _build_ready_context([data])
+    context = _context([data], "internal_events", "internal_events")
 
     assert context["placement_label"] == "Events inside EEG files"
     assert context["recommended_events"] == ["769", "770"]

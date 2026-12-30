@@ -15,7 +15,8 @@ import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -74,6 +75,7 @@ from XBrainLab.backend.application import (
     VisualizeCommand,
     build_capability_policy,
     get_application_service,
+    saliency_render_work,
 )
 from XBrainLab.backend.application.commands import Command
 from XBrainLab.backend.application.owned_work import (
@@ -83,9 +85,6 @@ from XBrainLab.backend.application.owned_work import (
 )
 from XBrainLab.backend.application.results import ChangedState, CommandResult
 from XBrainLab.backend.application.saliency_render import SaliencyRenderRequest
-from XBrainLab.backend.application.saliency_render_work import (
-    SaliencyRenderWorkController,
-)
 from XBrainLab.backend.application.state import (
     ApplicationStateSnapshot,
     PreparedCommandBoundary,
@@ -221,13 +220,17 @@ class _StressSaliencyFixture:
         self.render_publications_served = 0
         self.render_operations_started = 0
         self._barrier: tuple[threading.Event, threading.Event] | None = None
-        self._work = SaliencyRenderWorkController(
-            registry=service.owned_work,
-            publish=self.get_saliency_render,
+        self.prepare_saliency_render_variants = partial(
+            saliency_render_work.prepare_variants,
+            service.owned_work,
+            self.get_saliency_render,
         )
-        self.prepare_saliency_render_variants = self._work.prepare_variants
-        self.finish_saliency_render = self._work.finish
-        self.enter_saliency_render_commit = self._work.enter_commit
+        self.finish_saliency_render = service.finish_saliency_render
+        self.enter_saliency_render_commit = service.enter_saliency_render_commit
+        self._begin_render = service.begin_saliency_render
+        self._registry = service.owned_work
+        self.begin_owned_operation = service.begin_owned_operation
+        self.fail_owned_operation = service.fail_owned_operation
         self.cancel_owned_operation = service.cancel_owned_operation
         self.get_owned_operation = service.get_owned_operation
 
@@ -254,22 +257,30 @@ class _StressSaliencyFixture:
         reviewed_preprocess_boundary: PreparedCommandBoundary | None = None,
         operation_id: str | None = None,
     ) -> CommandResult:
-        if (
-            not isinstance(command, VisualizeCommand)
-            or expected_publication_generation != self._publication.generation
-            or reviewed_preprocess_boundary is not None
-            or operation_id is not None
+        if operation_id is None:
+            raise RuntimeError("Native stress expected a registered query.")
+        with self._registry.claim(
+            operation_id, kind=OwnedWorkKind.RENDER, command_identity=command.name.value
         ):
-            raise RuntimeError("Native stress expected a current visualization query.")
-        return CommandResult.success_result(
-            command_name=command.name.value,
-            message="Native saliency publication fixture ready.",
-            state=self._publication.state,
-            changed_state=ChangedState(),
-            diagnostics={
-                "visualization_publication_generation": self._publication.generation,
-            },
-        )
+            if (
+                not isinstance(command, VisualizeCommand)
+                or expected_publication_generation != self._publication.generation
+                or reviewed_preprocess_boundary is not None
+            ):
+                raise RuntimeError(
+                    "Native stress expected a current visualization query."
+                )
+            result = CommandResult.success_result(
+                command_name=command.name.value,
+                message="Native saliency publication fixture ready.",
+                state=self._publication.state,
+                changed_state=ChangedState(),
+                diagnostics={
+                    "visualization_publication_generation": self._publication.generation,
+                },
+            )
+            self._registry.complete(operation_id)
+            return result
 
     def get_saliency_render(
         self,
@@ -297,7 +308,7 @@ class _StressSaliencyFixture:
         request: SaliencyRenderRequest,
     ) -> OwnedOperationSnapshot:
         self.render_operations_started += 1
-        return self._work.begin(request)
+        return self._begin_render(request)
 
 
 def _pump_events(app: QApplication, milliseconds: int = 30) -> None:
@@ -417,6 +428,76 @@ def _visible_3d_message(view: Saliency3DPlotWidget) -> str:
     return " ".join(messages)
 
 
+def _replace_plot(
+    app: QApplication,
+    panel: VisualizationPanel,
+    index: int,
+    name: str,
+    view: BaseSaliencyView,
+) -> tuple[bool, bool]:
+    """Check installation and release separately for every QTAgg replacement."""
+    figure, canvas = view.fig, view.canvas
+    _activate_saliency_tab(panel, index)
+
+    def ready() -> bool:
+        return (
+            view.native_render_work_idle()
+            and view.fig is not None
+            and view.fig is not figure
+            and view.canvas is not None
+            and view.canvas is not canvas
+            and bool(view.fig.axes)
+            and view.fig.canvas is view.canvas
+            and view.canvas.figure is view.fig
+            and view.error_label.isHidden()
+        )
+
+    _pump_until(app, ready, timeout_seconds=12.0)
+    cleared = view.error_label.isHidden()
+    if canvas is not None:
+        _pump_until(app, lambda: sip.isdeleted(canvas), timeout_seconds=3.0)
+    replaced = figure is not None and canvas is not None
+    if replaced and (figure.canvas is not None or canvas.figure is not None):
+        raise RuntimeError(f"{name} retained its replaced QTAgg resources.")
+    return cleared, replaced
+
+
+def _replace_interactor(
+    app: QApplication, panel: VisualizationPanel, probe: dict[str, object]
+) -> tuple[bool, bool, str]:
+    """Blocked runtimes must never create an interactor."""
+    view = panel.tab_3d
+    previous = view.plotter_widget
+    _activate_saliency_tab(panel, 3)
+    if probe["status"] != "PASS":
+        _pump_until(app, view.native_render_work_idle, timeout_seconds=3.0)
+        if view.plotter_widget is not None:
+            raise RuntimeError(
+                "3D created an interactor after its runtime gate was blocked."
+            )
+        return False, False, _visible_3d_message(view) or str(probe["reason"])
+
+    def ready() -> bool:
+        plotter = view.plotter_widget
+        return (
+            view.native_render_work_idle()
+            and plotter is not None
+            and plotter is not previous
+            and not sip.isdeleted(plotter)
+            and getattr(plotter, "interactor", None) is not None
+            and _three_d_actor_count(plotter) > 0
+        )
+
+    _pump_until(app, ready, timeout_seconds=30.0)
+    if previous is None:
+        return True, False, ""
+    ref = weakref.ref(previous)
+    _pump_until(app, lambda: sip.isdeleted(previous), timeout_seconds=5.0)
+    previous = None
+    _pump_until(app, lambda: ref() is None, timeout_seconds=5.0, collect_garbage=True)
+    return True, True, ""
+
+
 def _exercise_product_saliency_tabs(
     *,
     app: QApplication,
@@ -431,12 +512,8 @@ def _exercise_product_saliency_tabs(
     if not all(isinstance(view, BaseSaliencyView) for view in all_views):
         raise RuntimeError("Visualization panel did not expose the real saliency tabs.")
     safe_headless_macos = native_render_scope == HEADLESS_MACOS_NATIVE_SCOPE
-    view_specs = [
-        ("map", 0, panel.tab_map),
-        ("spectrogram", 1, panel.tab_spectro),
-    ]
-    if not safe_headless_macos:
-        view_specs.append(("topomap", 2, panel.tab_topo))
+    views = all_views[:2] if safe_headless_macos else all_views
+    names = PRODUCT_2D_VIEW_NAMES[: len(views)]
 
     # Populate the real selection controls once. ``refresh_combos`` performs
     # the resulting product update itself.
@@ -469,7 +546,6 @@ def _exercise_product_saliency_tabs(
         if safe_headless_macos
         else _probe_interactive_3d_gate()
     )
-    two_d_installed = 0
     two_d_loading_cleared = 0
     two_d_replaced_resources_released = 0
     installed_by_view = dict.fromkeys(PRODUCT_2D_VIEW_NAMES, 0)
@@ -480,118 +556,41 @@ def _exercise_product_saliency_tabs(
     operations_before_cycles = runtime.render_operations_started
     product_memory_samples = [_sample_process_memory(app=app, process=process)]
 
-    for _cycle in range(cycles):
-        for view_name, view_index, view in view_specs:
-            print(f"UI_NATIVE_PHASE=before:{view_name}:{_cycle}", flush=True)
-            previous_figure = view.fig
-            previous_canvas = view.canvas
-            _activate_saliency_tab(panel, view_index)
-            _pump_until(
-                app,
-                lambda target=view,
-                old_figure=previous_figure,
-                old_canvas=previous_canvas: (
-                    target.native_render_work_idle()
-                    and target.fig is not None
-                    and target.canvas is not None
-                    and target.fig is not old_figure
-                    and target.canvas is not old_canvas
-                    and bool(target.fig.axes)
-                    and target.fig.canvas is target.canvas
-                    and target.canvas.figure is target.fig
-                    and target.error_label.isHidden()
-                ),
-                timeout_seconds=12.0,
-            )
-            two_d_installed += 1
-            installed_by_view[view_name] += 1
-            if view.error_label.isHidden():
-                two_d_loading_cleared += 1
-            if previous_canvas is not None:
-                _pump_until(
-                    app,
-                    lambda old_canvas=previous_canvas: sip.isdeleted(old_canvas),
-                    timeout_seconds=3.0,
-                )
-            if previous_figure is not None and previous_canvas is not None:
-                if (
-                    previous_figure.canvas is not None
-                    or previous_canvas.figure is not None
-                ):
-                    raise RuntimeError(
-                        f"{view_name} retained its replaced QTAgg resources."
-                    )
-                two_d_replaced_resources_released += 1
-            print(f"UI_NATIVE_PHASE=after:{view_name}:{_cycle}", flush=True)
+    for cycle in range(cycles):
+        for index, (name, view) in enumerate(zip(names, views, strict=True)):
+            print(f"UI_NATIVE_PHASE=before:{name}:{cycle}", flush=True)
+            cleared, replaced = _replace_plot(app, panel, index, name, view)
+            installed_by_view[name] += 1
+            two_d_loading_cleared += cleared
+            two_d_replaced_resources_released += replaced
+            print(f"UI_NATIVE_PHASE=after:{name}:{cycle}", flush=True)
 
-        if not safe_headless_macos:
-            previous_plotter = panel.tab_3d.plotter_widget
-            previous_plotter_ref = (
-                weakref.ref(previous_plotter) if previous_plotter is not None else None
-            )
-            _activate_saliency_tab(panel, 3)
-            three_d_tab_updates += 1
-            if interactive_3d_probe["status"] == "PASS":
-                _pump_until(
-                    app,
-                    lambda old_plotter=previous_plotter: (
-                        panel.tab_3d.native_render_work_idle()
-                        and panel.tab_3d.plotter_widget is not None
-                        and panel.tab_3d.plotter_widget is not old_plotter
-                        and not sip.isdeleted(panel.tab_3d.plotter_widget)
-                        and getattr(panel.tab_3d.plotter_widget, "interactor", None)
-                        is not None
-                        and _three_d_actor_count(panel.tab_3d.plotter_widget) > 0
-                    ),
-                    timeout_seconds=30.0,
-                )
-                three_d_installed += 1
-                if previous_plotter is not None:
-                    _pump_until(
-                        app,
-                        lambda old_plotter=previous_plotter: sip.isdeleted(old_plotter),
-                        timeout_seconds=5.0,
-                    )
-                    previous_plotter = None
-                    _pump_until(
-                        app,
-                        lambda old_ref=previous_plotter_ref: old_ref is not None
-                        and old_ref() is None,
-                        timeout_seconds=5.0,
-                        collect_garbage=True,
-                    )
-                    three_d_replaced_interactors_closed += 1
-            else:
-                _pump_until(
-                    app,
-                    lambda: panel.tab_3d.native_render_work_idle(),
-                    timeout_seconds=3.0,
-                )
-                if panel.tab_3d.plotter_widget is not None:
-                    raise RuntimeError(
-                        "3D created an interactor after its runtime gate was blocked."
-                    )
-                three_d_block_reason = _visible_3d_message(panel.tab_3d) or str(
-                    interactive_3d_probe["reason"]
-                )
-        else:
+        if safe_headless_macos:
             three_d_block_reason = native_block_reason
+        else:
+            installed, closed, three_d_block_reason = _replace_interactor(
+                app, panel, interactive_3d_probe
+            )
+            three_d_tab_updates += 1
+            three_d_installed += installed
+            three_d_replaced_interactors_closed += closed
         product_memory_samples.append(_sample_process_memory(app=app, process=process))
 
     return {
         "product_saliency_cycles": cycles,
         "native_render_scope": native_render_scope,
-        "product_2d_view_names": [name for name, _index, _view in view_specs],
+        "product_2d_view_names": list(names),
         "product_saliency_operations_primed": operations_before_cycles,
         "product_saliency_operations_served": (
             runtime.render_operations_started - operations_before_cycles
         ),
-        "product_2d_renders_installed": two_d_installed,
+        "product_2d_renders_installed": sum(installed_by_view.values()),
         "product_2d_loading_cleared": two_d_loading_cleared,
         "product_2d_replaced_resources_released": (two_d_replaced_resources_released),
-        "product_map_renders_installed": installed_by_view["map"],
-        "product_spectrogram_renders_installed": installed_by_view["spectrogram"],
-        "product_topomap_renders_installed": installed_by_view["topomap"],
+        **{
+            f"product_{name}_renders_installed": count
+            for name, count in installed_by_view.items()
+        },
         "product_topomap_status": "BLOCKED" if safe_headless_macos else "PASS",
         "product_topomap_block_reason": (
             native_block_reason if safe_headless_macos else ""
@@ -799,6 +798,27 @@ def _probe_interactive_3d_gate() -> dict[str, object]:
     }
 
 
+@contextmanager
+def _expect_plot_release(
+    app, metrics, view: BaseSaliencyView, missing: str
+) -> Iterator[None]:
+    """Keep the wrappers until Qt deletes the canvas, then check Python release."""
+    canvas, figure = view.canvas, view.fig
+    if canvas is None or figure is None:
+        raise RuntimeError(missing)
+    canvas_ref, figure_ref = weakref.ref(canvas), weakref.ref(figure)
+    yield
+    _pump_until(app, lambda target=canvas: sip.isdeleted(target))
+    metrics["saliency_canvases_deleted"] += 1
+    del canvas, figure
+    _pump_until(
+        app,
+        lambda: canvas_ref() is None and figure_ref() is None,
+        collect_garbage=True,
+    )
+    metrics["saliency_figures_released"] += 1
+
+
 def _exercise_saliency_lifecycle(
     *,
     app: QApplication,
@@ -816,24 +836,6 @@ def _exercise_saliency_lifecycle(
         "saliency_gui_heartbeat_ticks": 0,
     }
 
-    @contextmanager
-    def expect_plot_release(view: BaseSaliencyView, missing: str) -> Iterator[None]:
-        """Keep the wrappers until Qt deletes the canvas, then check Python release."""
-        canvas, figure = view.canvas, view.fig
-        if canvas is None or figure is None:
-            raise RuntimeError(missing)
-        canvas_ref, figure_ref = weakref.ref(canvas), weakref.ref(figure)
-        yield
-        _pump_until(app, lambda target=canvas: sip.isdeleted(target))
-        metrics["saliency_canvases_deleted"] += 1
-        del canvas, figure
-        _pump_until(
-            app,
-            lambda: canvas_ref() is None and figure_ref() is None,
-            collect_garbage=True,
-        )
-        metrics["saliency_figures_released"] += 1
-
     def exercise_cycle(cycle: int, ticks: Callable[[], int]) -> None:
         view = BaseSaliencyView()
         with _held_render(view) as release_render:
@@ -841,8 +843,11 @@ def _exercise_saliency_lifecycle(
             view.show()
             _pump_events(app, 4)
 
-            with expect_plot_release(
-                view, "Saliency view did not create its initial Qt canvas."
+            with _expect_plot_release(
+                app,
+                metrics,
+                view,
+                "Saliency view did not create its initial Qt canvas.",
             ):
                 replacement = Figure(figsize=(3, 2), dpi=80)
                 replacement.add_subplot(111).plot([0, 1], [cycle, cycle + 1])
@@ -866,7 +871,9 @@ def _exercise_saliency_lifecycle(
                     raise RuntimeError("Stress render release timed out.")
                 return figure
 
-            with expect_plot_release(view, "Replacement Qt canvas was not retained."):
+            with _expect_plot_release(
+                app, metrics, view, "Replacement Qt canvas was not retained."
+            ):
                 del replacement
                 view._render_figure_async(render, error_context="native stress")
                 _pump_until(app, render_started.is_set)
@@ -952,22 +959,16 @@ def _exercise_render_cycle(
 class _UnrelatedGlobalPoolWork(QRunnable):
     """Global-pool work intentionally outside MainWindow ownership."""
 
-    def __init__(
-        self,
-        *,
-        started: threading.Event,
-        release: threading.Event,
-        finished: threading.Event,
-    ) -> None:
+    def __init__(self) -> None:
         super().__init__()
-        self._started = started
-        self._release = release
-        self._finished = finished
+        self.started = threading.Event()
+        self._release = threading.Event()
+        self.finished = threading.Event()
 
     def run(self) -> None:
-        self._started.set()
+        self.started.set()
         self._release.wait(timeout=20.0)
-        self._finished.set()
+        self.finished.set()
 
 
 def _capture_2d_resource_refs(
@@ -1033,6 +1034,62 @@ def _background_diagnostics(service: Any) -> dict[str, object]:
     }
 
 
+def _close_diagnostics(
+    window: MainWindow,
+    panel: VisualizationPanel,
+    application_service: ApplicationService,
+) -> dict[str, object]:
+    view_diagnostics = {}
+    for name in ("tab_map", "tab_spectro", "tab_topo", "tab_3d"):
+        view = getattr(panel, name, None)
+        idle = getattr(view, "native_render_work_idle", None)
+        owner = getattr(view, "_render_cleanup_owner", None)
+        if owner is None:
+            owner = getattr(view, "_worker_pool_owner", None)
+        view_diagnostics[name] = {
+            "idle": bool(idle()) if callable(idle) else None,
+            "active_workers": getattr(owner, "active_worker_count", None),
+            "shutdown_requested": getattr(
+                view,
+                "_render_shutdown_requested",
+                getattr(view, "_shutdown_requested", None),
+            ),
+        }
+    preparation = window._panel_preparation
+    return {
+        "window_visible": window.isVisible(),
+        "closing_in_progress": window._closing_in_progress,
+        "shutdown_fence_active": window._shutdown_fence_active,
+        "training_close_ready": window._training_close_ready,
+        "training_close_check_in_flight": (window._training_close_check_in_flight),
+        "close_retry_pending": window._close_retry_timer.isActive(),
+        "startup_prewarm_worker": (
+            type(window._startup_prewarm_worker).__name__
+            if window._startup_prewarm_worker is not None
+            else None
+        ),
+        "panel_prepare_workers": [preparation.index]
+        if preparation and preparation.worker is not None
+        else [],
+        "panel_prepare_active_index": preparation.index if preparation else None,
+        "owned_ui_background_idle": window.background_work_snapshot()["idle"],
+        "visualization_native_idle": (panel.native_render_work_idle()),
+        "application_background": _background_diagnostics(application_service),
+        "views": view_diagnostics,
+    }
+
+
+@dataclass
+class _Finalization:
+    """Record every attempt, including early or unsuccessful ones."""
+
+    idle: bool
+    pool_workers: int
+    unrelated_active: bool
+    finalized: bool = False
+    children_done: bool = False
+
+
 def _exercise_active_render_close(
     *,
     app: QApplication,
@@ -1051,28 +1108,22 @@ def _exercise_active_render_close(
 
     render_started = threading.Event()
     render_release = threading.Event()
-    unrelated_started = threading.Event()
-    unrelated_release = threading.Event()
-    unrelated_finished = threading.Event()
-    owned_idle_observations: list[bool] = []
-    global_pool_observations: list[int] = []
-    unrelated_active_observations: list[bool] = []
-    finalizer_results: list[bool] = []
-    child_finalizer_observations: list[bool] = []
-    original_finalize = visualization_panel.finalize_native_render_resources
+    unrelated = _UnrelatedGlobalPoolWork()
+    panel = visualization_panel
+    original_finalize = panel.finalize_native_render_resources
+    attempts: list[_Finalization] = []
 
     def finalize_with_measurements() -> bool:
-        owned_idle_observations.append(visualization_panel.native_render_work_idle())
-        global_pool_observations.append(thread_pool.activeThreadCount())
-        unrelated_active_observations.append(
-            unrelated_started.is_set() and not unrelated_finished.is_set()
-        )
-        finalized = bool(original_finalize())
-        finalizer_results.append(finalized)
-        child_finalizer_observations.append(
-            visualization_panel.native_render_resources_finalized()
-        )
-        return finalized
+        idle = panel.native_render_work_idle()
+        workers = thread_pool.activeThreadCount()
+        active = unrelated.started.is_set() and not unrelated.finished.is_set()
+        # The window retries failed checks. Keep the preconditions of an
+        # attempt even if a child raises before reporting its final state.
+        attempt = _Finalization(idle, workers, active)
+        attempts.append(attempt)
+        attempt.finalized = bool(original_finalize())
+        attempt.children_done = panel.native_render_resources_finalized()
+        return attempt.finalized
 
     try:
         runtime.block_next_render(started=render_started, release=render_release)
@@ -1090,188 +1141,133 @@ def _exercise_active_render_close(
                 "Product visualization render did not retain active close ownership."
             )
 
-        unrelated_work = _UnrelatedGlobalPoolWork(
-            started=unrelated_started,
-            release=unrelated_release,
-            finished=unrelated_finished,
-        )
-        thread_pool.start(unrelated_work)
-        _pump_until(app, unrelated_started.is_set, timeout_seconds=3.0)
+        thread_pool.start(unrelated)
+        _pump_until(app, unrelated.started.is_set, timeout_seconds=3.0)
 
-        visualization_panel.finalize_native_render_resources = (
-            finalize_with_measurements
-        )
-        window.close()
-        close_fenced = window.isVisible() and window._closing_in_progress
-        if not close_fenced:
-            raise RuntimeError("MainWindow did not fence the active product render.")
-
-        render_release.set()
-        try:
-            _pump_until(
-                app,
-                lambda: not window.isVisible(),
-                timeout_seconds=15.0,
-            )
-        except RuntimeError as exc:
-            view_diagnostics = {}
-            for name in ("tab_map", "tab_spectro", "tab_topo", "tab_3d"):
-                view = getattr(visualization_panel, name, None)
-                idle = getattr(view, "native_render_work_idle", None)
-                owner = getattr(view, "_render_cleanup_owner", None)
-                if owner is None:
-                    owner = getattr(view, "_worker_pool_owner", None)
-                view_diagnostics[name] = {
-                    "idle": bool(idle()) if callable(idle) else None,
-                    "active_workers": getattr(owner, "active_worker_count", None),
-                    "shutdown_requested": getattr(
-                        view,
-                        "_render_shutdown_requested",
-                        getattr(view, "_shutdown_requested", None),
-                    ),
-                }
-            preparation = window._panel_preparation
-            diagnostics = {
-                "window_visible": window.isVisible(),
-                "closing_in_progress": window._closing_in_progress,
-                "shutdown_fence_active": window._shutdown_fence_active,
-                "training_close_ready": window._training_close_ready,
-                "training_close_check_in_flight": (
-                    window._training_close_check_in_flight
-                ),
-                "close_retry_pending": window._close_retry_pending,
-                "startup_prewarm_worker": (
-                    type(window._startup_prewarm_worker).__name__
-                    if window._startup_prewarm_worker is not None
-                    else None
-                ),
-                "panel_prepare_workers": [preparation.index]
-                if preparation and preparation.worker is not None
-                else [],
-                "panel_prepare_active_index": preparation.index
-                if preparation
-                else None,
-                "owned_ui_background_idle": window.background_work_snapshot()["idle"],
-                "visualization_native_idle": (
-                    visualization_panel.native_render_work_idle()
-                ),
-                "application_background": _background_diagnostics(application_service),
-                "views": view_diagnostics,
-            }
-            raise RuntimeError(
-                "Timed out waiting for active-render close: "
-                f"{json.dumps(diagnostics, sort_keys=True)}"
-            ) from exc
-    finally:
-        if (
-            vars(visualization_panel).get("finalize_native_render_resources")
-            is finalize_with_measurements
+        with patch.object(
+            panel, "finalize_native_render_resources", finalize_with_measurements
         ):
-            del visualization_panel.finalize_native_render_resources
+            window.close()
+            close_fenced = window.isVisible() and window._closing_in_progress
+            if not close_fenced:
+                raise RuntimeError(
+                    "MainWindow did not fence the active product render."
+                )
+
+            render_release.set()
+            try:
+                _pump_until(
+                    app,
+                    lambda: not window.isVisible(),
+                    timeout_seconds=15.0,
+                )
+            except RuntimeError as exc:
+                diagnostics = _close_diagnostics(
+                    window, visualization_panel, application_service
+                )
+                raise RuntimeError(
+                    "Timed out waiting for active-render close: "
+                    f"{json.dumps(diagnostics, sort_keys=True)}"
+                ) from exc
+    finally:
         render_release.set()
-        unrelated_release.set()
+        unrelated._release.set()
     if (
         application_service.get_owned_operation(render.operation_id).phase
         is not OwnedWorkPhase.CANCELLED
     ):
         raise RuntimeError("Desktop did not cancel the blocked native render.")
-    _pump_until(app, unrelated_finished.is_set, timeout_seconds=3.0)
+    _pump_until(app, unrelated.finished.is_set, timeout_seconds=3.0)
+    return {
+        **_resource_release_metrics(
+            app,
+            panel,
+            two_d_resource_refs,
+            interactor_ref,
+            interactive_3d_status == "PASS",
+            attempts,
+        ),
+        "active_render_owned_before_close": True,
+        "active_render_owner": "publication_preparation",
+        "active_render_close_fenced": close_fenced,
+        "active_render_close_completed": not window.isVisible(),
+        "pool_drained_measurement": "application_owned_visualization",
+        "app_owned_render_idle_after_close": (
+            visualization_panel.native_render_work_idle()
+        ),
+        "unrelated_global_work_started": unrelated.started.is_set(),
+        "unrelated_global_work_completed": unrelated.finished.is_set(),
+    }
+
+
+def _resource_release_metrics(
+    app: QApplication,
+    panel: VisualizationPanel,
+    refs: list[tuple[weakref.ReferenceType[Figure], weakref.ReferenceType[Any]]],
+    interactor_ref: weakref.ReferenceType[Any] | None,
+    interactive: bool,
+    attempts: list[_Finalization],
+) -> dict[str, object]:
     _pump_until(
         app,
-        lambda: _captured_2d_resources_released(two_d_resource_refs),
+        lambda: _captured_2d_resources_released(refs),
         timeout_seconds=5.0,
         collect_garbage=True,
     )
-    _pump_until(
-        app,
-        lambda: _interactor_closed(interactor_ref),
-        timeout_seconds=5.0,
-    )
+    _pump_until(app, lambda: _interactor_closed(interactor_ref), timeout_seconds=5.0)
     _pump_until(
         app,
         lambda: _interactor_wrapper_released(interactor_ref),
         timeout_seconds=5.0,
         collect_garbage=True,
     )
-
-    cleanup_states = [
+    last = attempts[-1] if attempts else None
+    states = (
         view._native_plot_cleanup_state
-        for view in (
-            visualization_panel.tab_map,
-            visualization_panel.tab_spectro,
-            visualization_panel.tab_topo,
+        for view in (panel.tab_map, panel.tab_spectro, panel.tab_topo)
+    )
+    three_d = panel.tab_3d._native_interactor_cleanup_state
+    exactly_once = (
+        all(
+            state is not None and state.finalized and state.release_count == 1
+            for state in states
         )
-    ]
-    child_finalizers_exactly_once = all(
-        state is not None and state.finalized and state.release_count == 1
-        for state in cleanup_states
-    )
-    three_d_cleanup_state = visualization_panel.tab_3d._native_interactor_cleanup_state
-    child_finalizers_exactly_once = bool(
-        child_finalizers_exactly_once
-        and three_d_cleanup_state.finalized
-        and three_d_cleanup_state.finalize_count == 1
-    )
-    resources_finalized = (
-        bool(finalizer_results)
-        and finalizer_results[-1]
-        and bool(child_finalizer_observations)
-        and child_finalizer_observations[-1]
-        and visualization_panel.native_render_resources_finalized()
-        and _interactor_wrapper_released(interactor_ref)
-    )
-    pool_drained_before_close = bool(owned_idle_observations) and all(
-        owned_idle_observations
-    )
-    three_d_interactor_closed: bool | None = (
-        _interactor_closed(interactor_ref) if interactive_3d_status == "PASS" else None
-    )
-    three_d_interactor_wrapper_released: bool | None = (
-        _interactor_wrapper_released(interactor_ref)
-        if interactive_3d_status == "PASS"
-        else None
-    )
-    three_d_interactor_close_verified: bool | None = (
-        bool(
-            three_d_cleanup_state.close_attempts > 0
-            and three_d_cleanup_state.close_attempts
-            == three_d_cleanup_state.close_successes
-            and not three_d_cleanup_state.failure
-        )
-        if interactive_3d_status == "PASS"
-        else None
+        and three_d.finalized
+        and three_d.finalize_count == 1
     )
     return {
-        "active_render_owned_before_close": True,
-        "active_render_owner": "publication_preparation",
-        "active_render_close_fenced": close_fenced,
-        "active_render_close_completed": not window.isVisible(),
-        "pool_drained_before_close": pool_drained_before_close,
-        "pool_drained_measurement": "application_owned_visualization",
-        "app_owned_render_idle_after_close": (
-            visualization_panel.native_render_work_idle()
-        ),
+        "pool_drained_before_close": bool(attempts) and all(a.idle for a in attempts),
         "global_pool_active_at_finalize": max(
-            global_pool_observations,
-            default=0,
+            (a.pool_workers for a in attempts), default=0
         ),
-        "unrelated_global_work_started": unrelated_started.is_set(),
-        "unrelated_global_work_active_at_finalize": bool(unrelated_active_observations)
-        and all(unrelated_active_observations),
-        "unrelated_global_work_completed": unrelated_finished.is_set(),
-        "child_finalizers_completed": bool(child_finalizer_observations)
-        and child_finalizer_observations[-1],
-        "child_finalizers_exactly_once": child_finalizers_exactly_once,
-        "two_d_resources_released": _captured_2d_resources_released(
-            two_d_resource_refs
-        ),
-        "three_d_interactor_closed": three_d_interactor_closed,
-        "three_d_interactor_wrapper_released": (three_d_interactor_wrapper_released),
-        "three_d_interactor_close_verified": three_d_interactor_close_verified,
-        "three_d_interactor_close_attempts": (three_d_cleanup_state.close_attempts),
-        "three_d_interactor_close_successes": (three_d_cleanup_state.close_successes),
-        "three_d_finalizer_count": three_d_cleanup_state.finalize_count,
-        "resources_finalized": resources_finalized,
+        "unrelated_global_work_active_at_finalize": bool(attempts)
+        and all(a.unrelated_active for a in attempts),
+        "child_finalizers_completed": last is not None and last.children_done,
+        "resources_finalized": last is not None
+        and last.finalized
+        and last.children_done
+        and panel.native_render_resources_finalized()
+        and _interactor_wrapper_released(interactor_ref),
+        "child_finalizers_exactly_once": bool(exactly_once),
+        "two_d_resources_released": _captured_2d_resources_released(refs),
+        "three_d_interactor_closed": _interactor_closed(interactor_ref)
+        if interactive
+        else None,
+        "three_d_interactor_wrapper_released": _interactor_wrapper_released(
+            interactor_ref
+        )
+        if interactive
+        else None,
+        "three_d_interactor_close_verified": bool(
+            three_d.close_attempts > 0
+            and three_d.close_attempts == three_d.close_successes
+            and not three_d.failure
+        )
+        if interactive
+        else None,
+        "three_d_interactor_close_attempts": three_d.close_attempts,
+        "three_d_interactor_close_successes": three_d.close_successes,
+        "three_d_finalizer_count": three_d.finalize_count,
     }
 
 
@@ -1284,7 +1280,29 @@ def run_stress(
     existing_app = QApplication.instance()
     app = existing_app if isinstance(existing_app, QApplication) else QApplication([])
     try:
-        return _measure_render_lifecycle(app, fixture, cycles, warmup_cycles)
+        result = _measure_render_lifecycle(app, fixture, cycles, warmup_cycles)
+        failed_contracts = stress_contract_failures(
+            result,
+            cycles=cycles,
+            warmup_cycles=warmup_cycles,
+        )
+        if failed_contracts:
+            raise RuntimeError(
+                "Native render lifecycle contract failed "
+                f"({', '.join(failed_contracts)}): {result}"
+            )
+        memory_failures = memory_contract_failures(
+            result,
+            warmup_cycles=warmup_cycles,
+            measurement_cycles=cycles,
+        )
+        result["memory_contract_failures"] = memory_failures
+        if memory_failures:
+            raise RuntimeError(
+                "Native render memory contract failed "
+                f"({', '.join(memory_failures)}): {result}"
+            )
+        return result
     finally:
         drain_qt_runtime_after_event_loop(app)
         if existing_app is None:
@@ -1342,12 +1360,8 @@ def _measure_render_lifecycle(
         cycles=cycles + warmup_cycles,
         native_render_scope=native_render_scope,
     )
-    product_memory_samples = cast(
-        list[dict[str, int]],
-        product_saliency_metrics.pop("product_memory_samples"),
-    )
     product_memory_metrics = memory_series_metrics(
-        product_memory_samples,
+        cast(list[dict[str, int]], product_saliency_metrics["product_memory_samples"]),
         warmup_cycles=warmup_cycles,
         measurement_cycles=cycles,
     )
@@ -1377,49 +1391,23 @@ def _measure_render_lifecycle(
     drain_qt_runtime_after_event_loop(app)
 
     final_rss = process.memory_info().rss
-    result = {
+    return {
         "cycles": cycles,
         "fixture": str(fixture),
         "qt_qpa_platform": app.platformName(),
         "startup_rss_growth_bytes": max(warmed_rss - initial_rss, 0),
         "total_post_startup_rss_growth_bytes": max(final_rss - warmed_rss, 0),
-        "active_qthreadpool_workers": (
-            thread_pool.activeThreadCount() if thread_pool is not None else 0
-        ),
+        "active_qthreadpool_workers": thread_pool.activeThreadCount(),
         **saliency_metrics,
         **product_saliency_metrics,
         "product_saliency_warmup_cycles": warmup_cycles,
         "product_saliency_measurement_cycles": cycles,
-        "product_memory_samples": product_memory_samples,
         **product_memory_metrics,
         **active_3d_worker_metrics,
         **active_close_metrics,
         "core_dump_limit_supported": (_NATIVE_PROCESS_SAFETY.core_dump_limit_supported),
         "core_dumps_disabled": _NATIVE_PROCESS_SAFETY.core_dumps_disabled,
     }
-
-    failed_contracts = stress_contract_failures(
-        result,
-        cycles=cycles,
-        warmup_cycles=warmup_cycles,
-    )
-    if failed_contracts:
-        raise RuntimeError(
-            "Native render lifecycle contract failed "
-            f"({', '.join(failed_contracts)}): {result}"
-        )
-    memory_failures = memory_contract_failures(
-        result,
-        warmup_cycles=warmup_cycles,
-        measurement_cycles=cycles,
-    )
-    result["memory_contract_failures"] = memory_failures
-    if memory_failures:
-        raise RuntimeError(
-            "Native render memory contract failed "
-            f"({', '.join(memory_failures)}): {result}"
-        )
-    return result
 
 
 def main() -> int:

@@ -30,12 +30,22 @@ def project_label_carrier_plan(
     rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Return compact label-carrier rows suitable for UI and agent clients."""
-    return [_project_mapping(row) for row in rows]
+    return [_project_mapping(row, parent_key="label_carrier_plan") for row in rows]
 
 
 def project_bids_review(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Return aggregate BIDS review evidence without per-event duplication."""
     return _project_mapping(payload)
+
+
+def project_review_evidence(payload: dict[str, Any], *keys: str) -> dict[str, Any]:
+    """Bound only derived sections of a recipe, leaving replay choices intact."""
+    result = dict(payload)
+    for key in keys:
+        evidence = payload.get(key)
+        if isinstance(evidence, dict):
+            result[key] = _project_mapping(evidence, parent_key=key)
+    return result
 
 
 def project_interpretation_candidate(
@@ -68,7 +78,7 @@ def _project_mapping(
     projected: dict[str, Any] = {}
     for raw_key, value in payload.items():
         key = str(raw_key)
-        if key == "event_code_label_counts":
+        if key == "event_code_label_counts" and parent_key == "label_carrier_plan":
             continue
         if key == "value_counts" and parent_key.endswith("_stats"):
             continue
@@ -117,9 +127,7 @@ def _project_value(value: Any, *, parent_key: str) -> Any:
         )
     if isinstance(value, Mapping):
         return _project_mapping(value, parent_key=parent_key)
-    if isinstance(value, list):
-        return [_project_value(item, parent_key=parent_key) for item in value]
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_project_value(item, parent_key=parent_key) for item in value]
     return deepcopy(value)
 

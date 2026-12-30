@@ -5,29 +5,21 @@ from __future__ import annotations
 import contextlib
 import csv
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from XBrainLab.backend.load_data.event_loader import (
-    finite_timestamp_number,
-    timestamp_interval_exceeds_recording,
-    timestamp_onset_exceeds_recording,
-    timestamp_rows_from_sample_index,
-)
-from XBrainLab.backend.load_data.label_loader import timestamp_duration_value
 from XBrainLab.backend.load_data.raw_data_loader import load_raw_data
 
-from .event_values import (
-    RESOLVED,
-    class_map_from_value_decisions,
-)
+from .bids_event_rows import event_issue, review_event_table
+from .event_loader import finite_timestamp_number
 from .parsed_cache import (
     open_delimited_rows,
     parsed_json_value,
 )
-from .path_identity import lexical_path_identity
+from .path_identity import absolute_path_value
 from .placement import timestamp_placement_contract_review
 from .public_projection import PUBLIC_EVIDENCE_PREVIEW_LIMIT
 from .resource_reader import AdmittedResourceReader
@@ -43,9 +35,12 @@ class StrictBidsEventReview:
     warnings: list[str] = field(default_factory=list)
 
 
+_Binding = tuple[dict[str, Any], list[str], set[str]]
+
+
 def _bind_event_tables(
     recordings: list[str], plans: list[dict[str, Any]]
-) -> tuple[dict[str, str], dict[str, tuple[dict[str, Any], list[str], set[str]]]]:
+) -> tuple[dict[str, str], dict[str, _Binding]]:
     """Index selected runs and resolve inherited event targets once per table."""
     selected: dict[str, str] = {}
     by_name: dict[str, str] = {}
@@ -83,84 +78,17 @@ def review_strict_bids_event_runs(
         return StrictBidsEventReview(label_carrier_plan=plans)
 
     selected, bindings = _bind_event_tables(selected_eeg_files, plans)
-    layout_by_file = {
-        _path_key(str(row.get("file") or "")): row
-        for row in layout
-        if str(row.get("file") or "").strip()
-    }
-    eeg_json_by_recording = {
-        _path_key(str(recording)): [str(path) for path in paths if str(path).strip()]
-        for recording, paths in dict(bids.get("eeg_json_by_recording") or {}).items()
-        if isinstance(paths, list | tuple)
-    }
     file_mapping: dict[str, str] = {}
     pairing_issues: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
-    blocked_reasons: list[str] = []
-    warnings: list[str] = []
     runs_by_plan: dict[str, list[dict[str, Any]]] = {}
 
-    for selected_key, selected_path in selected.items():
-        layout_row = layout_by_file.get(selected_key)
-        if layout_row is None:
-            pairing_issues.append(
-                {
-                    "code": "selected_run_missing_from_bids_layout",
-                    "affected_eeg_file": selected_path,
-                    "message": (
-                        "Selected EEG file is missing from the scanned BIDS run layout."
-                    ),
-                }
-            )
-            continue
-        eeg_path = str(layout_row.get("file") or selected_path)
-        if "eeg_json_files" not in layout_row:
-            layout_row = {
-                **layout_row,
-                "eeg_json_files": eeg_json_by_recording.get(selected_key, []),
-            }
-        events_path = str(layout_row.get("events_file") or "").strip()
-        if not events_path:
-            pairing_issues.append(
-                {
-                    "code": "selected_run_missing_events_file",
-                    "affected_eeg_file": eeg_path,
-                    "message": "Selected BIDS EEG run has no paired events.tsv.",
-                }
-            )
-            continue
-        file_mapping[eeg_path] = events_path
-        carrier = _path_key(events_path)
-        if carrier not in bindings:
-            pairing_issues.append(
-                {
-                    "code": "selected_run_events_not_reviewed",
-                    "affected_eeg_file": eeg_path,
-                    "events_file": events_path,
-                    "message": (
-                        "The paired BIDS events.tsv is not in the reviewed plan."
-                    ),
-                }
-            )
-            continue
-
-        plan, selected_targets, resolved_targets = bindings[carrier]
-        if selected_targets and selected_key not in resolved_targets:
-            pairing_issues.append(
-                {
-                    "code": "events_file_targets_wrong_run",
-                    "affected_eeg_file": eeg_path,
-                    "events_file": events_path,
-                    "selected_target_file": ", ".join(selected_targets),
-                    "expected_target_file": eeg_path,
-                    "message": "BIDS events carrier targets the wrong BIDS run.",
-                }
-            )
+    for carrier, eeg_path, events_path, layout_row in _paired_runs(
+        selected, layout, bids, bindings, file_mapping, pairing_issues
+    ):
+        plan = bindings[carrier][0]
         guard = (
-            resource_reader.guard(
-                [eeg_path, events_path],
-                purpose="BIDS run review",
-            )
+            resource_reader.guard([eeg_path, events_path], purpose="BIDS run review")
             if resource_reader is not None
             else contextlib.nullcontext()
         )
@@ -176,6 +104,146 @@ def review_strict_bids_event_runs(
             plan["run_class_map"] = effective_class_map
         runs_by_plan.setdefault(carrier, []).append(run_evidence)
         runs.append(run_evidence)
+
+    for carrier, carrier_runs in runs_by_plan.items():
+        _attach_run_reviews(bindings[carrier][0], carrier_runs)
+    blocked_reasons, warnings = _review_messages(runs, pairing_issues)
+    status = "needs_review" if warnings else "safe"
+    evidence = {
+        "policy": "strict_bids_selected_run_events",
+        "status": "blocked" if blocked_reasons else status,
+        "file_mapping": file_mapping,
+        "pairing_issues": pairing_issues,
+        "mapping_conflicts": [],
+        "mapping_scope": "per_carrier_selected_run",
+        "runs": runs,
+    }
+    return StrictBidsEventReview(
+        label_carrier_plan=plans,
+        evidence=evidence,
+        blocked_reasons=blocked_reasons,
+        warnings=warnings,
+    )
+
+
+def _run_layout(
+    layout: list[dict[str, Any]], bids: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Explicit per-run sidecar lists, including empty ones, take priority."""
+    layout_by_file = {
+        _path_key(str(row.get("file") or "")): row
+        for row in layout
+        if str(row.get("file") or "").strip()
+    }
+    eeg_json_by_recording = {
+        _path_key(str(recording)): [str(path) for path in paths if str(path).strip()]
+        for recording, paths in dict(bids.get("eeg_json_by_recording") or {}).items()
+        if isinstance(paths, list | tuple)
+    }
+
+    for key, paths in eeg_json_by_recording.items():
+        row = layout_by_file.get(key)
+        if row is not None and "eeg_json_files" not in row:
+            layout_by_file[key] = {**row, "eeg_json_files": paths}
+    return layout_by_file
+
+
+def _paired_runs(
+    selected: dict[str, str],
+    layout: list[dict[str, Any]],
+    bids: dict[str, Any],
+    bindings: dict[str, _Binding],
+    file_mapping: dict[str, str],
+    pairing_issues: list[dict[str, Any]],
+) -> Iterator[tuple[str, str, str, dict[str, Any]]]:
+    """Record partial matches too. A wrong target still needs a run review."""
+    layout_by_file = _run_layout(layout, bids)
+
+    def issue(code: str, eeg: str, message: str, **details: str) -> None:
+        pairing_issues.append(
+            {"code": code, "affected_eeg_file": eeg, **details, "message": message}
+        )
+
+    for key, path in selected.items():
+        row = layout_by_file.get(key)
+        if row is None:
+            issue(
+                "selected_run_missing_from_bids_layout",
+                path,
+                "Selected EEG file is missing from the scanned BIDS run layout.",
+            )
+            continue
+        eeg = str(row.get("file") or path)
+        events = str(row.get("events_file") or "").strip()
+        if not events:
+            issue(
+                "selected_run_missing_events_file",
+                eeg,
+                "Selected BIDS EEG run has no paired events.tsv.",
+            )
+            continue
+        file_mapping[eeg] = events
+        carrier = _path_key(events)
+        if carrier not in bindings:
+            issue(
+                "selected_run_events_not_reviewed",
+                eeg,
+                "The paired BIDS events.tsv is not in the reviewed plan.",
+                events_file=events,
+            )
+            continue
+        _, targets, resolved = bindings[carrier]
+        if targets and key not in resolved:
+            issue(
+                "events_file_targets_wrong_run",
+                eeg,
+                "BIDS events carrier targets the wrong BIDS run.",
+                events_file=events,
+                selected_target_file=", ".join(targets),
+                expected_target_file=eeg,
+            )
+        yield carrier, eeg, events, row
+
+
+def _attach_run_reviews(
+    plan: dict[str, Any], carrier_runs: list[dict[str, Any]]
+) -> None:
+    """Keep per-recording evidence and surface any blocker on a shared table."""
+    reviews = {
+        run["eeg_file"]: {
+            "eeg_file": run["eeg_file"],
+            "events_file": run["events_file"],
+            "source_event_count": run["event_count"],
+            "row_evidence": [dict(row) for row in run["row_evidence"]],
+            "placement": dict(run["placement"]),
+        }
+        for run in carrier_runs
+    }
+    if len(reviews) == 1:
+        target, review = next(iter(reviews.items()))
+        plan["selected_target_file"] = target
+        plan["bids_expected_target_file"] = target
+        plan["bids_event_review"] = review
+    else:
+        plan.pop("selected_target_file", None)
+        plan.pop("bids_expected_target_file", None)
+        plan.pop("bids_event_review", None)
+        plan["selected_target_files"] = list(reviews)
+        plan["bids_event_review_by_target"] = reviews
+    blocked_run = next(
+        (run for run in carrier_runs if run["placement"]["status"] == "blocked"),
+        None,
+    )
+    plan["placement_review"] = _plan_placement_review(blocked_run or carrier_runs[0])
+
+
+def _review_messages(
+    runs: list[dict[str, Any]], pairing_issues: list[dict[str, Any]]
+) -> tuple[list[str], list[str]]:
+    blocked_reasons: list[str] = []
+    warnings: list[str] = []
+    for run_evidence in runs:
+        eeg_path = run_evidence["eeg_file"]
         if run_evidence["issues"]:
             issue_rows = _bounded_issue_rows_summary(run_evidence["issues"])
             subject = (
@@ -189,37 +257,6 @@ def review_strict_bids_event_runs(
         else:
             warnings.extend(_run_placement_warnings(run_evidence))
 
-    for carrier, carrier_runs in runs_by_plan.items():
-        plan, _, _ = bindings[carrier]
-        reviews = {
-            run["eeg_file"]: {
-                "eeg_file": run["eeg_file"],
-                "events_file": run["events_file"],
-                "source_event_count": run["event_count"],
-                "row_evidence": [dict(row) for row in run["row_evidence"]],
-                "placement": dict(run["placement"]),
-            }
-            for run in carrier_runs
-        }
-        if len(reviews) == 1:
-            target, review = next(iter(reviews.items()))
-            plan["selected_target_file"] = target
-            plan["bids_expected_target_file"] = target
-            plan["bids_event_review"] = review
-        else:
-            plan.pop("selected_target_file", None)
-            plan.pop("bids_expected_target_file", None)
-            plan.pop("bids_event_review", None)
-            plan["selected_target_files"] = list(reviews)
-            plan["bids_event_review_by_target"] = reviews
-        blocked_run = next(
-            (run for run in carrier_runs if run["placement"]["status"] == "blocked"),
-            None,
-        )
-        plan["placement_review"] = _plan_placement_review(
-            blocked_run or carrier_runs[0]
-        )
-
     for issue in pairing_issues:
         eeg_name = Path(str(issue.get("affected_eeg_file") or "")).name
         events_name = Path(str(issue.get("events_file") or "")).name
@@ -228,30 +265,7 @@ def review_strict_bids_event_runs(
             f"{issue['message']}" + (f" Affected run: {details}." if details else "")
         )
 
-    # Per-carrier value decisions are namespaced by their selected EEG run.
-    # Conflicting meanings within one run are rejected in ``_review_one_run``;
-    # the same raw code may intentionally mean something else in another run.
-    if blocked_reasons:
-        status = "blocked"
-    elif warnings:
-        status = "needs_review"
-    else:
-        status = "safe"
-    evidence = {
-        "policy": "strict_bids_selected_run_events",
-        "status": status,
-        "file_mapping": file_mapping,
-        "pairing_issues": pairing_issues,
-        "mapping_conflicts": [],
-        "mapping_scope": "per_carrier_selected_run",
-        "runs": runs,
-    }
-    return StrictBidsEventReview(
-        label_carrier_plan=plans,
-        evidence=evidence,
-        blocked_reasons=list(dict.fromkeys(blocked_reasons)),
-        warnings=list(dict.fromkeys(warnings)),
-    )
+    return list(dict.fromkeys(blocked_reasons)), list(dict.fromkeys(warnings))
 
 
 def bids_plan_for_target(plan: dict[str, Any], eeg_file: str) -> dict[str, Any]:
@@ -281,15 +295,8 @@ def _bounded_issue_rows_summary(issues: list[dict[str, Any]]) -> str:
     return summary
 
 
-def _review_one_run(
-    *,
-    eeg_path: str,
-    events_path: str,
-    plan: dict[str, Any],
-    layout_row: dict[str, Any],
-    resource_reader: AdmittedResourceReader | None = None,
-) -> tuple[dict[str, Any], dict[str, str]]:
-    evidence: dict[str, Any] = {
+def _run_evidence(eeg_path: str, events_path: str) -> dict[str, Any]:
+    return {
         "eeg_file": eeg_path,
         "events_file": events_path,
         "status": "not_checked",
@@ -324,40 +331,29 @@ def _review_one_run(
         "row_evidence": [],
         "issues": [],
     }
-    eeg_file = Path(eeg_path)
-    events_file = Path(events_path)
-    if eeg_file.is_file() and events_file.is_file():
-        rows, columns, issue = _read_events_rows(events_file)
-    else:
-        issue = _issue(
-            "selected_run_file_unavailable",
-            None,
-            "paired EEG or events.tsv file is unavailable",
-        )
-        rows, columns = [], {}
-    if issue is not None:
-        evidence["status"] = "blocked"
-        evidence["placement"]["status"] = "blocked"
-        evidence["issues"] = [issue]
-        return evidence, {}
-    evidence["event_count"] = len(rows)
+
+
+def _review_recording(
+    recording: dict[str, Any],
+    plan: dict[str, Any],
+    layout_row: dict[str, Any],
+    resource_reader: AdmittedResourceReader | None,
+    evidence: dict[str, Any],
+) -> tuple[bool, list[dict[str, Any]]]:
     compatibility_issues: list[dict[str, Any]] = []
-    recording = _recording_metadata(eeg_file, resource_reader=resource_reader)
     recording_issue = recording["issue"]
     recording_duration: Decimal | None = recording["recording_duration"]
     if recording_issue is None and recording_duration is not None:
         evidence.update(
-            {
-                "sampling_frequency_hz": recording["sampling_frequency_hz"],
-                "sample_count": recording["sample_count"],
-                "recording_duration_seconds": float(recording_duration),
-            }
+            sampling_frequency_hz=recording["sampling_frequency_hz"],
+            sample_count=recording["sample_count"],
+            recording_duration_seconds=float(recording_duration),
         )
     else:
         compatibility_issues.append(
             recording_issue
             if isinstance(recording_issue, dict)
-            else _issue(
+            else event_issue(
                 "recording_metadata_unavailable",
                 None,
                 "recording duration metadata is unavailable",
@@ -372,7 +368,7 @@ def _review_one_run(
         contract_review = timestamp_placement_contract_review(plan)
         if contract_review.get("status") == "blocked":
             compatibility_issues.append(
-                _issue(
+                event_issue(
                     contract_review["decision_code"],
                     None,
                     contract_review["summary"],
@@ -382,14 +378,44 @@ def _review_one_run(
         layout_row,
         resource_reader=resource_reader,
     )
-    evidence["recording_timeline"] = {
-        "recording_type": timeline["recording_type"],
-        "epoch_length_seconds": timeline["epoch_length_seconds"],
-        "source_files": timeline["source_files"],
-    }
-    if timestamp_placement and timeline["issue"] is not None:
-        compatibility_issues.append(timeline["issue"])
-    effective_classes = _review_event_table(
+    timeline_issue = timeline.pop("issue")
+    evidence["recording_timeline"] = timeline
+    if timestamp_placement and timeline_issue is not None:
+        compatibility_issues.append(timeline_issue)
+    return timestamp_placement, compatibility_issues
+
+
+def _review_one_run(
+    *,
+    eeg_path: str,
+    events_path: str,
+    plan: dict[str, Any],
+    layout_row: dict[str, Any],
+    resource_reader: AdmittedResourceReader | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    evidence = _run_evidence(eeg_path, events_path)
+    eeg_file = Path(eeg_path)
+    events_file = Path(events_path)
+    if eeg_file.is_file() and events_file.is_file():
+        rows, columns, issue = _read_events_rows(events_file)
+    else:
+        issue = event_issue(
+            "selected_run_file_unavailable",
+            None,
+            "paired EEG or events.tsv file is unavailable",
+        )
+        rows, columns = [], {}
+    if issue is not None:
+        evidence["status"] = "blocked"
+        evidence["placement"]["status"] = "blocked"
+        evidence["issues"] = [issue]
+        return evidence, {}
+    evidence["event_count"] = len(rows)
+    recording = _recording_metadata(eeg_file, resource_reader=resource_reader)
+    timestamp_placement, compatibility_issues = _review_recording(
+        recording, plan, layout_row, resource_reader, evidence
+    )
+    effective_classes = review_event_table(
         rows,
         columns,
         plan=plan,
@@ -399,377 +425,6 @@ def _review_one_run(
         compatibility_issues=compatibility_issues,
     )
     return evidence, effective_classes
-
-
-def _review_event_table(
-    rows: list[dict[str, str]],
-    columns: dict[str, str],
-    *,
-    plan: dict[str, Any],
-    recording: dict[str, Any],
-    timestamp_placement: bool,
-    compatibility_issues: list[dict[str, Any]],
-    evidence: dict[str, Any],
-) -> dict[str, str]:
-    """Accumulate schema, placement and class evidence in source-row order."""
-    schema = evidence["bids_schema"]
-    schema_issues = schema["issues"]
-    label_field = str(plan.get("selected_label_field") or "trial_type").lower()
-    code_field = "value" if "value" in columns else label_field
-    for field_name in ("onset", "duration"):
-        if field_name not in columns:
-            schema_issues.append(
-                _issue(
-                    f"missing_{field_name}_column",
-                    None,
-                    f"{field_name} column is missing",
-                )
-            )
-    if label_field not in columns:
-        compatibility_issues.insert(
-            0,
-            _issue(
-                "selected_label_column_missing",
-                None,
-                f"selected label column {label_field} is missing",
-            ),
-        )
-
-    row_evidence = evidence["row_evidence"]
-    usable_count = 0
-    usable_labels: dict[str, None] = {}
-    code_labels: dict[str, set[str]] = {}
-    event_code_placement = (
-        str(plan.get("placement_method") or "").strip().lower() == "event_code"
-    )
-    placement = evidence["placement"]
-    excluded_rows = placement["excluded_rows"]
-    unknown_duration_rows = placement["unknown_duration_rows"]
-    raw_decisions = plan.get("value_decisions")
-    value_decisions = raw_decisions if isinstance(raw_decisions, dict) else {}
-    unresolved_values: set[str] = set()
-    row_issues: list[dict[str, Any]] = []
-    for index, raw_row in enumerate(rows, start=2):
-        source_row = {name: raw_row.get(column, "") for name, column in columns.items()}
-        raw_onset = source_row.get("onset", "").strip()
-        raw_duration = source_row.get("duration", "").strip()
-        row_schema_issues, duration_unknown = _review_bids_timing(
-            index, source_row, evidence
-        )
-        schema_issues.extend(row_schema_issues)
-        selected_label = _selected_label(source_row.get(label_field, ""))
-        event_code = source_row.get(code_field, "").strip()
-        value_decision = value_decisions.get(selected_label)
-        decision = value_decision if isinstance(value_decision, dict) else {}
-        resolved = decision.get("decision") == RESOLVED
-        if selected_label and not resolved:
-            unresolved_values.add(selected_label)
-        placement_status, placement_code, placement_message, timing = _row_placement(
-            source_row,
-            selected_label=selected_label,
-            decision=decision if resolved else None,
-            schema_invalid=bool(row_schema_issues),
-            recording=recording,
-            plan=plan,
-            timestamp_placement=timestamp_placement,
-        )
-        duration_unknown = timing.get("duration_unknown", duration_unknown)
-        row_review = {
-            "row": index,
-            "raw_onset": raw_onset,
-            "raw_duration": raw_duration,
-            "selected_label": selected_label,
-            "event_code": event_code,
-            "bids_schema_status": ("invalid" if row_schema_issues else "valid"),
-            "schema_issue_codes": [issue["code"] for issue in row_schema_issues],
-            "placement_status": placement_status,
-            "placement_code": placement_code,
-            "duration_provenance": ("unknown_n/a" if duration_unknown else "known"),
-            **(
-                {
-                    "placement_onset_seconds": timing.get("onset"),
-                    "placement_duration_seconds": timing.get("duration"),
-                }
-                if timestamp_placement
-                else {}
-            ),
-            "value_decision": dict(decision),
-        }
-        row_evidence.append(row_review)
-        if placement_status == "usable":
-            usable_count += 1
-            if event_code_placement and event_code:
-                code_labels.setdefault(event_code, set()).add(selected_label)
-            elif not event_code_placement:
-                usable_labels[selected_label] = None
-            if duration_unknown:
-                unknown_duration_rows.append(
-                    {
-                        "row": index,
-                        "raw_duration": raw_duration,
-                        "placement_duration_seconds": 0.0,
-                    }
-                )
-        elif placement_status == "excluded":
-            excluded_rows.append(
-                {
-                    "row": index,
-                    "code": placement_code,
-                    "message": placement_message,
-                    "raw_onset": raw_onset,
-                    "raw_duration": raw_duration,
-                    "selected_label": selected_label,
-                }
-            )
-        elif placement_status == "blocked" and placement_code:
-            row_issues.append(_issue(placement_code, index, placement_message))
-
-    schema["status"] = "invalid" if schema_issues else "valid"
-    if unresolved_values:
-        compatibility_issues.append(
-            _issue(
-                "unresolved_event_value_decisions",
-                None,
-                "selected event values have no complete semantic decision: "
-                + ", ".join(sorted(unresolved_values)),
-            )
-        )
-    compatibility_issues.extend(row_issues)
-    if not schema_issues and recording["issue"] is None and not usable_count:
-        compatibility_issues.append(
-            _issue(
-                "no_usable_selected_label_events",
-                None,
-                "no usable selected-label BIDS events remain after XBrainLab "
-                "placement review",
-            )
-        )
-
-    event_code_class_map = _resolve_code_labels(code_labels, compatibility_issues)
-    usable_labels.update(dict.fromkeys(event_code_class_map.values()))
-    all_issues = [*schema_issues, *compatibility_issues]
-    if all_issues:
-        status = placement_status = "blocked"
-    else:
-        placement_status = "ready_with_exclusions" if excluded_rows else "ready"
-        status = "needs_review" if excluded_rows or unknown_duration_rows else "safe"
-    placement.update(
-        status=placement_status,
-        usable_event_count=usable_count,
-        excluded_event_count=len(excluded_rows),
-        unknown_duration_count=len(unknown_duration_rows),
-    )
-    evidence.update(
-        status=status,
-        event_code_class_map=event_code_class_map,
-        issues=all_issues,
-    )
-    classes = class_map_from_value_decisions(value_decisions)
-    return {label: classes[label] for label in usable_labels if label in classes}
-
-
-def _resolve_code_labels(
-    code_labels: dict[str, set[str]],
-    compatibility_issues: list[dict[str, Any]],
-) -> dict[str, str]:
-    """Admit only unambiguous codes within this run, in stable code order."""
-    event_code_class_map = {}
-    for code, labels in sorted(code_labels.items()):
-        if len(labels) > 1:
-            compatibility_issues.append(
-                _issue(
-                    "event_code_has_multiple_classes",
-                    None,
-                    f"event code {code} maps to multiple classes in one run",
-                )
-            )
-        else:
-            event_code_class_map[code] = next(iter(labels))
-    return event_code_class_map
-
-
-def _review_bids_timing(
-    index: int,
-    source_row: dict[str, str],
-    evidence: dict[str, Any],
-) -> tuple[list[dict[str, Any]], bool]:
-    """Check required BIDS fields independently of the selected placement clock."""
-    issues: list[dict[str, Any]] = []
-    special = evidence["bids_schema"]["legal_special_values"]
-    duration_unknown = False
-    for name in ("onset", "duration"):
-        if name not in source_row:
-            continue  # Missing columns are reported once at the table level.
-        value, kind = _bids_numeric_value(source_row[name])
-        if kind == "malformed":
-            issues.append(
-                _issue(
-                    f"malformed_{name}",
-                    index,
-                    f"{name} is neither finite numeric nor canonical n/a",
-                )
-            )
-        elif kind == "unknown":
-            special[f"unknown_{name}_count"] += 1
-            if name == "duration":
-                duration_unknown = True
-        elif value is not None and value < 0:
-            if name == "duration":
-                issues.append(
-                    _issue("negative_duration", index, "known duration is negative")
-                )
-            else:
-                special["negative_onset_count"] += 1
-        elif name == "duration" and value == 0:
-            evidence["zero_duration_event_count"] += 1
-    return issues, duration_unknown
-
-
-def _row_placement(
-    source_row: dict[str, str],
-    *,
-    selected_label: str,
-    decision: dict[str, Any] | None,
-    schema_invalid: bool,
-    recording: dict[str, Any],
-    plan: dict[str, Any],
-    timestamp_placement: bool,
-) -> tuple[str, str, str, dict[str, Any]]:
-    """Decide one row against the selected fields and the stored recording."""
-    if schema_invalid:
-        return "blocked", "", "", {}
-    if not selected_label:
-        return (
-            "excluded",
-            "selected_label_missing",
-            "selected label is empty or BIDS n/a",
-            {},
-        )
-    if decision is None:
-        return (
-            "blocked",
-            "value_decision_unresolved",
-            "selected label has no complete semantic decision",
-            {},
-        )
-    if decision.get("keep_event") is not True:
-        return (
-            "excluded",
-            "value_decision_drop",
-            "selected label was explicitly excluded",
-            {},
-        )
-    duration = recording["recording_duration"]
-    if duration is None:
-        return "blocked", "", "", {}
-    if not timestamp_placement:
-        return "usable", "", "", {}
-    try:
-        timing = _selected_timestamp_timing(
-            source_row,
-            plan=plan,
-            recording=recording,
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        return "blocked", "selected_timing_invalid", str(exc), {}
-    onset, interval = timing["onset"], timing["duration"]
-    if onset is None or interval is None:
-        return (
-            "blocked",
-            "onset_unknown",
-            "onset is unknown and cannot be placed on stored EEG",
-            timing,
-        )
-    if onset < 0:
-        return (
-            "blocked",
-            "onset_before_stored_recording",
-            "onset precedes the stored EEG time range",
-            timing,
-        )
-    if interval < 0:
-        return (
-            "blocked",
-            "selected_duration_negative",
-            "selected placement duration is negative",
-            timing,
-        )
-    if onset >= duration:
-        return (
-            "blocked",
-            "onset_at_or_after_recording_end",
-            "onset is at or after the stored EEG end",
-            timing,
-        )
-    bounds = {
-        "sfreq": recording["sampling_frequency_hz"],
-        "n_times": recording["sample_count"],
-    }
-    if timestamp_onset_exceeds_recording(onset, **bounds):
-        return (
-            "blocked",
-            "onset_after_last_stored_sample",
-            "onset is after the last stored EEG sample",
-            timing,
-        )
-    if timestamp_interval_exceeds_recording(onset, interval, **bounds):
-        return (
-            "blocked",
-            "interval_exceeds_recording_end",
-            "onset plus duration exceeds the stored EEG end",
-            timing,
-        )
-    return "usable", "", "", timing
-
-
-def _selected_timestamp_timing(
-    source_row: dict[str, Any],
-    *,
-    plan: dict[str, Any],
-    recording: dict[str, Any],
-) -> dict[str, Any]:
-    """Use the loader's selected fields and sample coordinate conversion."""
-    anchor = str(plan.get("selected_anchor") or "onset").strip().lower()
-    duration_field = (
-        str(plan.get("selected_duration_field") or "duration").strip().lower()
-    )
-    onset, onset_kind = _bids_numeric_value(str(source_row[anchor]).strip())
-    duration = timestamp_duration_value(
-        source_row, onset_field=anchor, duration_field=duration_field
-    )
-    parsed_duration, duration_kind = _bids_numeric_value(str(duration).strip())
-    if onset_kind == "malformed" or duration_kind == "malformed":
-        raise ValueError(
-            "Selected onset or duration is not finite numeric or BIDS n/a."
-        )
-    if onset is None:
-        return {
-            "onset": None,
-            "duration": None,
-            "duration_unknown": duration_kind == "unknown",
-        }
-    timing = {
-        "onset": float(onset),
-        "duration": float(parsed_duration) if parsed_duration is not None else 0.0,
-    }
-    if str(plan.get("time_model") or "").strip().lower() == "sample_index":
-        if onset < 0:
-            raise ValueError("Selected BIDS sample coordinates must be non-negative.")
-        origin = str(plan.get("sample_index_origin") or "")
-        first_sample = recording.get("first_sample")
-        if first_sample is None and origin == "absolute":
-            raise ValueError(
-                "Absolute sample placement requires the stored first sample."
-            )
-        timing = timestamp_rows_from_sample_index(
-            [timing],
-            sfreq=recording["sampling_frequency_hz"],
-            # The first sample algebraically cancels for recording-relative indexes.
-            first_samp=first_sample if first_sample is not None else 0,
-            sample_index_base=str(plan.get("sample_index_base") or ""),
-            sample_index_origin=origin,
-        )[0]
-    return {**timing, "duration_unknown": duration_kind == "unknown"}
 
 
 def prepare_bids_timestamp_rows_for_placement(
@@ -788,6 +443,35 @@ def prepare_bids_timestamp_rows_for_placement(
             "Reviewed BIDS event rows changed after preview; rescan before applying."
         )
 
+    filtered, excluded_reasons, unknown_duration_rows = _approved_rows(
+        labels, row_evidence
+    )
+    placement = review.get("placement")
+    if not isinstance(placement, dict) or len(filtered) != int(
+        placement.get("usable_event_count", -1)
+    ):
+        raise ValueError(
+            "Reviewed BIDS usable event count changed after preview; rescan before "
+            "applying."
+        )
+    if not filtered:
+        raise ValueError("No reviewed BIDS event rows are usable for placement.")
+    summary = {
+        "eeg_file": str(review.get("eeg_file") or ""),
+        "events_file": str(review.get("events_file") or ""),
+        "source_event_count": int(review.get("source_event_count", len(labels))),
+        "usable_event_count": len(filtered),
+        "excluded_event_count": sum(excluded_reasons.values()),
+        "excluded_reasons": dict(sorted(excluded_reasons.items())),
+        "unknown_duration_count": len(unknown_duration_rows),
+        "unknown_duration_rows": unknown_duration_rows,
+    }
+    return filtered, summary
+
+
+def _approved_rows(
+    labels: list[Any], row_evidence: list[Any]
+) -> tuple[list[dict[str, Any]], dict[str, int], list[int]]:
     filtered: list[dict[str, Any]] = []
     excluded_reasons: dict[str, int] = {}
     unknown_duration_rows: list[int] = []
@@ -825,55 +509,31 @@ def prepare_bids_timestamp_rows_for_placement(
         row["duration"] = duration
         filtered.append(row)
 
-    placement = review.get("placement")
-    if not isinstance(placement, dict) or len(filtered) != int(
-        placement.get("usable_event_count", -1)
-    ):
-        raise ValueError(
-            "Reviewed BIDS usable event count changed after preview; rescan before "
-            "applying."
-        )
-    if not filtered:
-        raise ValueError("No reviewed BIDS event rows are usable for placement.")
-    summary = {
-        "eeg_file": str(review.get("eeg_file") or ""),
-        "events_file": str(review.get("events_file") or ""),
-        "source_event_count": int(review.get("source_event_count", len(labels))),
-        "usable_event_count": len(filtered),
-        "excluded_event_count": sum(excluded_reasons.values()),
-        "excluded_reasons": dict(sorted(excluded_reasons.items())),
-        "unknown_duration_count": len(unknown_duration_rows),
-        "unknown_duration_rows": unknown_duration_rows,
-    }
-    return filtered, summary
+    return filtered, excluded_reasons, unknown_duration_rows
 
 
 def _plan_placement_review(run_evidence: dict[str, Any]) -> dict[str, Any]:
     placement = run_evidence["placement"]
     usable = int(placement["usable_event_count"])
     excluded = int(placement["excluded_event_count"])
-    if placement["status"] == "blocked":
-        return {
-            "method": "bids_timestamp",
-            "status": "blocked",
-            "summary": (
-                "No selected-label BIDS event rows are approved for XBrainLab "
-                "placement."
-                if usable == 0
-                else "BIDS event rows contain blocking field or mapping issues."
-            ),
-            "usable_rows": usable,
-            "excluded_rows": excluded,
-        }
-    return {
-        "method": "bids_timestamp",
-        "status": "ready",
-        "summary": (
+    blocked = placement["status"] == "blocked"
+    if blocked:
+        summary = (
+            "No selected-label BIDS event rows are approved for XBrainLab placement."
+            if usable == 0
+            else "BIDS event rows contain blocking field or mapping issues."
+        )
+    elif excluded:
+        summary = (
             f"{usable} selected-label event rows are placeable; "
             f"{excluded} rows will be excluded."
-            if excluded
-            else f"{usable} selected-label event rows are placeable."
-        ),
+        )
+    else:
+        summary = f"{usable} selected-label event rows are placeable."
+    return {
+        "method": "bids_timestamp",
+        "status": "blocked" if blocked else "ready",
+        "summary": summary,
         "usable_rows": usable,
         "excluded_rows": excluded,
     }
@@ -919,7 +579,7 @@ def _recording_metadata(
                 "sample_count": None,
                 "sampling_frequency_hz": None,
                 "recording_duration": None,
-                "issue": _issue(
+                "issue": event_issue(
                     "recording_metadata_unavailable",
                     None,
                     "recording bounds were not established by resource preflight",
@@ -945,7 +605,7 @@ def _recording_metadata(
             "sample_count": None,
             "sampling_frequency_hz": None,
             "recording_duration": None,
-            "issue": _issue(
+            "issue": event_issue(
                 "recording_metadata_unavailable",
                 None,
                 f"recording duration metadata is unavailable: {exc}",
@@ -968,6 +628,39 @@ def _recording_metadata(
                     close()
 
 
+def _read_timeline_sidecar(
+    path: Path, resource_reader: AdmittedResourceReader | None
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    try:
+        guard = (
+            resource_reader.guard([path], purpose="BIDS EEG timing metadata")
+            if resource_reader is not None
+            else contextlib.nullcontext()
+        )
+        with guard:
+            payload, _ = parsed_json_value(
+                path,
+                parser_id="bids-eeg-timeline-metadata",
+                schema_version=1,
+            )
+    except Exception as exc:
+        # Keep admission failures on the existing controlled error path.
+        if resource_reader is not None and not isinstance(exc, (OSError, ValueError)):
+            raise
+        return {}, event_issue(
+            "bids_recording_timeline_metadata_unavailable",
+            None,
+            f"BIDS EEG timing metadata could not be read: {exc}",
+        )
+    if not isinstance(payload, dict):
+        return {}, event_issue(
+            "bids_recording_timeline_metadata_invalid",
+            None,
+            "BIDS EEG timing metadata must contain a JSON object.",
+        )
+    return payload, None
+
+
 def _bids_recording_timeline_metadata(
     layout_row: dict[str, Any],
     *,
@@ -980,7 +673,7 @@ def _bids_recording_timeline_metadata(
     onset coordinates cannot safely be placed against one concatenated Raw
     duration, so timestamp placement is rejected before data is loaded.
     """
-    raw_paths = layout_row.get("eeg_json_files")
+    raw_paths = layout_row.get("eeg_json_files", [])
     sidecar_paths = (
         [str(path).strip() for path in raw_paths if str(path).strip()]
         if isinstance(raw_paths, list | tuple)
@@ -998,48 +691,9 @@ def _bids_recording_timeline_metadata(
         }
 
     for raw_path in sidecar_paths:
-        path = Path(raw_path)
-        try:
-            guard = (
-                resource_reader.guard([path], purpose="BIDS EEG timing metadata")
-                if resource_reader is not None
-                else contextlib.nullcontext()
-            )
-            with guard:
-                payload, _content_key = parsed_json_value(
-                    path,
-                    parser_id="bids-eeg-timeline-metadata",
-                    schema_version=1,
-                )
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return result(
-                _issue(
-                    "bids_recording_timeline_metadata_unavailable",
-                    None,
-                    f"BIDS EEG timing metadata could not be read: {exc}",
-                )
-            )
-        except Exception as exc:
-            # Resource admission failures retain their normal controlled error
-            # path.  Parsing failures become a review blocker with source
-            # context rather than permitting timestamp placement by default.
-            if resource_reader is not None:
-                raise
-            return result(
-                _issue(
-                    "bids_recording_timeline_metadata_unavailable",
-                    None,
-                    f"BIDS EEG timing metadata could not be read: {exc}",
-                )
-            )
-        if not isinstance(payload, dict):
-            return result(
-                _issue(
-                    "bids_recording_timeline_metadata_invalid",
-                    None,
-                    "BIDS EEG timing metadata must contain a JSON object.",
-                )
-            )
+        payload, issue = _read_timeline_sidecar(Path(raw_path), resource_reader)
+        if issue is not None:
+            return result(issue)
         raw_type = payload.get("RecordingType")
         if raw_type is not None and str(raw_type).strip():
             recording_type = str(raw_type).strip().casefold()
@@ -1055,7 +709,7 @@ def _bids_recording_timeline_metadata(
 
     if recording_type != "continuous":
         return result(
-            _issue(
+            event_issue(
                 "unsupported_bids_recording_type_for_timestamp_placement",
                 None,
                 "BIDS RecordingType "
@@ -1067,7 +721,7 @@ def _bids_recording_timeline_metadata(
 
 
 def _invalid_bids_epoch_length_issue() -> dict[str, Any]:
-    return _issue(
+    return event_issue(
         "bids_recording_timeline_metadata_invalid",
         None,
         "BIDS EpochLength must be a finite positive number.",
@@ -1095,7 +749,7 @@ def _read_events_rows(
         return (
             [],
             {},
-            _issue(
+            event_issue(
                 "events_file_unreadable", None, f"events.tsv could not be read: {exc}"
             ),
         )
@@ -1103,7 +757,7 @@ def _read_events_rows(
         return (
             [],
             {},
-            _issue("events_header_missing", None, "events.tsv has no header"),
+            event_issue("events_header_missing", None, "events.tsv has no header"),
         )
     columns = {}
     for name in fieldnames:
@@ -1114,7 +768,7 @@ def _read_events_rows(
             return (
                 [],
                 {},
-                _issue(
+                event_issue(
                     "ambiguous_event_column",
                     None,
                     f"events.tsv contains multiple columns named {normalized!r}.",
@@ -1124,32 +778,10 @@ def _read_events_rows(
     return rows, columns, None
 
 
-def _bids_numeric_value(value: Any) -> tuple[Decimal | None, str]:
-    text = str(value).strip()
-    if text == "n/a":
-        return None, "unknown"
-    try:
-        result = Decimal(text)
-    except (InvalidOperation, ValueError):
-        return None, "malformed"
-    if not result.is_finite():
-        return None, "malformed"
-    return result, "known"
-
-
-def _selected_label(value: Any) -> str:
-    text = str(value).strip()
-    return "" if not text or text == "n/a" else text
-
-
-def _issue(code: str, row: int | None, message: str) -> dict[str, Any]:
-    return {"code": code, "row": row, "message": message}
-
-
 def _path_key(path: str) -> str:
     if not path:
         return ""
     # Scan and admission already anchor BIDS paths below the canonical dataset
     # root. Keep equivalent lexical spellings comparable without another
     # filesystem walk for every selected/layout/plan lookup.
-    return lexical_path_identity(path)
+    return absolute_path_value(path)

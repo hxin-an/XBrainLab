@@ -81,7 +81,8 @@ def test_publication_delivery_retries_same_revision_after_qt_render_failure(qtbo
     assert attempts == [publication.revision, publication.revision]
 
 
-def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
+@pytest.mark.parametrize("consumer", [True, False])
+def test_background_publication_requires_qt_consumer(qtbot, consumer):
     bridge, publisher, publication = publication_delivery(
         require_slot_acknowledgement=True
     )
@@ -92,7 +93,8 @@ def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
         publisher.acknowledge(candidate.revision)
         return True
 
-    bridge.connect_to(render)
+    if consumer:
+        bridge.connect_to(render)
     results: list[bool] = []
     worker = Thread(target=lambda: results.append(publisher.publish(publication)))
 
@@ -101,85 +103,39 @@ def test_background_publication_is_acknowledged_only_after_qt_render(qtbot):
 
     assert worker.is_alive() is False
     assert results == [False]
-    qtbot.waitUntil(lambda: attempts == [publication.revision], timeout=1_000)
-    assert publisher.publish(publication) is True
-    assert attempts == [publication.revision]
-
-
-def test_background_publication_without_render_consumer_stays_unacknowledged(qtbot):
-    bridge, publisher, publication = publication_delivery(
-        require_slot_acknowledgement=True
-    )
-    results: list[bool] = []
-    worker = Thread(target=lambda: results.append(publisher.publish(publication)))
-
-    worker.start()
-    worker.join(timeout=1.0)
-
-    assert worker.is_alive() is False
-    assert results == [False]
-    qtbot.wait(20)
-    assert publisher.has_delivered_revision(publication.revision) is False
-    assert publisher.publish(publication) is False
+    if consumer:
+        qtbot.waitUntil(lambda: attempts == [publication.revision], timeout=1_000)
+    else:
+        qtbot.wait(20)
+    assert publisher.has_delivered_revision(publication.revision) is consumer
+    assert publisher.publish(publication) is consumer
+    assert attempts == ([publication.revision] if consumer else [])
     bridge.cleanup()
 
 
-def test_acknowledgement_bridge_rejects_missing_or_false_slot_result() -> None:
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (False, ObserverDeliveryStatus.FAILED),
+        (True, ObserverDeliveryStatus.DELIVERED),
+        (ObserverDeliveryStatus.DEFERRED, ObserverDeliveryStatus.DEFERRED),
+    ],
+)
+def test_bridge_requires_explicit_acknowledgement(response, expected):
     observable = Observable()
-    bridge = QtObserverBridge(
-        observable,
-        "view_publication_changed",
-        require_slot_acknowledgement=True,
-    )
-
+    event = "view_publication_changed"
+    bridge = QtObserverBridge(observable, event, require_slot_acknowledgement=True)
+    publication = object()
     assert (
-        observable.notify_delivery("view_publication_changed", object())
-        is ObserverDeliveryStatus.FAILED
+        observable.notify_delivery(event, publication) is ObserverDeliveryStatus.FAILED
     )
-
-    bridge.connect_to(lambda _publication: False)
-
-    assert (
-        observable.notify_delivery("view_publication_changed", object())
-        is ObserverDeliveryStatus.FAILED
-    )
-
-
-def test_acknowledgement_bridge_accepts_only_explicit_true_slot_result() -> None:
-    observable = Observable()
-    bridge = QtObserverBridge(
-        observable,
-        "view_publication_changed",
-        require_slot_acknowledgement=True,
-    )
-    bridge.connect_to(lambda _publication: True)
-
-    assert (
-        observable.notify_delivery("view_publication_changed", object())
-        is ObserverDeliveryStatus.DELIVERED
-    )
-
-
-def test_acknowledgement_bridge_preserves_explicit_deferred_delivery() -> None:
-    observable = Observable()
-    bridge = QtObserverBridge(
-        observable,
-        "view_publication_changed",
-        require_slot_acknowledgement=True,
-    )
-    later_observer = MagicMock(return_value=None)
-    bridge.connect_to(
-        lambda _publication: ObserverDeliveryStatus.DEFERRED,
-    )
-    observable.subscribe("view_publication_changed", later_observer)
-
-    delivery = observable.notify_delivery(
-        "view_publication_changed",
-        object(),
-    )
-
-    assert delivery is ObserverDeliveryStatus.DEFERRED
-    later_observer.assert_called_once()
+    bridge.connect_to(lambda _publication: response)
+    received = []
+    if expected is ObserverDeliveryStatus.DEFERRED:
+        observable.subscribe(event, received.append)
+    assert observable.notify_delivery(event, publication) is expected
+    if expected is ObserverDeliveryStatus.DEFERRED:
+        assert received == [publication]
 
 
 def test_ordinary_bridge_does_not_acknowledge_view_publication() -> None:

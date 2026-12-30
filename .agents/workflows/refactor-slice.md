@@ -7,19 +7,19 @@ cost across the whole scope before implementation, counting shared work once. Se
 verification from the challenge to simplify the remaining implementation, including unchanged
 paths. Keep acceptance until the whole scope is ready.
 
-1. Describe the outcome, consumers, data invariants and credible failures. Use the
-   [architecture criteria](../skills/architecture-reviewer/SKILL.md#cleanup-decisions) to compare
-   deletion, consolidation and replacement before relying on historical retention decisions.
-2. Trace the supported entries to their outputs, then independently trace implementations back to
-   consumers. Include dynamic registrations, short helpers, tests, tooling and untouched files.
-   A caller demonstrates reachability. Justify each layer by a responsibility the simpler design
-   cannot meet, or remove it. Check language and library alternatives.
-3. Run a passing observable baseline. Implement in reversible commits, including any replacement
-   tests. Follow root complexity review. Rerun the same entry and check [test sensitivity](test-audit.md).
-4. Recompute the phase's candidates, including additions and renames. Compare both directions.
-   For each retained difference identify a distinguishing input, failure or consumer. Check
-   [cleanup completeness](../skills/code-reviewer/SKILL.md#cleanup-completeness) separately from
-   regressions. A file-level purpose cannot justify every function.
+1. Fix the observable contract and [compare options](../skills/architecture-reviewer/SKILL.md#cleanup-decisions).
+   For a replacement, specify what should disappear and how to detect its recurrence elsewhere.
+2. Trace entries to consumers and implementations back to callers, including dynamic wiring,
+   helpers, tests, tooling and unchanged files. Check language and library alternatives.
+3. Establish a passing baseline. Try the strongest challenger in isolation. Use reversible
+   commits and root complexity review. Compare the same inputs on separate state, including
+   failures, cancellation, ordering and rollback where relevant. Never duplicate live writes.
+   Resolve mismatches against the contract. Check [test sensitivity](test-audit.md).
+4. For contested replacements, try the same change on both versions. Count independent edits,
+   affected files and total additions/deletions across owners and tests. Remove trial changes.
+   Inspect remaining and renamed paths for [cleanup completeness](../skills/code-reviewer/SKILL.md#cleanup-completeness).
+   Keep the baseline if benefits disappear when counting new dependencies. Report rejected
+   alternatives separately from achieved outcomes.
 5. For project-wide cleanup and other work requiring independent review, have a non-author
    challenge the simplest alternative and scope before reading the author's conclusions.
    Inspect the actual diff and evidence. Resolve gaps and recheck similar sites, including

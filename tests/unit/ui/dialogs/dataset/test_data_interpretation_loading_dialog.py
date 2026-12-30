@@ -55,13 +55,15 @@ def test_import_first_frame_reveal_does_not_reopen_or_outlive_closed_dialog(
     qtbot, dialog_class
 ):
     dialog = dialog_class()
-    qtbot.addWidget(dialog)
-    QTimer.singleShot(0, dialog.reject)
-    dialog.show()
-    qtbot.waitUntil(lambda: not dialog.isVisible())
-    qtbot.wait(0)
-    assert not dialog.isVisible()
-    dialog.deleteLater()
+    # This test owns deletion. Registering with qtbot would close it again.
+    try:
+        QTimer.singleShot(0, dialog.reject)
+        dialog.show()
+        qtbot.waitUntil(lambda: not dialog.isVisible())
+        qtbot.wait(0)
+        assert not dialog.isVisible()
+    finally:
+        dialog.deleteLater()
     qtbot.waitUntil(lambda: sip.isdeleted(dialog))
 
 

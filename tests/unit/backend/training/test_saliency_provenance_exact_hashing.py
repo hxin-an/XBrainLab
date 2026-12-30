@@ -103,49 +103,22 @@ def test_epoch_fingerprint_changes_outside_old_sentinel_indices(
     assert fingerprint_saliency_epoch_data(epoch_data) != original
 
 
-def test_noncontiguous_numpy_array_matches_same_logical_content() -> None:
-    source = np.arange(1200, dtype=np.float64).reshape(30, 40)
-    noncontiguous = source.T
-    contiguous = np.array(noncontiguous, order="C", copy=True)
-    assert not noncontiguous.flags.c_contiguous
-
-    expected = fingerprint_saliency_model_state({"weight": contiguous})
-
-    assert fingerprint_saliency_model_state({"weight": noncontiguous}) == expected
-    noncontiguous[1, 1] += 1.0
-    assert fingerprint_saliency_model_state({"weight": noncontiguous}) != expected
-
-
-def test_noncontiguous_cpu_tensor_matches_same_logical_content() -> None:
-    source = _torch_arange(1200, dtype_name="float64").reshape(30, 40)
-    noncontiguous = source.transpose(0, 1)
-    contiguous = noncontiguous.contiguous()
-    assert not noncontiguous.is_contiguous()
-
-    expected = fingerprint_saliency_model_state({"weight": contiguous})
-
-    assert fingerprint_saliency_model_state({"weight": noncontiguous}) == expected
-    noncontiguous[1, 1] += 1.0
-    assert fingerprint_saliency_model_state({"weight": noncontiguous}) != expected
-
-
-def test_noncontiguous_cuda_tensor_matches_cpu_logical_content() -> None:
-    cpu_source = _torch_arange(1200, dtype_name="float32").reshape(30, 40)
-    cpu_noncontiguous = cpu_source.transpose(0, 1)
-    fake_cuda_noncontiguous = FakeCudaTensor(cpu_noncontiguous)
-    assert not fake_cuda_noncontiguous.is_contiguous()
-
-    expected = fingerprint_saliency_model_state({"weight": cpu_noncontiguous})
-
-    assert (
-        fingerprint_saliency_model_state({"weight": fake_cuda_noncontiguous})
-        == expected
-    )
-    fake_cuda_noncontiguous[1, 1] += 1.0
-    assert (
-        fingerprint_saliency_model_state({"weight": fake_cuda_noncontiguous})
-        != expected
-    )
+@pytest.mark.parametrize("backend", ["numpy", "cpu", "cuda"])
+def test_noncontiguous_weight_matches_logical_content_and_tracks_mutation(backend):
+    if backend == "numpy":
+        weight = np.arange(1200, dtype=np.float64).reshape(30, 40).T
+        reference = np.array(weight, order="C", copy=True)
+        assert not weight.flags.c_contiguous
+    else:
+        dtype = "float32" if backend == "cuda" else "float64"
+        view = _torch_arange(1200, dtype_name=dtype).reshape(30, 40).transpose(0, 1)
+        weight = FakeCudaTensor(view) if backend == "cuda" else view
+        reference = view if backend == "cuda" else view.contiguous()
+        assert not weight.is_contiguous()
+    expected = fingerprint_saliency_model_state({"weight": reference})
+    assert fingerprint_saliency_model_state({"weight": weight}) == expected
+    weight[1, 1] += 1.0
+    assert fingerprint_saliency_model_state({"weight": weight}) != expected
 
 
 def test_cuda_hashing_transfers_only_bounded_chunks(monkeypatch) -> None:

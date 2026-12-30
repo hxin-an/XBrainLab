@@ -160,16 +160,17 @@ def test_source_symlink_is_rejected_before_mutation(source, tmp_path):
         manual.prepare(alias, manual.git(source, "rev-parse", "HEAD"))
 
 
-def test_live_python_process_blocks_prepare_and_cleanup(source):
+@pytest.mark.parametrize("in_run", [False, True])
+def test_live_python_process_blocks_prepare_and_cleanup(source, in_run):
     sha = manual.git(source, "rev-parse", "HEAD")
-    manual.create_run(source, sha)
+    run = manual.create_run(source, sha)
     process = subprocess.Popen(  # noqa: S603 - owned waiting fixture process.
         [
             sys.executable,
             "-c",
             "import sys; print('ready', flush=True); sys.stdin.read()",
         ],
-        cwd=source,
+        cwd=run / "work" if in_run else source,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -237,6 +238,7 @@ def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
             str(cache / "models"), model_catalog.PRIMARY_LOCAL_MODEL_ID
         )
         assert snapshot is not None
+        snapshot = model_catalog.cache_io_path(snapshot)
         snapshot.mkdir(parents=True)
         (snapshot / "config.json").write_text("{}")
         (snapshot / "tokenizer_config.json").write_text("{}")
@@ -253,6 +255,11 @@ def test_launch_requires_the_local_model_but_not_optional_rag_embedding(
         "scripts/validation/active_checkout.py",
         "XBrainLab/__init__.py",
         "XBrainLab/platform_paths.py",
+        "XBrainLab/backend/__init__.py",
+        "XBrainLab/backend/utils/__init__.py",
+        "XBrainLab/backend/utils/check.py",
+        "XBrainLab/backend/utils/filesystem_identity.py",
+        "XBrainLab/backend/utils/posix_directory_events.py",
         "XBrainLab/llm/__init__.py",
         "XBrainLab/llm/core/__init__.py",
         "XBrainLab/llm/core/config.py",
@@ -270,8 +277,14 @@ from PyQt6.QtCore import QSettings
 assert os.environ["HF_HUB_OFFLINE"] == os.environ["TRANSFORMERS_OFFLINE"] == "1"
 assert QSettings.defaultFormat() == QSettings.Format.IniFormat
 settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "probe", "probe")
-assert Path(settings.fileName()).is_relative_to(Path.cwd().parent / "qt-settings")
-Path("launched").write_text(str(Path(__file__).resolve()), encoding="utf-8")
+from XBrainLab.llm.core.model_catalog import cache_io_path
+settings_root = cache_io_path(Path.cwd().parent / "qt-settings")
+settings_path = cache_io_path(settings.fileName())
+assert settings_path.is_relative_to(settings_root)
+settings.setValue("isolated", True)
+settings.sync()
+assert settings.status() == QSettings.Status.NoError and settings_path.is_file()
+(Path.cwd() / "launched").write_text(str(Path(__file__).resolve()), encoding="utf-8")
 """)
     manual.git(source, "add", ".")
     manual.git(source, "commit", "-qm", "manual launch probe")
@@ -309,7 +322,9 @@ except RuntimeError:
         timeout=60,
         check=False,
     )
-    marker = source / "build" / "manual-runs" / sha / "work" / "launched"
+    marker = model_catalog.cache_io_path(
+        source / "build" / "manual-runs" / sha / "work" / "launched"
+    )
     if expected_error is not None:
         assert result.returncode != 0
         assert (

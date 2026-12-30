@@ -76,7 +76,13 @@ class TrainingConfigurationSnapshot:
 class TrainingStateReadPort(Protocol):
     """Training truth required by one application state snapshot."""
 
+    def is_training(self) -> bool: ...
+
+    def progress_text(self) -> str: ...
+
     def training_plan_holders(self) -> tuple[Any, ...]: ...
+
+    def current_training_plan_index(self) -> int | None: ...
 
     def configuration_snapshot(self) -> TrainingConfigurationSnapshot: ...
 
@@ -90,17 +96,13 @@ class TrainingStateReadPort(Protocol):
 
 
 class TrainingProjectionReadPort(Protocol):
-    """Runtime reads used to project training history and readiness."""
+    """Training data used by analysis, rendering and script projection."""
 
     def resource_context(self) -> TrainingRuntimeContext: ...
 
     def is_training(self) -> bool: ...
 
     def training_plan_holders(self) -> tuple[Any, ...]: ...
-
-    def current_training_plan_index(self) -> int | None: ...
-
-    def progress_text(self) -> str: ...
 
 
 class TrainingCommandRuntimePort(Protocol):
@@ -244,10 +246,10 @@ class StudyTrainingRuntime:
         )
 
     def has_trainer(self) -> bool:
-        return bool(self._manager.has_trainer())
+        return self._manager.has_trainer()
 
     def is_training(self) -> bool:
-        return bool(self._manager.is_training())
+        return self._manager.is_training()
 
     def training_plan_holders(self) -> tuple[Any, ...]:
         return tuple(self._manager.get_training_plan_holders_snapshot())
@@ -271,13 +273,8 @@ class StudyTrainingRuntime:
         expected_run: TrainingRunIdentity | None = None,
     ) -> bool | None:
         """Stop the active trainer, returning False when no trainer exists."""
-        if expected_run is not None:
-            return self._manager.stop_training_if_present(
-                wait_timeout=wait_timeout,
-                expected_run=expected_run,
-            )
-        return bool(
-            self._manager.stop_training_if_present(wait_timeout=wait_timeout),
+        return self._manager.stop_training_if_present(
+            wait_timeout=wait_timeout, expected_run=expected_run
         )
 
     def wait_for_training_completion(
@@ -288,12 +285,10 @@ class StudyTrainingRuntime:
         timeout: float | None = None,
     ) -> bool:
         """Wait for one admitted run without retaining mutable trainer access."""
-        return bool(
-            self._manager.wait_for_training_completion(
-                timeout=timeout,
-                expected_trainer_identity=expected_trainer_identity,
-                expected_run=expected_run,
-            )
+        return self._manager.wait_for_training_completion(
+            timeout=timeout,
+            expected_trainer_identity=expected_trainer_identity,
+            expected_run=expected_run,
         )
 
     def terminal_outcome(self) -> TrainingTerminalOutcome:
@@ -312,8 +307,7 @@ class StudyTrainingRuntime:
 
     def begin_raw_replacement(self) -> TrainingPipelineMutationBoundary:
         """Require an empty, stable training runtime before raw data changes."""
-        boundary = self._manager.capture_pipeline_mutation_boundary()
-        self._ensure_pipeline_mutation_safe(boundary)
+        boundary = self.begin_downstream_replacement()
         if boundary.read_boundary.trainer_identity is not None:
             raise PreconditionError(
                 "Raw EEG data cannot be replaced while training history exists. "
@@ -370,75 +364,60 @@ class StudyTrainingRuntime:
     def _ensure_pipeline_mutation_safe(
         boundary: TrainingPipelineMutationBoundary,
     ) -> None:
+        def blocked(code: str, message: str) -> PreconditionError:
+            return PreconditionError(
+                message, diagnostics={"code": code, "state_preserved": True}
+            )
+
         if not boundary.read_boundary.stable:
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_state_unstable",
                 "Training state is still changing. Wait for training to stop before "
                 "changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_state_unstable",
-                    "state_preserved": True,
-                },
             )
         if boundary.training_work_active:
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_operation_active",
                 "A training lifecycle operation is still in progress. Wait for it "
                 "to finish before changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_operation_active",
-                    "state_preserved": True,
-                },
             )
-        if boundary.terminal_outcome.state in {
+        outcome = boundary.terminal_outcome
+        identity = boundary.read_boundary.trainer_identity
+        if outcome.state in {
             TrainingOutcomeState.RUNNING,
             TrainingOutcomeState.STOP_REQUESTED,
         }:
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_active",
                 "Training is running or still stopping. Wait for it to finish before "
                 "changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_active",
-                    "state_preserved": True,
-                },
             )
-        if (
-            boundary.read_boundary.trainer_identity is not None
-            and boundary.terminal_outcome.state is TrainingOutcomeState.UNKNOWN
-        ):
-            raise PreconditionError(
+        if identity is not None and outcome.state is TrainingOutcomeState.UNKNOWN:
+            raise blocked(
+                "training_pipeline_outcome_unverified",
                 "Training state could not be verified. The data pipeline was not "
                 "changed.",
-                diagnostics={
-                    "code": "training_pipeline_outcome_unverified",
-                    "state_preserved": True,
-                },
             )
-        if boundary.saliency_work_active or boundary.saliency_status.phase in {
-            PostTrainingSaliencyPhase.PENDING,
-            PostTrainingSaliencyPhase.RUNNING,
-        }:
-            raise PreconditionError(
+        if boundary.saliency_work_active or boundary.saliency_status.phase.active:
+            raise blocked(
+                "training_pipeline_saliency_active",
                 "Saliency is still running or cleaning up. Wait for it to "
                 "finish before changing the data pipeline.",
-                diagnostics={
-                    "code": "training_pipeline_saliency_active",
-                    "state_preserved": True,
-                },
             )
-        outcome_run = boundary.terminal_outcome.run
-        trainer_identity = boundary.read_boundary.trainer_identity
         if (
-            outcome_run is not None
-            and trainer_identity is not None
-            and outcome_run.trainer_id != trainer_identity
+            outcome.run is not None
+            and identity is not None
+            and outcome.run.trainer_id != identity
         ):
-            raise PreconditionError(
+            raise blocked(
+                "training_pipeline_identity_mismatch",
                 "Training history identity could not be verified. The data pipeline "
                 "was not changed.",
-                diagnostics={
-                    "code": "training_pipeline_identity_mismatch",
-                    "state_preserved": True,
-                },
             )
+
+    def has_active_saliency_work(self) -> bool:
+        """Cancellation is visible before the native worker releases its resources."""
+        return self._manager.has_active_saliency_work()
 
     def saliency_status(self) -> PostTrainingSaliencyStatus:
         return self._manager.get_post_training_saliency_status()
@@ -460,15 +439,13 @@ class StudyTrainingRuntime:
         return self._manager.defer_post_training_saliency_terminal_notifications(stage)
 
     def wait_for_saliency_job(self, *, timeout: float | None = None) -> bool:
-        return bool(self._manager.wait_for_saliency_job(timeout=timeout))
+        return self._manager.wait_for_saliency_job(timeout=timeout)
 
     def cancel_saliency_job(self, *, expected_generation: int | None = None) -> None:
         self._manager.cancel_saliency_job(expected_generation=expected_generation)
 
     def wait_for_saliency_delivery(self, *, timeout: float | None = None) -> bool:
-        return bool(
-            self._manager.wait_for_saliency_terminal_delivery(timeout=timeout),
-        )
+        return self._manager.wait_for_saliency_terminal_delivery(timeout=timeout)
 
     def retry_saliency_delivery(self) -> None:
         self._manager.retry_post_training_saliency_terminal_delivery()

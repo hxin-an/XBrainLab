@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from tests.eeg_annotations import annotation_rows
+from tests.unit.backend.load_data.interpretation_fixtures import timestamp_row
 from XBrainLab.backend.dataset.recording import Raw
 from XBrainLab.backend.event_semantics import mark_gdf_rejected_trials
 from XBrainLab.backend.load_data.event_loader import EventLoader
@@ -53,51 +54,12 @@ def test_timestamp_semantics_preserve_time_origin_duration_channels_and_roles() 
     wrapped = Raw("semantic.fif", raw_mne)
     loader = EventLoader(wrapped)
     loader.label_list = [
-        {
-            "onset": 0.5,
-            "duration": 0.2,
-            "label": "left",
-            "role": "stimulus",
-            "use_as_class": True,
-            "ch_names": ["Cz"],
-        },
-        {
-            "onset": 0.5,
-            "duration": 0.2,
-            "label": "left",
-            "role": "stimulus",
-            "use_as_class": True,
-            "ch_names": ["Cz"],
-        },
-        {
-            "onset": 1.0,
-            "duration": 0.25,
-            "label": "ocular",
-            "role": "artifact",
-            "use_as_class": False,
-            "ch_names": ["Cz"],
-        },
-        {
-            "onset": 2.0,
-            "duration": 0.1,
-            "label": "run-break",
-            "role": "boundary",
-            "use_as_class": False,
-        },
-        {
-            "onset": 2.5,
-            "duration": 0.0,
-            "label": "amplifier-ready",
-            "role": "system",
-            "use_as_class": False,
-        },
-        {
-            "onset": 3.0,
-            "duration": 0.0,
-            "label": "button-1",
-            "role": "response",
-            "use_as_class": False,
-        },
+        timestamp_row(0.5, 0.2, "left", "stimulus", use_as_class=True, ch_names=["Cz"]),
+        timestamp_row(0.5, 0.2, "left", "stimulus", use_as_class=True, ch_names=["Cz"]),
+        timestamp_row(1.0, 0.25, "ocular", "artifact", ch_names=["Cz"]),
+        timestamp_row(2.0, 0.1, "run-break", "boundary"),
+        timestamp_row(2.5, 0.0, "amplifier-ready", "system"),
+        timestamp_row(3.0, 0.0, "button-1", "response"),
     ]
 
     events, event_id = loader.create_event({"left": "Left hand"})
@@ -167,13 +129,7 @@ def test_timestamp_sample_conversion_is_batched_without_changing_semantics(
             "duration": 0.0,
             "label": "right",
         },
-        {
-            "onset": 0.3,
-            "duration": 0.1,
-            "label": "ocular",
-            "role": "artifact",
-            "use_as_class": False,
-        },
+        timestamp_row(0.3, 0.1, "ocular", "artifact"),
     ]
     original_time_as_index = raw_mne.time_as_index
     converted_onsets: list[tuple[float, ...]] = []
@@ -212,22 +168,8 @@ def test_distinct_reviewed_rows_normalized_to_same_annotation_are_not_deleted() 
     wrapped = Raw("distinct-system-rows.fif", raw_mne)
     loader = EventLoader(wrapped)
     loader.label_list = [
-        {
-            "onset": 1.0,
-            "duration": 0.0,
-            "label": "system-code-11",
-            "description": "sync",
-            "role": "system",
-            "use_as_class": False,
-        },
-        {
-            "onset": 1.0,
-            "duration": 0.0,
-            "label": "system-code-12",
-            "description": "sync",
-            "role": "system",
-            "use_as_class": False,
-        },
+        timestamp_row(1.0, 0.0, "system-code-11", "system", description="sync"),
+        timestamp_row(1.0, 0.0, "system-code-12", "system", description="sync"),
     ]
 
     try:
@@ -244,38 +186,10 @@ def test_distinct_reviewed_rows_normalized_to_same_annotation_are_not_deleted() 
     assert raw_mne.annotations.description.tolist().count("system/sync") == 2
 
 
-def test_apply_merges_annotations_added_after_create_event() -> None:
-    raw_mne = _raw(first_samp=200)
-    raw_mne.set_annotations(
-        mne.Annotations([0.25], [0.1], ["acquisition"], ch_names=[("Cz",)])
-    )
-    wrapped = Raw("concurrent.fif", raw_mne)
-    loader = EventLoader(wrapped)
-    loader.label_list = [
-        {"onset": 1.0, "duration": 0.2, "label": "left"},
-    ]
-    events, event_id = loader.create_event({"left": "Left"})
-
-    raw_mne.set_annotations(
-        mne.Annotations(
-            [0.25, 1.5],
-            [0.1, 0.0],
-            ["acquisition", "system/late-mutation"],
-            ch_names=[("Cz",), ()],
-        )
-    )
-    loader.apply()
-
-    assert events is not None
-    assert events.tolist() == [[300, 0, 1]]
-    assert event_id == {"Left": 1}
-    descriptions = raw_mne.annotations.description.tolist()
-    assert descriptions == ["acquisition", "Left", "system/late-mutation"]
-
-
-def test_timestamp_preparation_reuses_its_detached_acquisition_snapshot(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("late_edit", [False, True])
+def test_preparation_uses_one_snapshot_but_apply_respects_later_edits(
+    monkeypatch, late_edit
+):
     raw_mne = _raw(first_samp=200)
     raw_mne.set_annotations(
         mne.Annotations([0.25], [0.1], ["acquisition"], ch_names=[("Cz",)])
@@ -297,14 +211,22 @@ def test_timestamp_preparation_reuses_its_detached_acquisition_snapshot(
     events, event_id = loader.create_event({"left": "Left"})
     assert annotation_rows(raw_mne.annotations) == acquisition
     assert acquisition_copies == 1
+    expected = [acquisition[0], (3.0, 0.2, "Left", ())]
+    if late_edit:
+        raw_mne.set_annotations(
+            mne.Annotations(
+                [0.25, 1.5],
+                [0.1, 0.0],
+                ["acquisition", "system/late-mutation"],
+                ch_names=[("Cz",), ()],
+            )
+        )
+        expected.append((3.5, 0.0, "system/late-mutation", ()))
     loader.apply()
     assert events is not None
     assert events.tolist() == [[300, 0, 1]]
     assert event_id == {"Left": 1}
-    assert annotation_rows(raw_mne.annotations) == [
-        acquisition[0],
-        (3.0, 0.2, "Left", ()),
-    ]
+    assert annotation_rows(raw_mne.annotations) == expected
 
 
 @pytest.mark.parametrize("meas_date", [False, True])

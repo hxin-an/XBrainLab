@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import shutil
@@ -14,9 +13,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeGuard
-
-from PIL import Image
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__" and not __package__:
@@ -26,10 +23,8 @@ from scripts.validation.capture_artifacts import (
     capture_parser,
     capture_staging_directory,
     collect_source_identity,
-    dpi_scale,
     dpi_scale_label,
     matches_dpi_scales,
-    qt_physical_dimension,
     replace_capture_directory,
     screenshot_manifest,
     write_capture_manifest,
@@ -47,7 +42,10 @@ from scripts.validation.chatpanel_capture_contract import (
     FULL_WINDOW_CHECKS,
     FULL_WINDOW_DOCK_SCREENSHOTS,
     capture_passed,
-    image_content_evidence,
+    content_matches_pixels,
+    matches_pixel_size,
+    matches_scale,
+    positive_dimensions,
     render_content_passed,
 )
 
@@ -93,28 +91,8 @@ def _sequence(value: object) -> Sequence[object]:
     return ()
 
 
-def _positive_dimensions(
-    value: object, *, width: int | None = None
-) -> TypeGuard[list[int]]:
-    return bool(
-        isinstance(value, list)
-        and len(value) == 2
-        and (width is None or value[0] == width)
-        and all(type(item) is int and 0 < item <= 2**31 - 1 for item in value)
-    )
-
-
 def _is_sha256(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
-
-
-def _matches_scale(
-    value: str | float | None, expected: float, tolerance: float
-) -> bool:
-    try:
-        return math.isclose(dpi_scale(value), expected, rel_tol=0, abs_tol=tolerance)
-    except ValueError:
-        return False
 
 
 def _index_screens(values: object, key: str) -> dict[str, Mapping[str, Any]]:
@@ -181,9 +159,9 @@ def _surface_failures(
     if not record:
         return [f"{kind} evidence is missing: {filename}"]
     failures = []
-    if not _positive_dimensions(record.get("pixel_size")):
+    if not positive_dimensions(record.get("pixel_size")):
         failures.append(f"{kind} pixel size is missing: {filename}")
-    if filename != FIRST_PAINT_SCREEN_FILES[1] and not _positive_dimensions(
+    if filename != FIRST_PAINT_SCREEN_FILES[1] and not positive_dimensions(
         record.get("logical_size"), width=320 if narrow else None
     ):
         field = "viewport" if narrow else "size"
@@ -202,20 +180,14 @@ def _validate_dpi_content_record(
         return [f"{width}px DPI content evidence is missing: {filename}"]
     failures: list[str] = []
     logical_size = record.get("logical_size")
-    if not _positive_dimensions(logical_size, width=width):
+    if not positive_dimensions(logical_size, width=width):
         failures.append(f"{filename}: logical width is not {width}px")
         return failures
-    expected_pixel_size = [
-        qt_physical_dimension(int(value), observed_dpr) for value in logical_size
-    ]
-    if (
-        not _positive_dimensions(record.get("pixel_size"))
-        or record["pixel_size"] != expected_pixel_size
-    ):
+    if not matches_pixel_size(record, observed_dpr):
         failures.append(
             f"{filename}: physical capture size does not reflect observed DPR"
         )
-    if not _matches_scale(record.get("capture_device_pixel_ratio"), observed_dpr, 0.02):
+    if not matches_scale(record.get("capture_device_pixel_ratio"), observed_dpr, 0.02):
         failures.append(f"{filename}: capture DPR does not match observed Qt DPR")
     if record.get("capture_method") != "widget_grab":
         failures.append(f"{filename}: capture did not use widget.grab()")
@@ -268,11 +240,11 @@ def _scale_record(
     failures: list[str] = []
     if not capture_passed(payload):
         failures.append("focused ChatPanel capture failed")
-    if not _matches_scale(configured, scale, 0.01):
+    if not matches_scale(configured, scale, 0.01):
         failures.append(f"configured QT scale factor does not match {scale:g}")
     dpr = (
         float(observed)
-        if observed is not None and _matches_scale(observed, scale, 0.02)
+        if observed is not None and matches_scale(observed, scale, 0.02)
         else None
     )
     if dpr is None:
@@ -483,8 +455,8 @@ def _validate_records(payload: Mapping[str, Any], output_dir: Path) -> tuple[boo
             not capture_passed(record)
             or type(record.get("subprocess_returncode")) is not int
             or record.get("subprocess_returncode") != 0
-            or not _matches_scale(record.get("configured_qt_scale_factor"), scale, 0.01)
-            or not _matches_scale(
+            or not matches_scale(record.get("configured_qt_scale_factor"), scale, 0.01)
+            or not matches_scale(
                 record.get("observed_screen_device_pixel_ratio"), scale, 0.02
             )
         ):
@@ -521,28 +493,13 @@ def _validate_records(payload: Mapping[str, Any], output_dir: Path) -> tuple[boo
                     return False, failures[0]
                 if name in _DPI_WIDTHS:
                     checks[filename] = partial(
-                        _dpi_pixels_match, entry["render_content"]
+                        content_matches_pixels, entry["render_content"]
                     )
     if failures := validate_cross_scale_records(records):
         return False, failures[0]
     return validate_screenshots(
         output_dir, screenshots, filenames, "ChatPanel DPI gate", check_pixels=checks
     )
-
-
-def _dpi_pixels_match(content: dict[str, Any], image: Image.Image) -> bool:
-    """Recompute the validated region reports on the same PNG bytes as the hash."""
-    if image.mode != "RGB":
-        return False
-    regions = {}
-    for name, region in content["regions"].items():
-        # The report stores clipped edges. The capture measures x, y, width, height.
-        box = region["box"]
-        if not isinstance(box, list) or not all(type(n) is int for n in box):
-            return False
-        left, top, right, bottom = box
-        regions[name] = (left, top, right - left, bottom - top)
-    return image_content_evidence(image, required_regions=regions) == content
 
 
 def validate_dpi_manifest(

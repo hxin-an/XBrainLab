@@ -198,6 +198,35 @@ class TestMessageBubble:
         assert document is not None
         assert document.textWidth() == 384  # 420 - margins - guard
 
+    @pytest.mark.parametrize("decision", ["cancel", "open", "unsupported"])
+    def test_link_click_preserves_original_message(self, qtbot, decision):
+        url = "custom://action" if decision == "unsupported" else "https://example.com/"
+        bubble = MessageBubble(f"Check [EEG]({url})", is_user=False)
+        qtbot.addWidget(bubble)
+        bubble.show()
+        bubble.adjust_width(420)
+        view = bubble.content_view.text_views[0]
+        cursor = view.document().find("EEG")
+        cursor.setPosition(cursor.selectionStart() + 1)
+        pos = view.cursorRect(cursor).center()
+        assert view.anchorAt(pos) == url
+
+        with (
+            patch(
+                "XBrainLab.ui.chat.message_bubble.ask_confirmation",
+                return_value=decision == "open",
+            ) as confirm,
+            patch("XBrainLab.ui.chat.message_bubble.QDesktopServices.openUrl") as send,
+        ):
+            for _ in range(2):
+                qtbot.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+                assert view.toPlainText().strip() == "Check EEG"
+                assert view.anchorAt(pos) == url
+                assert view.source().isEmpty()
+
+        assert confirm.call_count == (0 if decision == "unsupported" else 2)
+        assert send.call_count == (2 if decision == "open" else 0)
+
     @pytest.mark.parametrize(
         ("confirmed", "opened", "path"),
         [(True, True, ""), (True, False, "/private"), (False, True, "/private")],

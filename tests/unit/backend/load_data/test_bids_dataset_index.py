@@ -9,6 +9,7 @@ from typing import Any, cast
 import pytest
 
 from tests.unit.backend.application.discovery_commands import run_discovery
+from tests.unit.backend.load_data.interpretation_fixtures import admitted_reader
 from XBrainLab.backend.application.commands import ScanSourceCommand
 from XBrainLab.backend.application.data_interpretation_service import (
     DataInterpretationCommandService,
@@ -520,9 +521,8 @@ def test_bounded_index_reports_incomplete_traversal_and_blocks_scan(
     )
     scan = scan_source_path(
         scan_id="scan-bounded-index",
-        source_path=str(tmp_path),
-        source_hint="bids",
         preflight_scope=scope,
+        resource_reader=admitted_reader(scope.paths),
         materialize_metadata=False,
     )
 

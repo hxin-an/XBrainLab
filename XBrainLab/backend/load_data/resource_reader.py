@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import math
-import os
-import stat
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,15 +13,16 @@ from typing import TYPE_CHECKING, Any
 from XBrainLab.backend.application.errors import PreconditionError
 
 from .file_observation import (
+    FileChangedDuringReadError,
     FileObservation,
+    NonRegularFileError,
     content_probe_sha256,
-    file_stat_key,
-    observation_key,
+    open_stable_file,
 )
 from .path_identity import (
     CanonicalPathIdentityScope,
-    lexical_path_identity,
-    resolved_path_identity,
+    absolute_path_value,
+    resolved_path_value,
 )
 
 if TYPE_CHECKING:
@@ -45,18 +45,13 @@ class AdmittedResourceReader:
     admitted_files: dict[str, FileObservation]
     dependent_files: dict[str, tuple[str, ...]] = field(default_factory=dict)
     recording_bounds: dict[str, AdmittedRecordingBounds] = field(default_factory=dict)
-    canonical_path_aliases: dict[str, str] = field(default_factory=dict)
     path_identity_scope: CanonicalPathIdentityScope = field(
         default_factory=lambda: CanonicalPathIdentityScope.from_admitted_paths(()),
     )
 
     def canonical_key(self, path: str | Path) -> str:
         """Return an admitted canonical path without redundant filesystem walks."""
-        resource_path = Path(path)
-        lexical_key = lexical_path_identity(resource_path)
-        return self.canonical_path_aliases.get(
-            lexical_key
-        ) or self.path_identity_scope.identity(resource_path)
+        return self.path_identity_scope.value(path)
 
     def admits(self, path: str | Path) -> bool:
         """Return whether this exact resolved file belongs to the admitted scope."""
@@ -72,27 +67,18 @@ class AdmittedResourceReader:
         path_identity_scope: CanonicalPathIdentityScope | None = None,
     ) -> AdmittedResourceReader:
         requested_paths = [Path(path) for path in paths]
-        canonical_paths = [
-            (
-                path_identity_scope.identity(path)
-                if path_identity_scope is not None
-                and path_identity_scope.contains(path)
-                else resolved_path_identity(path)
-            )
-            for path in requested_paths
-        ]
+        # Identity keys may be case-folded. Only the admitted spelling is a
+        # usable filename on case-sensitive NTFS directories.
         retained_scope = (
             path_identity_scope
-            or CanonicalPathIdentityScope.from_admitted_paths(canonical_paths)
+            or CanonicalPathIdentityScope.from_admitted_paths(
+                resolved_path_value(path) for path in requested_paths
+            )
         )
-        expected = set(canonical_paths)
-        files = preflight.to_diagnostics().get("files")
-        rows = (
-            [row for row in files if isinstance(row, dict)]
-            if isinstance(files, list)
-            else []
+        expected = {retained_scope.value(path) for path in requested_paths}
+        admitted_bytes, preflight_dependencies, bounds = _preflight_inputs(
+            preflight.to_diagnostics().get("files"), expected, retained_scope
         )
-        admitted_bytes = _preflight_file_bytes(rows, expected, retained_scope)
         missing = sorted(expected - admitted_bytes.keys())
         if missing:
             raise _resource_error(
@@ -118,46 +104,57 @@ class AdmittedResourceReader:
                     purpose="resource admission",
                 )
             admitted[key] = identity
-        preflight_dependencies = _preflight_dependencies(rows, expected, retained_scope)
-        explicit_dependencies = _explicit_dependencies(
-            dependent_files,
-            admitted=expected,
+        reader = cls(
+            admitted_files=admitted,
+            dependent_files={
+                owner: tuple(dict.fromkeys(paths))
+                for owner, paths in preflight_dependencies.items()
+            },
+            recording_bounds=bounds,
             path_identity_scope=retained_scope,
         )
-        return cls(
-            admitted_files=admitted,
-            dependent_files=_merge_dependencies(
-                preflight_dependencies,
-                explicit_dependencies,
-            ),
-            recording_bounds=_preflight_recording_bounds(
-                rows, expected, retained_scope
-            ),
-            canonical_path_aliases=_canonical_aliases(
-                requested_paths,
-                canonical_paths,
-            ),
-            path_identity_scope=retained_scope,
+        return (
+            reader.with_dependent_files(dependent_files) if dependent_files else reader
         )
 
     def with_dependent_files(
         self,
         dependent_files: Mapping[str, Iterable[str | Path]],
     ) -> AdmittedResourceReader:
-        """Bind freshly resolved parser dependencies to this admitted scope."""
-        explicit_dependencies = _explicit_dependencies(
-            dependent_files,
-            admitted=set(self.admitted_files),
-            path_identity_scope=self.path_identity_scope,
-        )
+        """Validate explicit bindings before merging with preflight dependencies."""
+        explicit: dict[str, tuple[str, ...]] = {}
+        for raw_owner, paths in dependent_files.items():
+            owner = self.canonical_key(raw_owner)
+            dependencies = tuple(dict.fromkeys(map(self.canonical_key, paths)))
+            missing = [
+                path
+                for path in (owner, *dependencies)
+                if path not in self.admitted_files
+            ]
+            if missing:
+                raise _resource_error(
+                    code="interpretation_resource_not_admitted",
+                    message=(
+                        "Data Interpretation parser dependencies were not all admitted "
+                        "by resource preflight."
+                    ),
+                    path=Path(missing[0]),
+                    parse_started=False,
+                    details={"owner_path": owner, "missing_paths": missing},
+                )
+            if dependencies:
+                explicit[owner] = dependencies
+
+        merged = {
+            owner: tuple(dict.fromkeys(paths))
+            for owner, paths in self.dependent_files.items()
+        }
+        for owner, paths in explicit.items():
+            merged[owner] = tuple(dict.fromkeys((*merged.get(owner, ()), *paths)))
         return AdmittedResourceReader(
             admitted_files=dict(self.admitted_files),
-            dependent_files=_merge_dependencies(
-                self.dependent_files,
-                explicit_dependencies,
-            ),
+            dependent_files=merged,
             recording_bounds=dict(self.recording_bounds),
-            canonical_path_aliases=dict(self.canonical_path_aliases),
             path_identity_scope=self.path_identity_scope,
         )
 
@@ -178,22 +175,6 @@ class AdmittedResourceReader:
         """Fail closed when a parser input was not admitted or has changed."""
         resource_path = Path(path)
         key = self.canonical_key(resource_path)
-        self._assert_unchanged_now(
-            resource_path,
-            key=key,
-            purpose=purpose,
-            parse_started=parse_started,
-        )
-
-    def _assert_unchanged_now(
-        self,
-        resource_path: Path,
-        *,
-        key: str,
-        purpose: str,
-        parse_started: bool,
-    ) -> None:
-        """Perform one non-memoized admitted identity check."""
         admitted = self.admitted_files.get(key)
         if admitted is None:
             raise _resource_error(
@@ -240,7 +221,7 @@ class AdmittedResourceReader:
         purpose: str,
     ) -> Iterator[None]:
         """Verify file identity immediately before and after one parser call."""
-        resource_paths = self._expanded_guard_paths(paths)
+        resource_paths, aliases = self._expanded_guard_paths(paths)
         for path in resource_paths:
             self.assert_unchanged(path, purpose=purpose, parse_started=False)
         # Lazy import keeps the identity reader independent at module import
@@ -251,30 +232,40 @@ class AdmittedResourceReader:
         )
 
         verified_identities: dict[str | Path, FileObservation] = {
-            path: self.admitted_files[self.canonical_key(path)]
-            for path in resource_paths
+            str(path): self.admitted_files[str(path)] for path in resource_paths
         }
         with verified_parsed_content_paths(verified_identities):
             yield
+        for alias, admitted_path in aliases:
+            if self.canonical_key(alias) != admitted_path:
+                raise _resource_error(
+                    code="interpretation_resource_changed_after_admission",
+                    message=f"A parser input changed target during {purpose}: {alias}.",
+                    path=alias,
+                    parse_started=True,
+                )
         for path in resource_paths:
             self.assert_unchanged(path, purpose=purpose, parse_started=True)
 
     def _expanded_guard_paths(
         self,
         paths: Iterable[str | Path],
-    ) -> tuple[Path, ...]:
+    ) -> tuple[list[Path], list[tuple[Path, str]]]:
+        aliases: list[tuple[Path, str]] = []
         expanded: list[Path] = []
         seen: set[str] = set()
-        pending = [Path(path) for path in paths]
+        pending = deque(Path(path) for path in paths)
         while pending:
-            path = pending.pop(0)
+            path = pending.popleft()
             key = self.canonical_key(path)
+            if absolute_path_value(path) != key or ".." in path.parts:
+                aliases.append((path, key))
             if key in seen:
                 continue
             seen.add(key)
             expanded.append(Path(key))
             pending.extend(Path(item) for item in self.dependent_files.get(key, ()))
-        return tuple(expanded)
+        return expanded, aliases
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -297,80 +288,70 @@ class AdmittedResourceReader:
         }
 
 
-def _preflight_file_bytes(
-    rows: list[dict[str, Any]],
+def preflight_file_rows(
+    files: object,
+    expected: set[str],
+    canonical_key: Callable[[str], str] = resolved_path_value,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Match preflight records only to the requested reader scope."""
+    if not isinstance(files, list):
+        return
+    for row in files:
+        if isinstance(row, dict) and (path := str(row.get("path") or "").strip()):
+            key = canonical_key(path)
+            if key in expected:
+                yield key, row
+
+
+def _preflight_inputs(
+    files: object,
     expected: set[str],
     path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, int]:
-    admitted: dict[str, int] = {}
-    for row in rows:
-        raw_path = str(row.get("path") or "").strip()
-        file_bytes = row.get("file_bytes")
-        if not raw_path or not isinstance(file_bytes, int) or file_bytes < 0:
-            continue
-        key = path_identity_scope.identity(raw_path)
-        if key in expected:
-            admitted[key] = file_bytes
-    return admitted
-
-
-def _preflight_dependencies(
-    rows: list[dict[str, Any]],
-    admitted: set[str],
-    path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, list[str]]:
+) -> tuple[dict[str, int], dict[str, list[str]], dict[str, AdmittedRecordingBounds]]:
+    """Bind each preflight row once, retaining only this reader's scope."""
+    sizes: dict[str, int] = {}
     dependencies: dict[str, list[str]] = {}
-    for row in rows:
-        owner_text = str(row.get("path") or "").strip()
-        dependency_text = str(row.get("associated_data_file") or "").strip()
-        if not owner_text or not dependency_text:
-            continue
-        owner = path_identity_scope.identity(owner_text)
-        dependency = path_identity_scope.identity(dependency_text)
-        if owner not in admitted or dependency not in admitted:
-            continue
-        dependencies.setdefault(owner, []).append(dependency)
-    return dependencies
-
-
-def _preflight_recording_bounds(
-    rows: list[dict[str, Any]],
-    admitted: set[str],
-    path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, AdmittedRecordingBounds]:
     bounds: dict[str, AdmittedRecordingBounds] = {}
-    for row in rows:
-        if row.get("size_bound_known", True) is not True:
-            continue
-        raw_path = str(row.get("path") or "").strip()
-        sample_count = row.get("time_samples")
-        sampling_frequency = row.get("sampling_rate_hz")
-        if (
-            not raw_path
-            or isinstance(sample_count, bool)
-            or not isinstance(sample_count, int)
-            or sample_count <= 0
-            or isinstance(sampling_frequency, bool)
-            or not isinstance(sampling_frequency, int | float)
-            or not math.isfinite(float(sampling_frequency))
-            or float(sampling_frequency) <= 0
-            or not _is_continuous_recording(row.get("trials"))
-        ):
-            continue
-        key = path_identity_scope.identity(raw_path)
-        if key not in admitted:
-            continue
-        bounds[key] = AdmittedRecordingBounds(
-            sample_count=sample_count,
-            sampling_frequency_hz=float(sampling_frequency),
-            first_sample=(
-                row["first_sample"]
-                if isinstance(row.get("first_sample"), int)
-                and not isinstance(row["first_sample"], bool)
-                else None
-            ),
-        )
-    return bounds
+    for key, row in preflight_file_rows(files, expected, path_identity_scope.value):
+        file_bytes = row.get("file_bytes")
+        if isinstance(file_bytes, int) and file_bytes >= 0:
+            sizes[key] = file_bytes
+        dependency = str(row.get("associated_data_file") or "").strip()
+        if dependency:
+            dependent_path = path_identity_scope.value(dependency)
+            if dependent_path in expected:
+                dependencies.setdefault(key, []).append(dependent_path)
+        recording = _recording_bounds(row)
+        if recording is not None:
+            bounds[key] = recording
+    return sizes, dependencies, bounds
+
+
+def _recording_bounds(row: dict[str, Any]) -> AdmittedRecordingBounds | None:
+    sample_count = row.get("time_samples")
+    sampling_frequency = row.get("sampling_rate_hz")
+    if (
+        row.get("size_bound_known", True) is not True
+        or isinstance(sample_count, bool)
+        or not isinstance(sample_count, int)
+        or sample_count <= 0
+        or isinstance(sampling_frequency, bool)
+        or not isinstance(sampling_frequency, int | float)
+        or not math.isfinite(float(sampling_frequency))
+        or float(sampling_frequency) <= 0
+        or not _is_continuous_recording(row.get("trials"))
+    ):
+        return None
+    first_sample = row.get("first_sample")
+    return AdmittedRecordingBounds(
+        sample_count=sample_count,
+        sampling_frequency_hz=float(sampling_frequency),
+        first_sample=(
+            first_sample
+            if isinstance(first_sample, int) and not isinstance(first_sample, bool)
+            else None
+        ),
+    )
 
 
 def _is_continuous_recording(raw_trials: Any) -> bool:
@@ -381,100 +362,19 @@ def _is_continuous_recording(raw_trials: Any) -> bool:
     return math.isfinite(float(raw_trials)) and float(raw_trials) == 1.0
 
 
-def _explicit_dependencies(
-    dependencies: Mapping[str, Iterable[str | Path]] | None,
-    *,
-    admitted: set[str],
-    path_identity_scope: CanonicalPathIdentityScope,
-) -> dict[str, tuple[str, ...]]:
-    result: dict[str, tuple[str, ...]] = {}
-    for raw_owner, raw_dependencies in (dependencies or {}).items():
-        owner = path_identity_scope.identity(raw_owner)
-        dependency_paths = tuple(
-            dict.fromkeys(
-                path_identity_scope.identity(path) for path in raw_dependencies
-            )
-        )
-        missing = [path for path in (owner, *dependency_paths) if path not in admitted]
-        if missing:
-            raise _resource_error(
-                code="interpretation_resource_not_admitted",
-                message=(
-                    "Data Interpretation parser dependencies were not all admitted "
-                    "by resource preflight."
-                ),
-                path=Path(missing[0]),
-                parse_started=False,
-                details={
-                    "owner_path": owner,
-                    "missing_paths": missing,
-                },
-            )
-        if dependency_paths:
-            result[owner] = dependency_paths
-    return result
-
-
-def _merge_dependencies(
-    *dependency_maps: Mapping[str, Iterable[str]],
-) -> dict[str, tuple[str, ...]]:
-    merged: dict[str, list[str]] = {}
-    for dependency_map in dependency_maps:
-        for owner, dependencies in dependency_map.items():
-            merged.setdefault(owner, []).extend(dependencies)
-    return {owner: tuple(dict.fromkeys(paths)) for owner, paths in merged.items()}
-
-
-def _require_regular_file(path: Path, status: os.stat_result) -> None:
-    if not stat.S_ISREG(status.st_mode):
+def _current_identity(path: Path) -> FileObservation:
+    try:
+        with open_stable_file(path) as (handle, file_stat, ctime_ns):
+            probe = content_probe_sha256(handle, max(int(file_stat.st_size), 0))
+    except NonRegularFileError as exc:
         raise _resource_error(
             code="interpretation_resource_unavailable",
-            message=f"A selected Data Interpretation path is not a file: {path}.",
+            message=f"A selected Data Interpretation {exc}",
             path=path,
             parse_started=False,
-        )
-
-
-def _current_identity(path: Path) -> FileObservation:
-    descriptor: int | None = None
-    try:
-        entry_stat = path.lstat()
-        file_attributes = int(getattr(entry_stat, "st_file_attributes", 0) or 0)
-        if stat.S_ISLNK(entry_stat.st_mode) or (
-            file_attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-        ):
-            raise _resource_error(
-                code="interpretation_resource_unavailable",
-                message=(
-                    "A selected Data Interpretation file was replaced by a symbolic "
-                    f"link or reparse point: {path}."
-                ),
-                path=path,
-                parse_started=False,
-            )
-        _require_regular_file(path, entry_stat)
-        entry_key = observation_key(path, entry_stat)
-        descriptor = os.open(
-            path,
-            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = None
-            file_stat = os.fstat(handle.fileno())
-            _require_regular_file(path, file_stat)
-            if file_stat_key(entry_stat) != file_stat_key(file_stat):
-                raise _identity_changed_while_verifying_error(path)
-            opened_key = observation_key(path, file_stat, descriptor=handle.fileno())
-            probe = content_probe_sha256(
-                handle,
-                max(int(file_stat.st_size), 0),
-            )
-            finished_key = observation_key(
-                path, os.fstat(handle.fileno()), descriptor=handle.fileno()
-            )
-        final_entry_key = observation_key(path, path.lstat())
-    except PreconditionError:
-        raise
+        ) from exc
+    except FileChangedDuringReadError as exc:
+        raise _identity_changed_while_verifying_error(path) from exc
     except OSError as exc:
         raise _resource_error(
             code="interpretation_resource_unavailable",
@@ -483,14 +383,8 @@ def _current_identity(path: Path) -> FileObservation:
             parse_started=False,
             details={"os_error": str(exc)},
         ) from exc
-    finally:
-        if descriptor is not None:
-            with suppress(OSError):
-                os.close(descriptor)
-    if entry_key != final_entry_key or opened_key != finished_key:
-        raise _identity_changed_while_verifying_error(path)
     try:
-        identity = FileObservation.from_stat(file_stat, probe, opened_key[-1])
+        identity = FileObservation.from_stat(file_stat, probe, ctime_ns)
     except (AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise _identity_unavailable_error(path) from exc
     if identity.device < 0 or identity.inode <= 0:
@@ -573,20 +467,3 @@ def _resource_error(
         **dict(details or {}),
     }
     return PreconditionError(message, diagnostics=diagnostics)
-
-
-def _canonical_aliases(
-    requested_paths: Iterable[Path],
-    canonical_paths: Iterable[str],
-) -> dict[str, str]:
-    """Cache only paths already canonical; symlink aliases remain re-resolved."""
-    aliases: dict[str, str] = {}
-    for requested_path, canonical_path in zip(
-        requested_paths,
-        canonical_paths,
-        strict=True,
-    ):
-        lexical_path = lexical_path_identity(requested_path)
-        if lexical_path == canonical_path:
-            aliases[lexical_path] = canonical_path
-    return aliases

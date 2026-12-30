@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from PIL import Image
 
@@ -28,7 +28,7 @@ from XBrainLab.backend.utils.filesystem_identity import _windows_extended_path
 if TYPE_CHECKING:
     from PyQt6.QtCore import QPoint, QRect
     from PyQt6.QtGui import QImage, QPixmap
-    from PyQt6.QtWidgets import QApplication, QWidget
+    from PyQt6.QtWidgets import QAbstractButton, QApplication, QWidget
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_IDENTITY_VERSION = 3
@@ -103,6 +103,35 @@ def dispose_capture_widget(app: QApplication, widget: QWidget) -> None:
     app.processEvents()
 
 
+_Widget = TypeVar("_Widget", bound="QWidget")
+
+
+@contextmanager
+def capture_widget_scope(app: QApplication, widget: _Widget) -> Iterator[_Widget]:
+    """Keep one isolated widget alive across all its frames, including retries."""
+    try:
+        yield widget
+    finally:
+        dispose_capture_widget(app, widget)
+
+
+def artist_bounds(
+    bounds: Any, width: float, height: float, *, tolerance: float, precision: int
+) -> dict[str, float | bool]:
+    """Decide clipping on original Matplotlib pixels before rounding the evidence."""
+    x0, y0, x1, y1 = bounds.x0, bounds.y0, bounds.x1, bounds.y1
+    return {
+        "x0": round(float(x0), precision),
+        "y0": round(float(y0), precision),
+        "x1": round(float(x1), precision),
+        "y1": round(float(y1), precision),
+        "clipped": not (
+            -tolerance <= x0 <= x1 <= width + tolerance
+            and -tolerance <= y0 <= y1 <= height + tolerance
+        ),
+    }
+
+
 def qt_physical_dimension(logical_size: int, device_pixel_ratio: float) -> int:
     """Match Qt's positive rounding for backing-store dimensions."""
     return max(int(logical_size * device_pixel_ratio + 0.5), 1)
@@ -147,10 +176,28 @@ def qt_control_text(control: QWidget) -> str:
     return ""
 
 
+def qt_action_text(button: QAbstractButton) -> str:
+    """Read the accessible action name before falling back to elided button text."""
+    accessible = " ".join(button.accessibleName().split())
+    if accessible:
+        return accessible
+    label = button.property("assistantFullLabel")
+    if isinstance(label, str) and label.strip():
+        return " ".join(label.split())
+    return qt_control_text(button)
+
+
+def qt_widget_rect(ancestor: QWidget, widget: QWidget) -> QRect:
+    """Map a widget's logical rectangle into one ancestor's coordinate space."""
+    from PyQt6.QtCore import QPoint, QRect
+
+    return QRect(widget.mapTo(ancestor, QPoint()), widget.size())
+
+
 def qt_widget_bounds(widget: QWidget, ancestor: QWidget) -> list[int]:
     """Return logical x, y, width and height in ancestor coordinates."""
-    origin = widget.mapTo(ancestor, widget.rect().topLeft())
-    return [origin.x(), origin.y(), widget.width(), widget.height()]
+    bounds = qt_widget_rect(ancestor, widget)
+    return [bounds.x(), bounds.y(), bounds.width(), bounds.height()]
 
 
 def qt_control_bounds(
@@ -162,6 +209,18 @@ def qt_control_bounds(
         round(top_left.y() * scale_y),
         round((top_left.x() + control.width()) * scale_x),
         round((top_left.y() + control.height()) * scale_y),
+    )
+
+
+def qt_pixel_bounds(
+    image: Image.Image, owner: QWidget, rect: QRect
+) -> tuple[int, int, int, int]:
+    """Map a logical rectangle into a screenshot, including fractional DPI."""
+    return qt_control_bounds(
+        rect.topLeft(),
+        rect,
+        image.width / max(owner.width(), 1),
+        image.height / max(owner.height(), 1),
     )
 
 

@@ -7,7 +7,7 @@ import operator
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from XBrainLab.backend.utils.logger import logger
@@ -24,37 +24,31 @@ from .resource_guard import (
     RISK_SAFE,
     RISK_UNKNOWN,
     RISK_WARNING,
-    TRAINING_INPUT_DTYPE_BYTES,
-    TRAINING_RUNTIME_WORKSPACE_BYTES,
     VRAM_BLOCKING_RATIO,
-    VRAM_SAFETY_MARGIN,
     VRAM_WARNING_RATIO,
     ResourceChecker,
     ResourceCheckResult,
     ResourcePreflightResult,
-    model_activation_factor,
-    model_parameter_size,
-    read_optional_resource_input,
     training_gpu_index,
 )
 from .resource_preflight import RAM_SAFETY_MARGIN
 from .resource_receipt import (
-    DEFAULT_RESOURCE_RECEIPT_LIMIT,
-    DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS,
     PreflightReceiptAuthority,
     fingerprint_resource_preflight,
     fingerprint_resource_scope,
 )
+from .training_resource_estimation import (
+    TRAINING_INPUT_DTYPE_BYTES,
+    TRAINING_RUNTIME_WORKSPACE_BYTES,
+    VRAM_SAFETY_MARGIN,
+    model_activation_factor,
+    model_parameter_size,
+    read_optional_resource_input,
+)
 
-SALIENCY_RUNTIME_WORKSPACE_BYTES = TRAINING_RUNTIME_WORKSPACE_BYTES
-SALIENCY_ATTRIBUTION_DTYPE_BYTES = TRAINING_INPUT_DTYPE_BYTES
 SALIENCY_RESULT_PEAK_COPIES = 2
 SALIENCY_BASE_TENSOR_COPIES = 2
 SALIENCY_NOISE_TENSOR_COPIES = 6
-SALIENCY_RAM_SAFETY_MARGIN = RAM_SAFETY_MARGIN
-SALIENCY_VRAM_SAFETY_MARGIN = VRAM_SAFETY_MARGIN
-SALIENCY_PREFLIGHT_RECEIPT_TTL_SECONDS = DEFAULT_RESOURCE_RECEIPT_TTL_SECONDS
-SALIENCY_PREFLIGHT_RECEIPT_LIMIT = DEFAULT_RESOURCE_RECEIPT_LIMIT
 
 SALIENCY_MEMORY_SUGGESTIONS = (
     "reduce noise samples",
@@ -82,8 +76,6 @@ class SaliencyResourceAdmission(PreflightReceiptAuthority):
     ) -> None:
         super().__init__(
             command_name=CommandName.SALIENCY.value,
-            ttl_seconds=SALIENCY_PREFLIGHT_RECEIPT_TTL_SECONDS,
-            max_receipts=SALIENCY_PREFLIGHT_RECEIPT_LIMIT,
             clock=clock or time.monotonic,
         )
 
@@ -120,7 +112,7 @@ class SaliencyResourceAdmission(PreflightReceiptAuthority):
                 "issues": preflight.issues,
                 "warnings": preflight.warnings,
                 "unknowns": preflight.unknowns,
-                "diagnostics": _without_live_memory_ratio(preflight.diagnostics),
+                "diagnostics": preflight.diagnostics,
             }
         )
         scope_fingerprint = fingerprint_resource_scope(
@@ -139,37 +131,19 @@ class SaliencyResourceAdmission(PreflightReceiptAuthority):
         )
 
 
-def estimate_saliency_resources(
-    datasets: Iterable[Any],
-    training_option: Any,
-    model_holder: Any,
-    saliency_params: dict[str, Any],
-    *,
-    training_plan_holders: Iterable[Any] = (),
-) -> dict[str, Any]:
-    """Estimate incremental saliency RAM and device working sets."""
-    dataset_list = list(datasets or [])
-    if not dataset_list:
-        raise ValueError(
-            "Saliency resource admission requires a generated training dataset."
-        )
-    if training_option is None:
-        raise ValueError(
-            "Saliency resource admission requires saved training settings."
-        )
+_FinishedRecords = dict[int, list[tuple[Any, Any]]]
 
-    selected_methods = sorted(selected_saliency_methods_from_params(saliency_params))
-    if not selected_methods:
-        raise ValueError(
-            "Saliency resource admission requires at least one selected method."
-        )
+
+def _retained_training(
+    dataset_list: list[Any], holders: Iterable[Any]
+) -> tuple[_FinishedRecords, list[Any], list[Any]]:
     # A holder can outlive the active dataset list. Its model still contributes
     # to the device estimate, but its records cannot select a split here.
     dataset_ids = {id(dataset) for dataset in dataset_list}
-    finished: dict[int, list[tuple[Any, Any]]] = {}
+    finished: _FinishedRecords = {}
     retained_holders = []
     all_records = []
-    for holder in training_plan_holders:
+    for holder in holders:
         key = id(getattr(holder, "dataset", None))
         if key not in dataset_ids:
             records = read_optional_resource_input(holder, "get_plans")
@@ -185,49 +159,51 @@ def estimate_saliency_resources(
                 matching.append((holder, record))
         if len(matching) > before:
             retained_holders.append(holder)
-    execution_options = (
-        [holder.option for holder in retained_holders]
-        if retained_holders
-        else [training_option]
-    )
-    batch_size = max(
-        _positive_int(getattr(option, "bs", None), field="training batch size")
-        for option in execution_options
-    )
-    repeat_count = _positive_int(
-        getattr(training_option, "repeat_num", 1),
-        field="training repeat count",
-    )
-    if any(not hasattr(option, "use_cpu") for option in execution_options):
-        raise ValueError(
-            "Saliency resource admission could not determine the selected device."
-        )
-    includes_cpu_work = any(bool(option.use_cpu) for option in execution_options)
-    gpu_indices = sorted(
-        {
-            training_gpu_index(option) or 0
-            for option in execution_options
-            if not option.use_cpu
-        }
-    )
-    uses_cpu = not gpu_indices
-    model_estimate = _estimate_model_memory(
-        model_holder,
-        dataset_list,
-        all_records,
-    )
+    return finished, retained_holders, all_records
 
-    noise_details, peak_noise_partition = _noise_partition_details(
-        selected_methods,
-        saliency_params,
-    )
+
+def _execution_devices(options: list[Any]) -> tuple[bool, list[int]]:
+    """Mixed runs require both the CPU working set and checks on every GPU."""
+    includes_cpu_work = False
+    devices: set[int] = set()
+    for option in options:
+        try:
+            use_cpu = option.use_cpu
+        except AttributeError as exc:
+            raise ValueError(
+                "Saliency resource admission could not determine the selected device."
+            ) from exc
+        if use_cpu:
+            includes_cpu_work = True
+        else:
+            devices.add(training_gpu_index(option) or 0)
+    return includes_cpu_work, sorted(devices)
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluationMemory:
+    datasets: list[dict[str, Any]]
+    retained: int
+    peak_batch: int
+    peak_record: int
+
+
+def _evaluation_memory(
+    dataset_list: list[Any],
+    epochs: list[Any],
+    finished: _FinishedRecords,
+    repeat_count: int,
+    batch_size: int,
+    method_count: int,
+) -> _EvaluationMemory:
+    """Sum retained results, but size transient buffers for the largest run."""
     dataset_details: list[dict[str, Any]] = []
-    total_evaluation_input_bytes = 0
-    peak_evaluation_input_bytes = 0
-    peak_record_attribution_bytes = 0
-    method_count = len(selected_methods)
-    for index, dataset in enumerate(dataset_list):
-        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+    retained = 0
+    peak_batch = 0
+    peak_record = 0
+    for index, (dataset, epoch_data) in enumerate(
+        zip(dataset_list, epochs, strict=True)
+    ):
         data = read_optional_resource_input(epoch_data, "get_data")
         if data is None and epoch_data is not None:
             data = getattr(epoch_data, "data", None)
@@ -240,22 +216,13 @@ def estimate_saliency_resources(
             finished=finished.get(id(dataset)),
             repeat_count=repeat_count,
         )
-        per_epoch_bytes = (
-            channel_count * sample_count * SALIENCY_ATTRIBUTION_DTYPE_BYTES
-        )
+        per_epoch_bytes = channel_count * sample_count * TRAINING_INPUT_DTYPE_BYTES
         evaluation_input_bytes = evaluation_count * per_epoch_bytes
         evaluation_batch_size = min(batch_size, evaluation_count)
-        evaluation_batch_bytes = evaluation_batch_size * per_epoch_bytes
         record_attribution_bytes = evaluation_input_bytes * method_count
-        total_evaluation_input_bytes += evaluation_input_bytes * record_count
-        peak_evaluation_input_bytes = max(
-            peak_evaluation_input_bytes,
-            evaluation_batch_bytes,
-        )
-        peak_record_attribution_bytes = max(
-            peak_record_attribution_bytes,
-            record_attribution_bytes,
-        )
+        retained += record_attribution_bytes * record_count
+        peak_batch = max(peak_batch, evaluation_batch_size * per_epoch_bytes)
+        peak_record = max(peak_record, record_attribution_bytes)
         dataset_details.append(
             {
                 "dataset_index": index,
@@ -269,50 +236,86 @@ def estimate_saliency_resources(
             }
         )
 
-    retained_attribution_bytes = total_evaluation_input_bytes * method_count
-    concatenation_peak_bytes = (
-        peak_record_attribution_bytes * SALIENCY_RESULT_PEAK_COPIES
+    return _EvaluationMemory(dataset_details, retained, peak_batch, peak_record)
+
+
+def estimate_saliency_resources(
+    datasets: Iterable[Any],
+    training_option: Any,
+    model_holder: Any,
+    saliency_params: dict[str, Any],
+    *,
+    training_plan_holders: Iterable[Any] = (),
+) -> dict[str, Any]:
+    """Estimate incremental saliency RAM and device working sets."""
+    dataset_list = list(datasets or ())
+    if not dataset_list:
+        raise ValueError(
+            "Saliency resource admission requires a generated training dataset."
+        )
+    if training_option is None:
+        raise ValueError(
+            "Saliency resource admission requires saved training settings."
+        )
+
+    selected_methods = sorted(selected_saliency_methods_from_params(saliency_params))
+    if not selected_methods:
+        raise ValueError(
+            "Saliency resource admission requires at least one selected method."
+        )
+    finished, retained_holders, all_records = _retained_training(
+        dataset_list, training_plan_holders
     )
-    expanded_batch_bytes = peak_evaluation_input_bytes * peak_noise_partition
+    options = [holder.option for holder in retained_holders] or [training_option]
+    batch_size = max(
+        _positive_int(getattr(option, "bs", None), field="training batch size")
+        for option in options
+    )
+    repeat_count = _positive_int(
+        getattr(training_option, "repeat_num", 1),
+        field="training repeat count",
+    )
+    includes_cpu_work, gpu_indices = _execution_devices(options)
+    uses_cpu = not gpu_indices
+    epochs = [
+        read_optional_resource_input(dataset, "get_epoch_data")
+        for dataset in dataset_list
+    ]
+    model_estimate = _estimate_model_memory(model_holder, epochs, all_records)
+
+    noise_details, peak_noise_partition = _noise_partition_details(
+        selected_methods, saliency_params
+    )
+    method_count = len(selected_methods)
+    memory = _evaluation_memory(
+        dataset_list, epochs, finished, repeat_count, batch_size, method_count
+    )
+    concatenation_peak_bytes = memory.peak_record * SALIENCY_RESULT_PEAK_COPIES
+    expanded_batch_bytes = memory.peak_batch * peak_noise_partition
     tensor_copy_count = (
         SALIENCY_NOISE_TENSOR_COPIES if noise_details else SALIENCY_BASE_TENSOR_COPIES
     )
     tensor_workspace_bytes = expanded_batch_bytes * tensor_copy_count
-    activation_factor = (
-        max(model_activation_factor(holder.model_holder) for holder in retained_holders)
-        if retained_holders
-        else model_activation_factor(model_holder)
-    )
+    models = [holder.model_holder for holder in retained_holders] or [model_holder]
+    activation_factor = max(model_activation_factor(model) for model in models)
     activation_bytes = int(expanded_batch_bytes * activation_factor)
-    device_before_margin_bytes = int(
-        model_estimate.bytes
-        + tensor_workspace_bytes
-        + activation_bytes
-        + SALIENCY_RUNTIME_WORKSPACE_BYTES
-    )
-    host_transfer_peak_bytes = peak_evaluation_input_bytes * 2
-    ram_before_margin_bytes = int(
-        retained_attribution_bytes
+    workspace = model_estimate.bytes + TRAINING_RUNTIME_WORKSPACE_BYTES
+    device_before_margin_bytes = workspace + tensor_workspace_bytes + activation_bytes
+    host_transfer_peak_bytes = memory.peak_batch * 2
+    ram_before_margin_bytes = (
+        memory.retained
         + concatenation_peak_bytes
         + host_transfer_peak_bytes
-        + (
-            device_before_margin_bytes
-            if includes_cpu_work
-            else model_estimate.bytes + SALIENCY_RUNTIME_WORKSPACE_BYTES
-        )
+        + (device_before_margin_bytes if includes_cpu_work else workspace)
     )
-    estimated_ram_bytes = math.ceil(
-        ram_before_margin_bytes * SALIENCY_RAM_SAFETY_MARGIN
-    )
+    estimated_ram_bytes = math.ceil(ram_before_margin_bytes * RAM_SAFETY_MARGIN)
     estimated_vram_bytes = (
-        0
-        if uses_cpu
-        else math.ceil(device_before_margin_bytes * SALIENCY_VRAM_SAFETY_MARGIN)
+        0 if uses_cpu else math.ceil(device_before_margin_bytes * VRAM_SAFETY_MARGIN)
     )
     return {
         "operation": "saliency_recomputation",
         "dataset_count": len(dataset_list),
-        "datasets": dataset_details,
+        "datasets": memory.datasets,
         "selected_methods": selected_methods,
         "method_count": method_count,
         "noise_methods": sorted(noise_details),
@@ -323,9 +326,9 @@ def estimate_saliency_resources(
         "gpu_index": gpu_indices[0] if gpu_indices else None,
         "gpu_indices": gpu_indices,
         "attribution_dtype": "float32",
-        "attribution_dtype_bytes": SALIENCY_ATTRIBUTION_DTYPE_BYTES,
+        "attribution_dtype_bytes": TRAINING_INPUT_DTYPE_BYTES,
         "peak_noise_partition": peak_noise_partition,
-        "peak_evaluation_input_bytes": peak_evaluation_input_bytes,
+        "peak_evaluation_input_bytes": memory.peak_batch,
         "expanded_batch_bytes": expanded_batch_bytes,
         "tensor_copy_count": tensor_copy_count,
         "tensor_workspace_bytes": tensor_workspace_bytes,
@@ -333,18 +336,18 @@ def estimate_saliency_resources(
         "activation_bytes": activation_bytes,
         "model_parameter_bytes": model_estimate.bytes,
         "model_parameter_estimate_source": model_estimate.source,
-        "retained_attribution_bytes": retained_attribution_bytes,
+        "retained_attribution_bytes": memory.retained,
         "concatenation_peak_bytes": concatenation_peak_bytes,
         "host_transfer_peak_bytes": host_transfer_peak_bytes,
-        "runtime_workspace_bytes": SALIENCY_RUNTIME_WORKSPACE_BYTES,
+        "runtime_workspace_bytes": TRAINING_RUNTIME_WORKSPACE_BYTES,
         "estimated_ram_before_margin_bytes": ram_before_margin_bytes,
         "estimated_ram_working_set_bytes": estimated_ram_bytes,
         "estimated_vram_before_margin_bytes": (
             0 if uses_cpu else device_before_margin_bytes
         ),
         "estimated_vram_working_set_bytes": estimated_vram_bytes,
-        "ram_safety_margin": SALIENCY_RAM_SAFETY_MARGIN,
-        "vram_safety_margin": SALIENCY_VRAM_SAFETY_MARGIN,
+        "ram_safety_margin": RAM_SAFETY_MARGIN,
+        "vram_safety_margin": VRAM_SAFETY_MARGIN,
         "ram_formula": (
             "(retained_attributions + concatenate_peak + host_transfer + "
             "cpu_device_working_set_or_gpu_host_model_workspace) * safety_margin"
@@ -386,33 +389,10 @@ def check_saliency_resource_preflight(
             },
         )
 
-    ram = ResourceChecker.get_system_ram_status()
-    ram_result = _memory_check(
-        required_bytes=estimate["estimated_ram_working_set_bytes"],
-        status=ram,
-        warning_ratio=RAM_WARNING_RATIO,
-        blocking_ratio=RAM_BLOCKING_RATIO,
-        resource_name="RAM",
-        blocking_title="Oversized saliency request exceeds available RAM.",
-        warning_title="Saliency recomputation is close to available RAM.",
-        details=estimate,
-    )
-    results = [ram_result]
-    vram_results: list[ResourceCheckResult] = []
-    for gpu_idx in estimate["gpu_indices"]:
-        vram = ResourceChecker.get_gpu_vram_status(gpu_idx)
-        vram_result = _memory_check(
-            required_bytes=estimate["estimated_vram_working_set_bytes"],
-            status=vram,
-            warning_ratio=VRAM_WARNING_RATIO,
-            blocking_ratio=VRAM_BLOCKING_RATIO,
-            resource_name="GPU memory",
-            blocking_title=("Oversized saliency request exceeds available GPU memory."),
-            warning_title="Saliency recomputation is close to available GPU memory.",
-            details=estimate,
-        )
-        results.append(vram_result)
-        vram_results.append(vram_result)
+    ram_result = _memory_check(estimate)
+    vram_results = [
+        _memory_check(estimate, gpu_index=index) for index in estimate["gpu_indices"]
+    ]
 
     worst_vram = max(
         vram_results,
@@ -431,7 +411,7 @@ def check_saliency_resource_preflight(
         "vram_checks": [result.to_diagnostics() for result in vram_results],
         "suggestions": list(SALIENCY_MEMORY_SUGGESTIONS),
     }
-    return ResourcePreflightResult.from_checks(diagnostics, *results)
+    return ResourcePreflightResult.from_checks(diagnostics, ram_result, *vram_results)
 
 
 def _noise_partition_details(
@@ -472,16 +452,20 @@ def _noise_partition_details(
 
 
 def _memory_check(
-    *,
-    required_bytes: int,
-    status: dict[str, Any],
-    warning_ratio: float,
-    blocking_ratio: float,
-    resource_name: str,
-    blocking_title: str,
-    warning_title: str,
     details: dict[str, Any],
+    *,
+    gpu_index: int | None = None,
 ) -> ResourceCheckResult:
+    if gpu_index is None:
+        status = ResourceChecker.get_system_ram_status()
+        resource_name = "RAM"
+        required_bytes = details["estimated_ram_working_set_bytes"]
+        warning_ratio, blocking_ratio = RAM_WARNING_RATIO, RAM_BLOCKING_RATIO
+    else:
+        status = ResourceChecker.get_gpu_vram_status(gpu_index)
+        resource_name = "GPU memory"
+        required_bytes = details["estimated_vram_working_set_bytes"]
+        warning_ratio, blocking_ratio = VRAM_WARNING_RATIO, VRAM_BLOCKING_RATIO
     available = _optional_non_negative_int(status.get("available_bytes"))
     total = _optional_non_negative_int(status.get("total_bytes"))
     used = _optional_non_negative_int(status.get("used_bytes"))
@@ -496,33 +480,26 @@ def _memory_check(
     }
     if available is None:
         reason = str(status.get("reason") or "memory_query_unavailable")
-        return ResourceCheckResult(
-            required_memory_bytes=required_bytes,
-            available_memory_bytes=None,
-            total_memory_bytes=total,
-            used_memory_bytes=used,
-            risk_level=RISK_UNKNOWN,
-            message=(
-                "Unable to admit saliency recomputation because available "
-                f"{resource_name} could not be queried ({reason})."
-            ),
-            suggestions=SALIENCY_MEMORY_SUGGESTIONS,
-            details=result_details,
+        risk_level = RISK_UNKNOWN
+        message = (
+            "Unable to admit saliency recomputation because available "
+            f"{resource_name} could not be queried ({reason})."
         )
-    ratio = required_bytes / available if available else math.inf
-    if ratio > blocking_ratio:
-        risk_level = RISK_BLOCKING
-        title = blocking_title
-    elif ratio > warning_ratio:
-        risk_level = RISK_WARNING
-        title = warning_title
     else:
-        risk_level = RISK_SAFE
-        title = "Saliency resource check is safe."
-    message = (
-        f"{title} Estimated {ResourceChecker.format_memory_size(required_bytes)}; "
-        f"available {ResourceChecker.format_memory_size(available)}."
-    )
+        ratio = required_bytes / available if available else math.inf
+        if ratio > blocking_ratio:
+            risk_level = RISK_BLOCKING
+            title = f"Oversized saliency request exceeds available {resource_name}."
+        elif ratio > warning_ratio:
+            risk_level = RISK_WARNING
+            title = f"Saliency recomputation is close to available {resource_name}."
+        else:
+            risk_level = RISK_SAFE
+            title = "Saliency resource check is safe."
+        message = (
+            f"{title} Estimated {ResourceChecker.format_memory_size(required_bytes)}; "
+            f"available {ResourceChecker.format_memory_size(available)}."
+        )
     return ResourceCheckResult(
         required_memory_bytes=required_bytes,
         available_memory_bytes=available,
@@ -537,7 +514,7 @@ def _memory_check(
 
 def _estimate_model_memory(
     model_holder: Any,
-    datasets: list[Any],
+    epochs: list[Any],
     records: Iterable[Any],
 ) -> _ModelMemoryEstimate:
     largest_bytes: int | None = None
@@ -562,8 +539,7 @@ def _estimate_model_memory(
             "Saliency model memory could not be estimated from the selected model."
         )
     model_args: dict[str, Any] = {}
-    for dataset in datasets:
-        epoch_data = read_optional_resource_input(dataset, "get_epoch_data")
+    for epoch_data in epochs:
         candidate = read_optional_resource_input(epoch_data, "get_model_args")
         if isinstance(candidate, dict):
             model_args = dict(candidate)
@@ -624,20 +600,16 @@ def _evaluation_count(
     finished: list[tuple[Any, Any]] | None,
     repeat_count: int,
 ) -> tuple[str, int, int]:
-    test_count = _mask_count(
-        getattr(dataset, "test_mask", None),
-        epoch_count=epoch_count,
-        label="test",
-        dataset_index=dataset_index,
-    )
-    validation_count = _mask_count(
-        getattr(dataset, "val_mask", None),
-        epoch_count=epoch_count,
-        label="validation",
-        dataset_index=dataset_index,
-    )
+    split_counts = {
+        label: _mask_count(
+            getattr(dataset, field, None),
+            epoch_count=epoch_count,
+            label=label,
+            dataset_index=dataset_index,
+        )
+        for label, field in (("test", "test_mask"), ("validation", "val_mask"))
+    }
     if finished is not None:
-        split_counts = {"test": test_count, "validation": validation_count}
         selected_splits = [
             split
             for holder, record in finished
@@ -649,10 +621,10 @@ def _evaluation_count(
         # The largest selected split bounds both the batch peak and each retained
         # record. Count actual finished records, not today's repeat setting.
         return largest_split, split_counts[largest_split], len(selected_splits)
-    if test_count > 0:
-        return "test", test_count, repeat_count
-    if validation_count > 0:
-        return "validation", validation_count, repeat_count
+    # With no retained holder, prefer the non-empty test split.
+    for split, count in split_counts.items():
+        if count:
+            return split, count, repeat_count
     raise ValueError(
         "Saliency resource admission requires validation or test epochs for "
         f"dataset {dataset_index + 1}."
@@ -697,29 +669,11 @@ def _optional_non_negative_int(value: Any) -> int | None:
     return max(normalized, 0)
 
 
-def _without_live_memory_ratio(value: Any) -> Any:
-    """Exclude volatile occupancy ratios while retaining estimated resource scope."""
-    if isinstance(value, dict):
-        return {
-            str(key): _without_live_memory_ratio(item)
-            for key, item in value.items()
-            if str(key) != "required_to_available_ratio"
-        }
-    if isinstance(value, (list, tuple)):
-        return [_without_live_memory_ratio(item) for item in value]
-    return value
-
-
 def _with_diagnostics(
     preflight: ResourcePreflightResult,
     **updates: Any,
 ) -> ResourcePreflightResult:
-    return ResourcePreflightResult(
-        issues=preflight.issues,
-        diagnostics={**preflight.diagnostics, **updates},
-        warnings=preflight.warnings,
-        unknowns=preflight.unknowns,
-    )
+    return replace(preflight, diagnostics={**preflight.diagnostics, **updates})
 
 
 __all__ = [

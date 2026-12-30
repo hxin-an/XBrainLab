@@ -2,7 +2,8 @@
 
 import pytest
 
-from XBrainLab.llm.tools import tool_catalog
+from XBrainLab.llm.tools import BaseTool, tool_catalog
+from XBrainLab.llm.tools.schema_contract import tool_contract_for_llm
 
 
 @pytest.mark.parametrize(
@@ -50,3 +51,18 @@ def test_switch_panel_target_and_visualization_view_schema_are_closed() -> None:
         "topographic_map",
         "3d_plot",
     ]
+
+
+def test_prompt_closes_nested_object_schemas_without_mutating_tool():
+    rows = {"type": "array", "items": {"type": "object"}}
+    schema = {"type": "object", "properties": {"rows": rows}}
+    tool = BaseTool("example", "Test nested arguments", schema)
+    prompt = tool_contract_for_llm(tool)["parameters"]
+    assert prompt["additionalProperties"] is False
+    assert prompt["properties"]["rows"]["items"] == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+    assert "additionalProperties" not in tool.parameters
+    assert rows["items"] == {"type": "object"}

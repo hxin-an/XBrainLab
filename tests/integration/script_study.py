@@ -58,7 +58,7 @@ def fail_transfer(monkeypatch, live, staged, generation):
         raise RuntimeError("forced transfer failure")
 
     with monkeypatch.context() as patch:
-        patch.setattr(live, "_verify_script_replacement", fail)
+        patch.setattr(live._view_coordinator, "refresh_strict", fail)
         with pytest.raises(RuntimeError, match="forced transfer failure"):
             apply_script(live, staged, generation)
 

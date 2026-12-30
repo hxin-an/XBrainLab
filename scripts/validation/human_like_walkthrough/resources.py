@@ -320,6 +320,8 @@ def _classify_persistent_runtime_threads(
     ):
         return extra_os_ids, set(), extra_os_ids
 
+    # A runtime-like OS name cannot override an actual live Python worker.
+    python_workers = known_live_python_ids - foreign_ids
     idle_qt_ids: set[int] = set()
     if platform == "linux" and qt_active_threads == 0:
         # A dormant Qt worker can retain the process name on Linux. Its wait
@@ -332,7 +334,7 @@ def _classify_persistent_runtime_threads(
                 name == "Thread (pooled)"
                 or LINUX_PYTHON_THREAD_NAME_PATTERN.fullmatch(name)
             )
-            and (tid not in known_live_python_ids or tid in foreign_ids)
+            and tid not in python_workers
         }
         if len(idle_qt_ids) > MAX_LINUX_DORMANT_QT_THREADS:
             idle_qt_ids.clear()
@@ -346,8 +348,11 @@ def _classify_persistent_runtime_threads(
         cuda_ids = {
             tid
             for tid, (name, wait) in records.items()
-            if name.startswith(("cuda", "pt_autograd_"))
-            or (name in probe_names and wait == "do_sys_poll")
+            if tid not in python_workers
+            and (
+                name.startswith(("cuda", "pt_autograd_"))
+                or (name in probe_names and wait == "do_sys_poll")
+            )
         }
         if len(cuda_ids) > MAX_PERSISTENT_CUDA_RUNTIME_THREADS:
             cuda_ids.clear()

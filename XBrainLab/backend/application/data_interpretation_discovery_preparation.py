@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from json import dumps as json_dumps
-from json import loads as json_loads
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+from XBrainLab.backend.load_data.bids_resources import BidsEventsJsonReader
+from XBrainLab.backend.load_data.candidate import (
+    InterpretationResourceScope,
+)
+from XBrainLab.backend.load_data.path_identity import normalized_path_identity
+from XBrainLab.backend.load_data.resource_reader import AdmittedResourceReader
+from XBrainLab.backend.load_data.scan import ScanPreflightScope
 
 from .commands import (
     PreviewInterpretationCommand,
@@ -18,6 +24,12 @@ from .data_interpretation_state import (
     InterpretationSessionIdentity,
     StagedInterpretationSessionState,
 )
+from .errors import ApplicationError
+from .resource_guard import (
+    RAM_WARNING_RATIO,
+    ResourcePreflightResult,
+    ResourceRiskLevel,
+)
 from .state import PreparedCommandBoundary
 
 DiscoveryCommand = (
@@ -28,6 +40,125 @@ DiscoveryCommand = (
 )
 
 
+_AdmissionKey = tuple[str, str, tuple[str, ...]]
+
+
+def _resource_keys(paths: list[str]) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            identity for path in paths if (identity := normalized_path_identity(path))
+        )
+    )
+
+
+@dataclass(frozen=True)
+class _PreviewResourceAdmission:
+    """Authoritative preview preflight plus its bounded sidecar reader."""
+
+    preflight: ResourcePreflightResult
+    resource_reader: AdmittedResourceReader
+    bids_events_json_reader: BidsEventsJsonReader
+    resource_scope: InterpretationResourceScope
+    scan_preflight_scope: ScanPreflightScope | None = None
+    confirmation_receipt_reused: bool = False
+    admission_cache_reused: bool = False
+
+    @property
+    def known_label_carriers(self) -> list[str] | None:
+        """Keep discovery identities available after narrowing materialization."""
+        if self.scan_preflight_scope is None:
+            return None
+        return list(self.scan_preflight_scope.label_carriers)
+
+    def to_diagnostics(self) -> dict[str, Any]:
+        diagnostics = self.preflight.to_diagnostics()
+        diagnostics["parser_admission"] = self.resource_reader.diagnostics()
+        diagnostics["bids_events_json"] = self.bids_events_json_reader.diagnostics()
+        diagnostics["confirmation_receipt_reused"] = self.confirmation_receipt_reused
+        diagnostics["admission_cache_reused"] = self.admission_cache_reused
+        return diagnostics
+
+    def matches_apply_scope(self, paths: tuple[str, ...]) -> bool:
+        """Check both the reader scope and the actual preflight on insert and reuse."""
+        if _resource_keys(self.resource_scope.paths) != paths:
+            return False
+        rows = self.preflight.diagnostics.get("files")
+        if not isinstance(rows, list):
+            return not paths
+        return (
+            _resource_keys(
+                [str(row.get("path") or "") for row in rows if isinstance(row, dict)]
+            )
+            == paths
+        )
+
+    def refreshed(
+        self, scope: InterpretationResourceScope, available: int | None
+    ) -> _PreviewResourceAdmission | None:
+        """Recheck the SAFE memory budget and all resources with a fresh reader."""
+        if self.preflight.risk_level is not ResourceRiskLevel.SAFE:
+            return None
+        if self.scan_preflight_scope is not None:
+            index = self.scan_preflight_scope.bids_index
+            if index is not None and not index.is_current():
+                return None
+        diagnostics = dict(self.preflight.diagnostics)
+        required = diagnostics.get("required_memory_bytes")
+        if (
+            isinstance(required, bool)
+            or not isinstance(required, int)
+            or required < 0
+            or available is None
+            or required > available * RAM_WARNING_RATIO
+        ):
+            return None
+        command_bids_reader = self.bids_events_json_reader.for_command()
+        try:
+            for path in self.resource_reader.admitted_files:
+                self.resource_reader.assert_unchanged(
+                    path,
+                    purpose="cached Data Interpretation preview",
+                )
+            command_bids_reader.content_identities(scope.bids_events_json_files)
+        except (ApplicationError, OSError):
+            return None
+
+        diagnostics["available_memory_bytes"] = available
+        diagnostics["available_ram_bytes"] = available
+        diagnostics["required_to_available_ratio"] = (
+            float(required / available) if available else None
+        )
+        total = diagnostics.get("total_memory_bytes")
+        if isinstance(total, int) and not isinstance(total, bool):
+            diagnostics["used_memory_bytes"] = max(total - available, 0)
+        return replace(
+            self,
+            preflight=replace(self.preflight, diagnostics=diagnostics),
+            bids_events_json_reader=command_bids_reader,
+            resource_scope=scope,
+            admission_cache_reused=True,
+        )
+
+    def admitted_identities(
+        self, files: tuple[tuple[str, int, str], ...]
+    ) -> dict[str, dict[str, Any]]:
+        """Keep only hashes for files still covered by this admission."""
+        admitted_path_identities = {
+            normalized_path_identity(path)
+            for path in (
+                *self.resource_reader.admitted_files,
+                *self.bids_events_json_reader.admitted_files,
+            )
+        }
+        return {
+            path: {"file_bytes": size, "sha256": digest}
+            for path, size, digest in files
+            if normalized_path_identity(path) in admitted_path_identities
+            and size >= 0
+            and len(digest) == 64
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class InterpretationDiscoveryPlan:
     """Session and cache inputs captured during short command admission."""
@@ -36,8 +167,8 @@ class InterpretationDiscoveryPlan:
     application: PreparedCommandBoundary
     interpretation_identity: InterpretationSessionIdentity
     staged_state: StagedInterpretationSessionState
-    safe_preview_admissions: tuple[tuple[Any, Any], ...]
-    bids_dataset_indexes: tuple[tuple[str, Any], ...]
+    previous_files: tuple[tuple[str, int, str], ...] = field(repr=False)
+    safe_preview_admissions: tuple[tuple[_AdmissionKey, _PreviewResourceAdmission], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,45 +176,15 @@ class PreparedInterpretationDiscovery:
     """Detached review state and caches ready for one guarded publication."""
 
     plan: InterpretationDiscoveryPlan
-    message: str
-    diagnostics_json: str
-    safe_preview_admissions: tuple[tuple[Any, Any], ...]
-    bids_dataset_indexes: tuple[tuple[str, Any], ...]
+    safe_preview_admissions: tuple[tuple[_AdmissionKey, _PreviewResourceAdmission], ...]
     _staged_state: StagedInterpretationSessionState
+    _response: tuple[str, dict[str, Any]] = field(repr=False)
 
-    @classmethod
-    def create(
-        cls,
-        *,
-        plan: InterpretationDiscoveryPlan,
-        staged_state: StagedInterpretationSessionState,
-        message: str,
-        diagnostics: dict[str, Any],
-        safe_preview_admissions: dict[Any, Any],
-        bids_dataset_indexes: dict[str, Any],
-    ) -> PreparedInterpretationDiscovery:
-        normalized_message = str(message).strip()
-        if not normalized_message:
-            raise ValueError("prepared discovery message cannot be empty")
-        return cls(
-            plan=plan,
-            message=normalized_message,
-            diagnostics_json=json_dumps(
-                diagnostics,
-                sort_keys=True,
-                separators=(",", ":"),
-            ),
-            safe_preview_admissions=tuple(safe_preview_admissions.items()),
-            bids_dataset_indexes=tuple(bids_dataset_indexes.items()),
-            _staged_state=staged_state,
-        )
-
-    def handler_result(self) -> tuple[str, dict[str, Any]]:
-        return self.message, json_loads(self.diagnostics_json)
-
-    def take_staged_state(self) -> InterpretationSessionCheckpoint:
-        """Transfer isolated publication ownership to the live session."""
-        return self._staged_state.take()
+    def take(
+        self,
+    ) -> tuple[InterpretationSessionCheckpoint, tuple[str, dict[str, Any]]]:
+        """Release the detached response only once, together with its review."""
+        return self._staged_state.take(), self._response
 
 
 __all__ = [

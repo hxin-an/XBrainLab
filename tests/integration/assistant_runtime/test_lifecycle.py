@@ -231,6 +231,21 @@ class _RuntimeHarness:
     engines: list[_ControlledEngine]
     config: LLMConfig
 
+    def transcript(self, role: str) -> list[str]:
+        return [
+            message["content"]
+            for message in self.manager.chat_controller.messages
+            if message["role"] == role
+        ]
+
+    def wait_for_release(self, qtbot: Any) -> None:
+        qtbot.waitUntil(lambda: not self.runtime.turn_in_flight, timeout=WATCHDOG_MS)
+
+    def wait_for_chat_idle(self, qtbot: Any) -> None:
+        qtbot.waitUntil(
+            lambda: not self.manager.chat_controller.is_processing, timeout=WATCHDOG_MS
+        )
+
     @property
     def engine(self) -> _ControlledEngine:
         return self.engines[-1]
@@ -632,21 +647,14 @@ def test_rapid_product_submissions_admit_only_first_turn(
         harness.manager.handle_user_input("first queued request")
         harness.manager.handle_user_input("second queued request")
 
-        user_messages = [
-            message["content"]
-            for message in harness.manager.chat_controller.messages
-            if message["role"] == "user"
-        ]
+        user_messages = harness.transcript("user")
         assert user_messages == ["first queued request"]
         assert "previous request" in harness.panel.notice_label.text().lower()
 
         _wait_for_event(qtbot, harness.engine.generation_started)
         assert harness.engine.generation_calls == 1
         harness.engine.generation_release.set()
-        qtbot.waitUntil(
-            lambda: not harness.runtime.turn_in_flight,
-            timeout=WATCHDOG_MS,
-        )
+        harness.wait_for_release(qtbot)
 
 
 def test_generation_timeout_retains_turn_until_thread_exit_then_retry_succeeds(
@@ -705,11 +713,7 @@ def test_generation_timeout_retains_turn_until_thread_exit_then_retry_succeeds(
 
         assert len(admissions) == 1
         assert admissions[0].status is RuntimeCommandAdmissionStatus.BUSY
-        assert [
-            message["content"]
-            for message in harness.manager.chat_controller.messages
-            if message["role"] == "user"
-        ] == [first_request]
+        assert harness.transcript("user") == [first_request]
         assert harness.engine.generation_calls == 1
         assert harness.engine.max_active_generations == 1
 
@@ -718,18 +722,14 @@ def test_generation_timeout_retains_turn_until_thread_exit_then_retry_succeeds(
             lambda: _thread_has_stopped(generation_thread),
             timeout=WATCHDOG_MS,
         )
-        qtbot.waitUntil(lambda: not harness.runtime.turn_in_flight, timeout=WATCHDOG_MS)
+        harness.wait_for_release(qtbot)
         _drain_gui_turn(qtbot)
 
         assert len(error_spy) == 1
         assert "timed out" in error_spy[0][0].lower()
         assert len(terminal_spy) == 1
         assert terminal_spy[0][0].outcome == "generation_error"
-        assert [
-            message["content"]
-            for message in harness.manager.chat_controller.messages
-            if message["role"] == "assistant"
-        ] == [timeout_response]
+        assert harness.transcript("assistant") == [timeout_response]
         assert generation_thread not in ACTIVE_GENERATION_THREADS
         assert harness.engine.active_generations == 0
         assert harness.engine.max_active_generations == 1
@@ -744,19 +744,11 @@ def test_generation_timeout_retains_turn_until_thread_exit_then_retry_succeeds(
 
         harness.engine.generation_release.set()
         qtbot.waitUntil(lambda: len(terminal_spy) == 2, timeout=WATCHDOG_MS)
-        qtbot.waitUntil(lambda: not harness.runtime.turn_in_flight, timeout=WATCHDOG_MS)
+        harness.wait_for_release(qtbot)
 
         assert terminal_spy[1][0].outcome == "completed"
-        assert [
-            message["content"]
-            for message in harness.manager.chat_controller.messages
-            if message["role"] == "user"
-        ] == [first_request, retry_request]
-        assert [
-            message["content"]
-            for message in harness.manager.chat_controller.messages
-            if message["role"] == "assistant"
-        ] == [
+        assert harness.transcript("user") == [first_request, retry_request]
+        assert harness.transcript("assistant") == [
             timeout_response,
             (
                 "I inspected the requested EEG workflow. No application command "
@@ -783,10 +775,7 @@ def test_real_product_submission_uses_model_without_host_intent_preemption(
             lambda: len(harness.manager.chat_controller.messages) >= 2,
             timeout=WATCHDOG_MS,
         )
-        qtbot.waitUntil(
-            lambda: not harness.manager.chat_controller.is_processing,
-            timeout=WATCHDOG_MS,
-        )
+        harness.wait_for_chat_idle(qtbot)
 
         messages = harness.manager.chat_controller.messages
         assert messages[0] == {"role": "user", "content": "Train now."}
@@ -814,17 +803,12 @@ def test_real_product_stop_has_one_terminal_response_and_no_late_model_text(
             timeout=WATCHDOG_MS,
         )
         harness.panel.send_btn.click()
-        qtbot.waitUntil(
-            lambda: not harness.manager.chat_controller.is_processing,
-            timeout=WATCHDOG_MS,
-        )
+        harness.wait_for_chat_idle(qtbot)
         _drain_gui_turn(qtbot)
 
         messages = harness.manager.chat_controller.messages
         assert messages[0] == {"role": "user", "content": request}
-        assistant_messages = [
-            message["content"] for message in messages if message["role"] == "assistant"
-        ]
+        assistant_messages = harness.transcript("assistant")
         assert len(assistant_messages) == 1
         assert assistant_messages == [
             "Request cancelled. You can revise it or ask something else."
@@ -834,17 +818,10 @@ def test_real_product_stop_has_one_terminal_response_and_no_late_model_text(
         )
         assert harness.engine.cancel_calls == 1
         assert harness.runtime.turn_in_flight is False
-        assert [
-            message["content"]
-            for message in harness.manager.chat_controller.messages
-            if message["role"] == "user"
-        ] == [request]
+        assert harness.transcript("user") == [request]
 
         harness.engine.generation_release.set()
-        qtbot.waitUntil(
-            lambda: not harness.manager.chat_controller.is_processing,
-            timeout=WATCHDOG_MS,
-        )
+        harness.wait_for_chat_idle(qtbot)
         assert harness.engine.generation_calls == 1
 
 
@@ -871,25 +848,15 @@ def test_generation_failure_is_visible_releases_turn_and_allows_next_submission(
         assert harness.runtime.turn_in_flight is True
         harness.engine.generation_release.set()
 
-        qtbot.waitUntil(
-            lambda: not harness.runtime.turn_in_flight,
-            timeout=WATCHDOG_MS,
-        )
-        qtbot.waitUntil(
-            lambda: not harness.manager.chat_controller.is_processing,
-            timeout=WATCHDOG_MS,
-        )
+        harness.wait_for_release(qtbot)
+        harness.wait_for_chat_idle(qtbot)
         assert harness.engine.generation_calls == 1
 
         [terminal] = terminals
         assert terminal.outcome == (
             "empty_response" if fault == "empty_output" else "generation_error"
         )
-        [visible] = [
-            row["content"]
-            for row in harness.manager.chat_controller.messages
-            if row["role"] == "assistant"
-        ]
+        [visible] = harness.transcript("assistant")
         assert visible.strip() and "deterministic failure" not in visible
         qtbot.waitUntil(
             lambda: (bubble := latest_visible_bubble(harness.panel.transcript_view))
@@ -904,15 +871,8 @@ def test_generation_failure_is_visible_releases_turn_and_allows_next_submission(
             lambda: harness.engine.generation_calls == 2,
             timeout=WATCHDOG_MS,
         )
-        qtbot.waitUntil(
-            lambda: not harness.runtime.turn_in_flight,
-            timeout=WATCHDOG_MS,
-        )
-        assert [
-            message["content"]
-            for message in harness.manager.chat_controller.messages
-            if message["role"] == "user"
-        ] == [
+        harness.wait_for_release(qtbot)
+        assert harness.transcript("user") == [
             "request that fails in the worker",
             retry_request,
         ]
@@ -1216,7 +1176,7 @@ def test_model_switch_is_rejected_without_disturbing_active_generation(
         assert harness.runtime.turn_in_flight is True
 
         harness.engine.generation_release.set()
-        qtbot.waitUntil(lambda: not harness.runtime.turn_in_flight, timeout=WATCHDOG_MS)
+        harness.wait_for_release(qtbot)
 
 
 def test_close_during_model_load_stops_both_runtime_threads(

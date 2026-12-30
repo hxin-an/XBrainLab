@@ -24,6 +24,13 @@ the canonical manifest runner; do not invent a reduced full-dossier profile.
    next evidence tier automatically. A checkpoint does not end authorized work; follow
    [the handoff workflow](../../workflows/handoff-candidate.md) for CI, blockers and pre-merge notification.
 
+## Comparing implementations
+
+Use the same inputs, runtime and checks on isolated state. Compare published results and side
+effects, preserving order and logical identity when paths or generated IDs differ. Identify
+changed tests and skips. Report elapsed time and token use only where measured. A successful
+behavior comparison alone cannot establish lower maintenance cost.
+
 ## Interpretation
 
 - Dashboard PASS is engineering evidence, not product, thesis, scientific, or human acceptance.

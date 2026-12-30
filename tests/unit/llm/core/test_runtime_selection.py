@@ -134,126 +134,59 @@ def test_persisted_first_run_notice_is_not_copied_into_engine_config(
     )
 
 
-def test_resolver_fails_visibly_without_checking_catalog_fallbacks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary = LLMConfig.default_local_model_id()
-    unsupported_cached_model = "unsupported/cache-only-model"
-    config = _runtime_config(
-        monkeypatch,
-        model_id=primary,
-        ready_models={unsupported_cached_model},
-    )
-    readiness_calls: list[str | None] = []
-    monkeypatch.setattr(
-        config,
-        "has_local_model_cache",
-        lambda candidate=None: (
-            readiness_calls.append(candidate) or candidate == unsupported_cached_model
-        ),
-    )
-
-    resolution = AssistantRuntimeLaunchResolver().resolve(config)
-
-    assert resolution.available is False
-    assert resolution.launch_spec is None
-    assert resolution.failure is not None
-    assert resolution.failure.code is (
-        AssistantRuntimeSelectionFailureCode.RUNTIME_UNAVAILABLE
-    )
-    assert resolution.failure.requested_model_id == primary
-    assert primary in resolution.failure.message
-    assert unsupported_cached_model not in resolution.failure.message
-    assert readiness_calls == [primary]
-
-
 @pytest.mark.parametrize(
-    "legacy_model",
+    "kind,identifier,code",
     [
-        "microsoft/Phi-4-mini-instruct",
-        "microsoft/Phi-3.5-mini-instruct",
+        (
+            "missing",
+            LLMConfig.default_local_model_id(),
+            AssistantRuntimeSelectionFailureCode.RUNTIME_UNAVAILABLE,
+        ),
+        ("disabled", None, AssistantRuntimeSelectionFailureCode.RUNTIME_DISABLED),
+        *(
+            ("backend", name, AssistantRuntimeSelectionFailureCode.UNKNOWN_BACKEND)
+            for name in ("", "gemini", "unknown-runtime")
+        ),
+        *(
+            ("model", name, AssistantRuntimeSelectionFailureCode.UNKNOWN_MODEL)
+            for name in ("", "gpt-4o", "unknown/model")
+        ),
+        *(
+            ("retired", name, AssistantRuntimeSelectionFailureCode.UNKNOWN_MODEL)
+            for name in (
+                "microsoft/Phi-4-mini-instruct",
+                "microsoft/Phi-3.5-mini-instruct",
+            )
+        ),
     ],
 )
-def test_resolver_rejects_retired_phi_models_with_migration_message(
-    monkeypatch: pytest.MonkeyPatch,
-    legacy_model: str,
-) -> None:
+def test_unavailable_runtime_never_falls_back(monkeypatch, kind, identifier, code):
     config = _runtime_config(
-        monkeypatch,
-        model_id=legacy_model,
-        ready_models={legacy_model},
+        monkeypatch, model_id=identifier if kind == "retired" else None
     )
+    unsupported = "unsupported/cache-only-model"
+    checked = []
 
-    resolution = AssistantRuntimeLaunchResolver().resolve(config)
+    def cached(candidate=None):
+        checked.append(candidate)
+        return kind != "missing" or candidate == unsupported
 
-    assert resolution.available is False
-    assert resolution.launch_spec is None
-    assert resolution.failure is not None
-    assert resolution.failure.code is AssistantRuntimeSelectionFailureCode.UNKNOWN_MODEL
-    assert resolution.failure.requested_model_id == legacy_model
-    assert "no longer available" in resolution.failure.message
-    assert LLMConfig.default_local_model_id() in resolution.failure.message
-
-
-@pytest.mark.parametrize("backend_id", ["", "gemini", "unknown-runtime"])
-def test_resolver_typed_fails_unknown_backend_ids_without_defaulting(
-    monkeypatch: pytest.MonkeyPatch,
-    backend_id: str,
-) -> None:
-    config = _runtime_config(monkeypatch)
-
-    resolution = AssistantRuntimeLaunchResolver().resolve(
-        config,
-        requested_backend_id=backend_id,
+    monkeypatch.setattr(config, "has_local_model_cache", cached)
+    config.local_model_enabled = kind != "disabled"
+    overrides = (
+        {f"requested_{kind}_id": identifier} if kind in ("backend", "model") else {}
     )
-
-    assert resolution.available is False
-    assert resolution.launch_spec is None
-    assert resolution.failure is not None
-    assert resolution.failure.code is (
-        AssistantRuntimeSelectionFailureCode.UNKNOWN_BACKEND
-    )
-    assert resolution.failure.requested_backend_id == backend_id
-
-
-@pytest.mark.parametrize("model_id", ["", "gpt-4o", "unknown/model"])
-def test_resolver_typed_fails_unknown_model_ids_before_readiness(
-    monkeypatch: pytest.MonkeyPatch,
-    model_id: str,
-) -> None:
-    config = _runtime_config(monkeypatch)
-    readiness_calls: list[str | None] = []
-    monkeypatch.setattr(
-        config,
-        "has_local_model_cache",
-        lambda candidate=None: readiness_calls.append(candidate) or True,
-    )
-
-    resolution = AssistantRuntimeLaunchResolver().resolve(
-        config,
-        requested_model_id=model_id,
-    )
-
-    assert resolution.available is False
-    assert resolution.launch_spec is None
-    assert resolution.failure is not None
-    assert resolution.failure.code is (
-        AssistantRuntimeSelectionFailureCode.UNKNOWN_MODEL
-    )
-    assert resolution.failure.requested_model_id == model_id
-    assert readiness_calls == []
-
-
-def test_resolver_typed_fails_a_disabled_runtime(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = _runtime_config(monkeypatch)
-    config.local_model_enabled = False
-
-    resolution = AssistantRuntimeLaunchResolver().resolve(config)
-
-    assert resolution.available is False
-    assert resolution.failure is not None
-    assert resolution.failure.code is (
-        AssistantRuntimeSelectionFailureCode.RUNTIME_DISABLED
-    )
+    result = AssistantRuntimeLaunchResolver().resolve(config, **overrides)
+    assert not result.available and result.launch_spec is None
+    failure = result.failure
+    assert failure is not None and failure.code is code
+    if kind == "backend":
+        assert failure.requested_backend_id == identifier
+    elif kind != "disabled":
+        assert failure.requested_model_id == identifier
+    if kind == "retired":
+        assert "no longer available" in failure.message
+        assert LLMConfig.default_local_model_id() in failure.message
+    if kind == "missing":
+        assert identifier in failure.message and unsupported not in failure.message
+    assert checked == ([identifier] if kind == "missing" else [])

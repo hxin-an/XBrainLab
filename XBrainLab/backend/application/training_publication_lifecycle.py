@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from collections import OrderedDict
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from enum import Enum
-from threading import Condition, Lock, Thread, current_thread
-from time import monotonic
+from threading import Condition, Thread
 
 from XBrainLab.backend.training.state import (
     PostTrainingSaliencyStatus,
     TrainingLifecycleEvent,
+    TrainingRunIdentity,
 )
 from XBrainLab.backend.utils.logger import logger
+from XBrainLab.backend.utils.waiting import try_lock, wait_budget
 
 from .post_training_saliency import (
     PostCommandSaliencyNotificationBoundary,
@@ -21,11 +23,8 @@ from .post_training_saliency import (
     SaliencyTerminalNotification,
 )
 
-_TrainingTerminalKey = tuple[int, str | None, int | None]
-_TRAINING_TERMINAL_ATTEMPTS_PER_DRAIN = 2
-_TRAINING_TERMINAL_RETRY_INITIAL_SECONDS = 0.05
-_TRAINING_TERMINAL_RETRY_MAX_SECONDS = 0.4
-_TRAINING_TERMINAL_MAX_AUTONOMOUS_DRAINS = 3
+_TrainingTerminalKey = TrainingRunIdentity | int
+_RETRY_DELAYS = (0.05, 0.1, 0.2)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,15 +70,6 @@ class SaliencyTerminalDeliveryPlan:
             )
 
 
-@dataclass(frozen=True, slots=True)
-class _SaliencyTerminalDeliveryProgress:
-    """Acknowledgements already committed for one exact terminal status."""
-
-    status: PostTrainingSaliencyStatus
-    analysis_delivered: bool = False
-    visualization_delivered: bool = False
-
-
 class TrainingPublicationLifecycleCoordinator:
     """Own terminal publication identities, retries, and acknowledgements.
 
@@ -104,28 +94,21 @@ class TrainingPublicationLifecycleCoordinator:
         self._publish_training_analysis = publish_training_analysis
         self._publish_saliency_changed = publish_saliency_changed
 
-        self._training_lock = Lock()
-        self._training_condition = Condition(self._training_lock)
-        self._training_active: set[_TrainingTerminalKey] = set()
-        self._training_pending: dict[
-            _TrainingTerminalKey,
-            TrainingLifecycleEvent,
-        ] = {}
+        # A renderer weakref may fire during an allocation inside this condition.
+        self._condition = Condition()
+        self._training_pending = OrderedDict[
+            _TrainingTerminalKey, TrainingLifecycleEvent
+        ]()
         self._training_delivered: set[_TrainingTerminalKey] = set()
         self._training_draining = False
-        self._training_retry_owner: Thread | None = None
+        self._retry_running = False
         self._training_retry_count = 0
-        self._training_autonomous_retry_rounds = 0
-        self._training_retry_exhausted = False
+        self._retry_round = 0
         self._latest_training_publication_generation = 0
         self._closed = False
 
-        self._saliency_lock = Lock()
         self._pending_saliency_status: PostTrainingSaliencyStatus | None = None
-        self._saliency_progress: dict[
-            int,
-            _SaliencyTerminalDeliveryProgress,
-        ] = {}
+        self._analysis_delivered: PostTrainingSaliencyStatus | None = None
         self._saliency_boundary = PostCommandSaliencyNotificationBoundary(
             self.deliver_saliency_terminal
         )
@@ -137,251 +120,168 @@ class TrainingPublicationLifecycleCoordinator:
         """Retain and deliver one terminal identity after acknowledgement."""
         if not isinstance(event, TrainingLifecycleEvent):
             raise TypeError("training terminal publication is invalid")
-        key = self._training_key(event)
-        with self._training_lock:
+        key = event.outcome.run or event.token.generation
+        with self._condition:
             if self._closed:
                 return False
-            publication_generation = event.publication_generation
-            if (
-                publication_generation is not None
-                and publication_generation
-                < self._latest_training_publication_generation
-            ):
-                return True
-            if publication_generation is not None:
-                self._latest_training_publication_generation = max(
-                    self._latest_training_publication_generation,
-                    publication_generation,
-                )
-            if self._training_run_already_delivered_locked(event):
-                return True
+            generation = event.publication_generation
+            if generation is not None:
+                if generation < self._latest_training_publication_generation:
+                    return True
+                self._latest_training_publication_generation = generation
+            # Runs retain identity across token changes. Events without a
+            # trainer can only be identified by their token generation.
             if key in self._training_delivered:
                 return True
-            self._discard_superseded_pending_for_run_locked(event)
-            self._training_pending.setdefault(key, event)
-            self._reset_training_retry_budget_locked()
+            pending = self._training_pending.get(key)
+            if pending is None or (
+                event.token.generation >= pending.token.generation
+                and (generation or 0) >= (pending.publication_generation or 0)
+            ):
+                self._training_pending[key] = event
+            # Claim delivery in the same critical section as insertion. Waiters
+            # must never see a new event with neither a sender nor a retry.
+            self._retry_round = 0
             if self._training_draining:
                 return False
-        self.retry_training_terminal_delivery()
-        with self._training_lock:
-            return not self._closed and (
-                key in self._training_delivered or key not in self._training_pending
-            )
+            self._training_draining = True
+        self._drain()
+        with self._condition:
+            return not self._closed and key in self._training_delivered
+
+    def resume_training_delivery(self, _renderer: object = None) -> None:
+        """Renderer close or collection must not call observers on its stack."""
+        with self._condition:
+            if self._training_pending:
+                self._retry_round = 0
+                self._schedule_retry_locked()
 
     def retry_training_terminal_delivery(self) -> bool:
-        """Drain retained terminal publications with one bounded retry."""
-        with self._training_condition:
+        """New work and explicit acknowledgements renew the delayed attempts."""
+        return self._retry(renew=True)
+
+    def _retry(self, *, renew: bool) -> bool:
+        with self._condition:
             if self._closed:
                 return False
-            self._reset_training_retry_budget_locked()
-        return self._drain_training_terminal_delivery()
-
-    def _drain_training_terminal_delivery(self) -> bool:
-        """Attempt a bounded delivery pass without resetting retry policy."""
-        with self._training_condition:
-            if self._closed or self._training_draining:
+            if renew:
+                self._retry_round = 0
+            if self._training_draining:
                 return False
+            if not self._training_pending:
+                return True
             self._training_draining = True
-            self._training_condition.notify_all()
+        return self._drain()
 
-        attempts = 0
+    def _drain(self) -> bool:
         try:
-            while attempts < _TRAINING_TERMINAL_ATTEMPTS_PER_DRAIN:
-                with self._training_condition:
-                    if self._closed:
-                        return False
-                    pending = next(iter(self._training_pending.items()), None)
-                    if pending is None:
-                        return True
-                    key, event = pending
-                    self._training_active.add(key)
-
-                delivered = False
+            # Rotate failed runs so a missing acknowledgement cannot starve peers.
+            for _ in range(2):
+                with self._condition:
+                    if not self._training_pending:
+                        break
+                    key, event = next(iter(self._training_pending.items()))
                 try:
                     delivered = self._publish_training_terminal(event) is not False
                 except Exception:
                     logger.exception("Could not deliver terminal training publication")
-                attempts += 1
+                    delivered = False
 
-                with self._training_condition:
-                    self._training_active.discard(key)
-                    if delivered and not self._closed:
+                with self._condition:
+                    if self._closed:
+                        return False
+                    if delivered:
                         self._training_delivered.add(key)
-                        self._training_pending.pop(key, None)
-                    elif not self._closed and key in self._training_pending:
+                        del self._training_pending[key]
+                    else:
                         self._training_retry_count += 1
-                        event = self._training_pending.pop(key)
-                        self._training_pending[key] = event
-                    self._training_condition.notify_all()
-
-            with self._training_lock:
-                return not self._training_pending and not self._training_active
+                        self._training_pending.move_to_end(key)
+            with self._condition:
+                return not self._closed and not self._training_pending
         finally:
-            with self._training_condition:
+            with self._condition:
                 self._training_draining = False
-                self._ensure_training_retry_owner_locked()
-                self._training_condition.notify_all()
+                self._schedule_retry_locked()
+                self._condition.notify_all()
 
     def wait_for_training_delivery(self, timeout: float | None = None) -> bool:
-        """Wait for the bounded retry owner and any active drain to finish."""
-        deadline = None if timeout is None else monotonic() + max(0.0, timeout)
-        with self._training_condition:
-            self._ensure_training_retry_owner_locked()
-            while True:
-                if (
-                    not self._training_pending
-                    and not self._training_active
-                    and not self._training_draining
-                    and self._training_retry_owner is None
-                ):
-                    return True
-                if (
-                    self._training_pending
-                    and not self._training_draining
-                    and self._training_retry_owner is None
-                ):
-                    return False
-                remaining = (
-                    None if deadline is None else max(0.0, deadline - monotonic())
-                )
-                if remaining == 0.0:
-                    return False
-                self._training_condition.wait(timeout=remaining)
+        """Observe the active pass and delayed attempts without restarting either."""
+        remaining = wait_budget(timeout)
+        with try_lock(self._condition, remaining()) as acquired:
+            idle = acquired and self._condition.wait_for(
+                lambda: not self._training_draining and not self._retry_running,
+                timeout=remaining(),
+            )
+            return idle and not self._training_pending
 
-    def _ensure_training_retry_owner_locked(self) -> None:
-        """Start at most one delayed owner for retained training publications."""
+    def _schedule_retry_locked(self) -> None:
         if (
-            self._closed
-            or not self._training_pending
-            or self._training_retry_owner is not None
-            or self._training_retry_exhausted
+            not self._training_pending
+            or self._training_draining
+            or self._retry_running
+            or self._retry_round >= len(_RETRY_DELAYS)
         ):
             return
-        owner = Thread(
-            target=self._run_training_retry_owner,
-            name="xbrainlab-training-publication-retry",
-            daemon=True,
-        )
-        self._training_retry_owner = owner
+        # Claim before construction, which can trigger a renderer weakref.
+        self._retry_running = True
         try:
-            owner.start()
+            Thread(
+                target=self._retry_pending,
+                name="xbrainlab-training-publication-retry",
+                daemon=True,
+            ).start()
         except Exception:
-            self._training_retry_owner = None
-            self._training_retry_exhausted = True
-            self._training_condition.notify_all()
+            self._retry_running = False
+            self._retry_round = len(_RETRY_DELAYS)
+            self._condition.notify_all()
             logger.exception(
                 "Could not start terminal training publication retry owner"
             )
 
-    def _run_training_retry_owner(self) -> None:
-        """Retry retained work with finite exponential backoff."""
-        owner = current_thread()
+    def _retry_pending(self) -> None:
         try:
             while True:
-                with self._training_condition:
-                    if self._closed or not self._training_pending:
-                        self._release_training_retry_owner_locked(owner)
+                with self._condition:
+                    if self._retry_round >= len(_RETRY_DELAYS):
                         return
-                    if (
-                        self._training_autonomous_retry_rounds
-                        >= _TRAINING_TERMINAL_MAX_AUTONOMOUS_DRAINS
+                    if self._condition.wait_for(
+                        lambda: not self._training_pending,
+                        timeout=_RETRY_DELAYS[self._retry_round],
                     ):
-                        self._training_retry_exhausted = True
-                        self._release_training_retry_owner_locked(owner)
                         return
-                    delay = min(
-                        _TRAINING_TERMINAL_RETRY_INITIAL_SECONDS
-                        * (2**self._training_autonomous_retry_rounds),
-                        _TRAINING_TERMINAL_RETRY_MAX_SECONDS,
-                    )
-                    retry_at = monotonic() + delay
-                    while self._training_pending and not self._closed:
-                        remaining = retry_at - monotonic()
-                        if remaining <= 0.0:
-                            break
-                        self._training_condition.wait(timeout=remaining)
-                    if self._closed or not self._training_pending:
-                        self._release_training_retry_owner_locked(owner)
-                        return
-                    self._training_autonomous_retry_rounds += 1
-                self._drain_training_terminal_delivery()
+                    self._retry_round += 1
+                self._retry(renew=False)
         finally:
-            with self._training_condition:
-                self._release_training_retry_owner_locked(owner)
-
-    def _release_training_retry_owner_locked(self, owner: Thread) -> None:
-        if self._training_retry_owner is owner:
-            self._training_retry_owner = None
-        self._training_condition.notify_all()
-
-    def _reset_training_retry_budget_locked(self) -> None:
-        self._training_autonomous_retry_rounds = 0
-        self._training_retry_exhausted = False
+            with self._condition:
+                self._retry_running = False
+                # A new publication or renderer release can race worker exit.
+                self._schedule_retry_locked()
+                self._condition.notify_all()
 
     def training_delivery_state(self) -> TrainingTerminalDeliveryState:
         """Return an immutable ledger summary without exposing internal sets."""
-        with self._training_lock:
+        with self._condition:
             return TrainingTerminalDeliveryState(
-                active_count=len(self._training_active),
+                active_count=int(self._training_draining),
                 pending_count=len(self._training_pending),
                 delivered_count=len(self._training_delivered),
                 retry_count=self._training_retry_count,
                 latest_publication_generation=(
                     self._latest_training_publication_generation
                 ),
-                retry_owner_active=self._training_retry_owner is not None,
-                retry_exhausted=self._training_retry_exhausted,
+                retry_owner_active=self._retry_running,
+                retry_exhausted=self._closed
+                or (
+                    bool(self._training_pending)
+                    and not self._retry_running
+                    and self._retry_round >= len(_RETRY_DELAYS)
+                ),
                 closed=self._closed,
             )
 
-    @staticmethod
-    def _training_key(event: TrainingLifecycleEvent) -> _TrainingTerminalKey:
-        run = event.outcome.run
-        return (
-            event.token.generation,
-            run.trainer_id if run is not None else None,
-            run.run_id if run is not None else None,
-        )
-
-    def _discard_superseded_pending_for_run_locked(
-        self,
-        event: TrainingLifecycleEvent,
-    ) -> None:
-        """Retire older revisions once the same run has newer terminal truth."""
-        run = event.outcome.run
-        publication_generation = event.publication_generation
-        if run is None or publication_generation is None:
-            return
-        superseded = [
-            key
-            for key, pending in self._training_pending.items()
-            if pending.outcome.run is not None
-            and pending.outcome.run.trainer_id == run.trainer_id
-            and pending.outcome.run.run_id == run.run_id
-            and pending.publication_generation is not None
-            and pending.publication_generation < publication_generation
-            and pending.token.generation <= event.token.generation
-        ]
-        for key in superseded:
-            self._training_pending.pop(key, None)
-
-    def _training_run_already_delivered_locked(
-        self,
-        event: TrainingLifecycleEvent,
-    ) -> bool:
-        run = event.outcome.run
-        if run is None:
-            return False
-        return any(
-            trainer_id == run.trainer_id and run_id == run.run_id
-            for _generation, trainer_id, run_id in self._training_delivered
-        )
-
-    @contextmanager
-    def capture_saliency_notifications(self) -> Iterator[None]:
+    def capture_saliency_notifications(self) -> AbstractContextManager[None]:
         """Commit nested saliency notifications at the outer command boundary."""
-        with self._saliency_boundary.capture():
-            yield
+        return self._saliency_boundary.capture()
 
     def publish_saliency_terminal(
         self,
@@ -421,24 +321,20 @@ class TrainingPublicationLifecycleCoordinator:
             or not status.phase.terminal
         ):
             return False
-        with self._saliency_lock:
+        with self._condition:
             pending = self._pending_saliency_status
             if pending is not None and pending.generation > status.generation:
                 return False
-            if pending is None or pending.generation < status.generation:
-                stale_generations = [
-                    generation
-                    for generation in self._saliency_progress
-                    if generation < status.generation
-                ]
-                for generation in stale_generations:
-                    self._saliency_progress.pop(generation, None)
+            if self._closed:
+                return False
+            if self._analysis_delivered != status:
+                self._analysis_delivered = None
             self._pending_saliency_status = status
         return True
 
     def pending_saliency_terminal(self) -> PostTrainingSaliencyStatus | None:
         """Return the exact terminal identity still awaiting delivery."""
-        with self._saliency_lock:
+        with self._condition:
             return self._pending_saliency_status
 
     def discard_saliency_terminal(
@@ -446,29 +342,31 @@ class TrainingPublicationLifecycleCoordinator:
         status: PostTrainingSaliencyStatus,
     ) -> None:
         """Discard one exact identity without erasing a concurrent newer run."""
-        with self._saliency_lock:
+        with self._condition:
             if self._pending_saliency_status == status:
                 self._pending_saliency_status = None
-            self._saliency_progress.pop(status.generation, None)
+            if self._analysis_delivered == status:
+                self._analysis_delivered = None
 
     def stage_saliency_notification(
         self,
         notification: SaliencyTerminalNotification,
     ) -> bool:
-        """Reserve and queue one notification without losing retry ownership."""
-        if not self._saliency_boundary.reserve(notification):
-            if self.has_delivered_saliency_generation(notification.status.generation):
-                self.discard_saliency_terminal(notification.status)
-                return True
-            self._saliency_boundary.retry_pending()
-            return False
+        """A duplicate can wake a failed delivery without staging it again."""
         try:
-            self._saliency_boundary.publish_reserved(notification)
+            staged = self._saliency_boundary.stage(notification)
         except Exception:
-            self._saliency_boundary.release(notification)
             logger.exception("Could not queue terminal saliency notification")
             return False
-        return self.has_delivered_saliency_generation(notification.status.generation)
+        delivered = self.has_delivered_saliency_generation(
+            notification.status.generation
+        )
+        if not staged:
+            if delivered:
+                self.discard_saliency_terminal(notification.status)
+            else:
+                self._saliency_boundary.retry_pending()
+        return delivered
 
     def deliver_saliency_terminal(
         self,
@@ -486,8 +384,12 @@ class TrainingPublicationLifecycleCoordinator:
         if plan.disposition is SaliencyTerminalDeliveryDisposition.RETRY:
             return False
 
-        progress = self._saliency_delivery_progress(notification.status)
-        if not progress.analysis_delivered:
+        # SaliencyDelivery serializes callbacks. Only the first acknowledgement
+        # can survive a failed attempt, since visualization completes delivery.
+        status = notification.status
+        with self._condition:
+            analysis_delivered = self._analysis_delivered == status
+        if not analysis_delivered:
             analysis_event = plan.analysis_event
             if not isinstance(analysis_event, TrainingLifecycleEvent):
                 raise RuntimeError(
@@ -495,52 +397,14 @@ class TrainingPublicationLifecycleCoordinator:
                 )
             if self._publish_training_analysis(analysis_event) is False:
                 return False
-            self._mark_saliency_progress(
-                notification.status,
-                analysis_delivered=True,
-            )
+            with self._condition:
+                if not self._closed and self._pending_saliency_status in (None, status):
+                    self._analysis_delivered = status
 
-        progress = self._saliency_delivery_progress(notification.status)
-        if not progress.visualization_delivered:
-            if self._publish_saliency_changed(notification) is False:
-                return False
-            self._mark_saliency_progress(
-                notification.status,
-                visualization_delivered=True,
-            )
-
-        self.discard_saliency_terminal(notification.status)
+        if self._publish_saliency_changed(notification) is False:
+            return False
+        self.discard_saliency_terminal(status)
         return True
-
-    def _saliency_delivery_progress(
-        self,
-        status: PostTrainingSaliencyStatus,
-    ) -> _SaliencyTerminalDeliveryProgress:
-        with self._saliency_lock:
-            progress = self._saliency_progress.get(status.generation)
-            if progress is None or progress.status != status:
-                progress = _SaliencyTerminalDeliveryProgress(status=status)
-                self._saliency_progress[status.generation] = progress
-            return progress
-
-    def _mark_saliency_progress(
-        self,
-        status: PostTrainingSaliencyStatus,
-        *,
-        analysis_delivered: bool = False,
-        visualization_delivered: bool = False,
-    ) -> None:
-        with self._saliency_lock:
-            progress = self._saliency_progress.get(status.generation)
-            if progress is None or progress.status != status:
-                return
-            self._saliency_progress[status.generation] = replace(
-                progress,
-                analysis_delivered=(progress.analysis_delivered or analysis_delivered),
-                visualization_delivered=(
-                    progress.visualization_delivered or visualization_delivered
-                ),
-            )
 
     def has_delivered_saliency_generation(self, generation: int) -> bool:
         """Return whether public callbacks acknowledged this generation."""
@@ -554,19 +418,13 @@ class TrainingPublicationLifecycleCoordinator:
         """Wait until no committed saliency notification needs acknowledgement."""
         return self._saliency_boundary.wait_for_idle(timeout=timeout)
 
-    def discard_pending(self) -> None:
-        """Compatibility alias for permanent lifecycle close."""
-        self.close()
-
     def close(self) -> None:
         """Fence new delivery without waiting on externally owned callbacks."""
-        with self._training_condition:
+        with self._condition:
             self._closed = True
             self._training_pending.clear()
-            self._training_retry_exhausted = True
-            self._training_retry_owner = None
-            self._training_condition.notify_all()
-        with self._saliency_lock:
+            self._retry_running = False
+            self._condition.notify_all()
             self._pending_saliency_status = None
-            self._saliency_progress.clear()
+            self._analysis_delivered = None
         self._saliency_boundary.discard_pending()

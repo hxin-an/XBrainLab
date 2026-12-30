@@ -19,7 +19,10 @@ from XBrainLab.backend.training.record import (
 )
 from XBrainLab.backend.training.state_tracker import TrainingStateTracker
 from XBrainLab.backend.utils import set_seed
-from XBrainLab.backend.utils.filesystem_identity import filesystem_safe_identity
+from XBrainLab.backend.utils.filesystem_identity import (
+    StableDirectoryIdentity,
+    filesystem_safe_identity,
+)
 
 epoch_template = plan_fixtures.epoch_template
 epochs = plan_fixtures.epochs
@@ -506,3 +509,100 @@ def test_failed_reopen_preserves_one_complete_generation(train_record, name, fai
     assert train_record.criterion is criterion
     assert train_record.eval_record is previous
     assert train_record.evaluation_records is previous_store
+
+
+@pytest.mark.parametrize("published", ["Epoch-1-model", "eval.npz", "eval"])
+def test_completed_training_never_unlinks_a_published_temporary(
+    tmp_path, monkeypatch, published
+):
+    plan = plan_fixtures.tiny_cpu_plan(tmp_path, "completed")
+    (record,) = plan.get_plans()
+    moved = set()
+    replace = StableDirectoryIdentity.replace_entry
+    unlink = StableDirectoryIdentity.unlink_entry
+
+    def track_replace(identity, source, target):
+        replace(identity, source, target)
+        if Path(target).name == published:
+            moved.add(source)
+
+    def reject_reused_name(identity, path, *, missing_ok):
+        if path in moved:
+            raise PermissionError("temporary name no longer belongs to this write")
+        unlink(identity, path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(StableDirectoryIdentity, "replace_entry", track_replace)
+    monkeypatch.setattr(StableDirectoryIdentity, "unlink_entry", reject_reused_name)
+    plan.train()
+    assert moved
+    assert plan.error is None
+    assert record.is_finished()
+    record.eval_record = None
+    record.evaluation_records = {}
+    record.load()
+    assert record.is_finished()
+    assert record.get_available_evaluation_splits() == ["test", "training"]
+
+
+def test_second_completion_cannot_mix_old_primary_with_new_predictions(train_record):
+    original = {"test": eval_for("test", 1), "training": eval_for("training", 2)}
+    train_record.complete_evaluation(original, primary_split="test")
+    with pytest.raises(ValueError, match="already published"):
+        train_record.complete_evaluation(
+            {"test": eval_for("test", 3), "training": eval_for("training", 4)},
+            primary_split="test",
+        )
+    assert train_record.get_eval_record() is original["test"]
+    train_record.load()
+    for split, expected in original.items():
+        loaded = train_record.get_evaluation_record_for_split(split)
+        np.testing.assert_array_equal(loaded.label, expected.label)
+
+
+def test_incomplete_evaluation_preserves_saved_training_progress(train_record):
+    train_record.update_train({RecordKey.LOSS: 0.25})
+    train_record.step()
+    train_record.export_checkpoint()
+    eval_for("training").export(
+        train_record.target_path,
+        artifact_basename="eval-training",
+        requires_primary=True,
+    )
+    train_record.epoch = 0
+    train_record.load()
+    assert train_record.epoch == 1
+    assert not train_record.is_finished()
+    assert train_record.get_available_evaluation_splits() == []
+
+
+@pytest.mark.parametrize("retry_primary", ["test", "validation"])
+def test_retry_cannot_reuse_a_failed_split_prediction(
+    train_record, monkeypatch, retry_primary
+):
+    replace = StableDirectoryIdentity.replace_entry
+
+    def fail_primary(identity, source, target):
+        if Path(target).name == "eval":
+            raise OSError("primary failed")
+        replace(identity, source, target)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(StableDirectoryIdentity, "replace_entry", fail_primary)
+        with pytest.raises(OSError, match="primary failed"):
+            train_record.complete_evaluation(
+                {"test": eval_for("test", 1), "validation": eval_for("validation", 2)},
+                primary_split="test",
+            )
+    with pytest.raises(ValueError, match="unpublished"):
+        train_record.complete_evaluation(
+            {retry_primary: eval_for(retry_primary, 3)}, primary_split=retry_primary
+        )
+    train_record.load()
+    assert train_record.get_available_evaluation_splits() == []
+
+    fresh = {"test": eval_for("test", 4), "validation": eval_for("validation", 5)}
+    train_record.complete_evaluation(fresh, primary_split="test")
+    train_record.load()
+    for split, expected in fresh.items():
+        saved = train_record.get_saved_evaluation_record(split)
+        np.testing.assert_array_equal(saved.label, expected.label)

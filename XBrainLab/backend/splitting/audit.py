@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
@@ -18,8 +18,12 @@ from XBrainLab.backend.supervised_readiness import (
 from XBrainLab.backend.utils.logger import logger
 
 from ..dataset.dataset import Dataset
-from ..dataset.epochs import EpochWindowProvenance, is_opaque_source_recording_id
-from .config import DataSplittingConfig
+from ..dataset.epochs import (
+    Epochs,
+    EpochWindowProvenance,
+    is_opaque_source_recording_id,
+)
+from .config import DataSplitter, DataSplittingConfig
 from .options import SplitByType, ValSplitByType
 
 EPOCH_WINDOW_INTERVAL_SEMANTICS = "half-open [start, end) samples"
@@ -56,20 +60,21 @@ def _partitions(dataset: Dataset) -> dict[str, np.ndarray]:
 
 def split_protocols_for_config(config: DataSplittingConfig) -> dict[str, str]:
     """Describe the requested audit scope for each enabled split rule."""
-    protocols = {"test": _split_protocol_for_rule(config.test_rule)}
+    protocols = {"test": f"{_group_key(config.test_rule)}-wise"}
     validation_rule = config.validation_rule
     if validation_rule is not None:
-        protocols["validation"] = _split_protocol_for_rule(validation_rule)
+        protocols["validation"] = f"{_group_key(validation_rule)}-wise"
     return protocols
 
 
-def _split_protocol_for_rule(rule: Any) -> str:
-    split_type = getattr(rule, "split_type", None)
+def _group_key(rule: DataSplitter) -> str:
+    """Test and validation use separate enums but share group identities."""
+    split_type = rule.split_type
     if split_type in {SplitByType.SUBJECT, ValSplitByType.SUBJECT}:
-        return "subject-wise"
+        return "subject"
     if split_type in {SplitByType.SESSION, ValSplitByType.SESSION}:
-        return "session-wise"
-    return "trial-wise"
+        return "session"
+    return "trial"
 
 
 @dataclass(frozen=True)
@@ -128,8 +133,8 @@ def materialization_digest(datasets: Iterable[Dataset]) -> str:
 def split_preview_rows(
     datasets: Iterable[Dataset],
     *,
-    test_rule: Any,
-    validation_rule: Any | None,
+    test_rule: DataSplitter,
+    validation_rule: DataSplitter | None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for dataset in datasets:
@@ -144,9 +149,10 @@ def split_preview_rows(
             epoch_data, all_mask, dataset.test_mask, all_labels, names, test_rule
         )
         validation_scope = all_mask
-        if validation_rule is not None and _rule_value(
-            validation_rule, "split_type"
-        ) != _rule_value(test_rule, "split_type"):
+        if (
+            validation_rule is not None
+            and validation_rule.split_type.value != test_rule.split_type.value
+        ):
             validation_scope = all_mask & ~dataset.test_mask
         validation = _partition_evidence(
             epoch_data,
@@ -210,12 +216,12 @@ def blocking_split_audit_issues(
 
 
 def _partition_evidence(
-    epoch_data: Any,
+    epoch_data: Epochs,
     scope_mask: np.ndarray,
     partition_mask: np.ndarray,
     all_labels: list[int],
     label_names: Mapping[Any, str],
-    rule: Any | None,
+    rule: DataSplitter | None,
 ) -> dict[str, Any]:
     if rule is None:
         return {
@@ -225,12 +231,14 @@ def _partition_evidence(
             "requested_value": None,
             "missing_class_names": [],
         }
-    split_type = _rule_value(rule, "split_type")
+    key = _group_key(rule)
     return {
-        "scope_group_count": _group_count(epoch_data, scope_mask, split_type),
-        "selected_group_count": _group_count(epoch_data, partition_mask, split_type),
-        "requested_unit": _rule_value(rule, "split_unit"),
-        "requested_value": _rule_value(rule, "value"),
+        "scope_group_count": len(set(_group_values(epoch_data, scope_mask, key))),
+        "selected_group_count": len(
+            set(_group_values(epoch_data, partition_mask, key))
+        ),
+        "requested_unit": rule.split_unit.value if rule.split_unit else None,
+        "requested_value": rule.value_var,
         "missing_class_names": _missing_label_names(
             epoch_data, partition_mask, all_labels, label_names
         ),
@@ -278,11 +286,7 @@ def audit_dataset_splits(
 
         issues.extend(_class_coverage_issues(dataset))
         issues.extend(
-            _group_leakage_issues(
-                dataset,
-                protocol=protocol,
-                protocols=protocols,
-            )
+            _group_leakage_issues(dataset, protocol=protocol, protocols=protocols)
         )
         issues.extend(
             _epoch_window_leakage_issues(
@@ -308,32 +312,6 @@ def _unique_ints(values: np.ndarray) -> list[int]:
     return [int(value) for value in sorted(set(np.asarray(values).tolist()))]
 
 
-def _epoch_window_provenance(
-    dataset: Dataset,
-) -> tuple[list[EpochWindowProvenance | None], int]:
-    """Return provenance aligned to dataset epoch indices and reported count."""
-    expected_count = len(np.asarray(dataset.train_mask))
-    epoch_data = dataset.get_epoch_data()
-    getter = getattr(epoch_data, "get_epoch_window_provenance", None)
-    if not callable(getter):
-        return [None] * expected_count, 0
-
-    try:
-        raw_reported = getter()
-        if not isinstance(raw_reported, Iterable):
-            return [None] * expected_count, 0
-        reported = list(raw_reported)
-    except Exception:
-        logger.debug("Failed to read epoch-window provenance", exc_info=True)
-        return [None] * expected_count, 0
-
-    aligned: list[EpochWindowProvenance | None] = []
-    for index in range(expected_count):
-        item = reported[index] if index < len(reported) else None
-        aligned.append(item if _is_valid_epoch_window(item) else None)
-    return aligned, len(reported)
-
-
 def _is_valid_epoch_window(value: Any) -> bool:
     return (
         isinstance(value, EpochWindowProvenance)
@@ -353,93 +331,88 @@ def _epoch_window_leakage_issues(
     protocol: str,
     protocols: Mapping[str, str] | None = None,
 ) -> list[SplitAuditIssue]:
-    provenance, reported_count = _epoch_window_provenance(dataset)
-    partition_indices = set().union(*partitions.values())
-    unavailable_indices = [
-        index
-        for index in sorted(partition_indices)
-        if provenance[index] is None
-        or not cast(
-            EpochWindowProvenance,
-            provenance[index],
-        ).source_coordinates_verified
-    ]
-    issues: list[SplitAuditIssue] = []
-    if unavailable_indices:
-        trial_indices, trial_protocol = _trial_protocol_epoch_indices(
-            partitions,
-            protocol=protocol,
-            protocols=protocols,
-        )
-        unavailable_trial_indices = [
-            index for index in unavailable_indices if index in trial_indices
-        ]
-        unavailable_nontrial_indices = [
-            index for index in unavailable_indices if index not in trial_indices
-        ]
-        if unavailable_trial_indices:
-            issues.append(
-                _missing_epoch_window_issue(
-                    dataset,
-                    indices=unavailable_trial_indices,
-                    scope_indices=trial_indices,
-                    provenance=provenance,
-                    reported_count=reported_count,
-                    protocol=trial_protocol or "trial-wise",
-                    severity="error",
-                )
-            )
-        if unavailable_nontrial_indices:
-            issues.append(
-                _missing_epoch_window_issue(
-                    dataset,
-                    indices=unavailable_nontrial_indices,
-                    scope_indices=partition_indices - trial_indices,
-                    provenance=provenance,
-                    reported_count=reported_count,
-                    protocol=protocol,
-                    severity="warning",
-                )
-            )
+    epoch_data = dataset.get_epoch_data()
+    try:
+        reported = tuple(epoch_data.get_epoch_window_provenance())
+    except Exception:
+        logger.debug("Failed to read epoch-window provenance", exc_info=True)
+        reported = ()
 
-    split_windows = _split_epoch_windows(partitions, provenance)
-    for left_name, right_name in _PARTITION_PAIRS:
-        overlaps: list[dict[str, Any]] = []
-        common_sources = sorted(
-            set(split_windows[left_name]) & set(split_windows[right_name]),
+    # Individual datasets share the cohort provenance. Only index the epochs
+    # in this dataset and keep missing coordinates distinct from unverified ones.
+    missing_indices: set[int] = set()
+    unavailable: set[int] = set()
+    split_windows: dict[str, dict[str, list[_Window]]] = {}
+    for role, indices in partitions.items():
+        by_source: dict[str, list[_Window]] = {}
+        for index in indices:
+            item = reported[index] if index < len(reported) else None
+            if item is None or not _is_valid_epoch_window(item):
+                missing_indices.add(index)
+                unavailable.add(index)
+            elif not item.source_coordinates_verified:
+                unavailable.add(index)
+            else:
+                by_source.setdefault(item.source_recording_id, []).append(
+                    (item.window_start_sample, item.window_end_sample_exclusive, index)
+                )
+        for windows in by_source.values():
+            windows.sort()
+        split_windows[role] = by_source
+
+    issues: list[SplitAuditIssue] = []
+    if unavailable:
+        partition_indices = set().union(*partitions.values())
+        trial_indices, trial_protocol = _trial_protocol_epoch_indices(
+            partitions, protocol=protocol, protocols=protocols
         )
-        for source_id in common_sources:
-            pair = _first_epoch_window_overlap(
-                split_windows[left_name][source_id],
-                split_windows[right_name][source_id],
-            )
+        for scope, selected, severity in (
+            (trial_indices, trial_protocol or "trial-wise", "error"),
+            (partition_indices - trial_indices, protocol, "warning"),
+        ):
+            if missing := sorted(unavailable & scope):
+                issues.append(
+                    _missing_epoch_window_issue(
+                        dataset,
+                        indices=missing,
+                        scope_indices=scope,
+                        missing_count=len(missing_indices & scope),
+                        reported_count=len(reported),
+                        protocol=selected,
+                        severity=severity,
+                    )
+                )
+
+    issues.extend(_overlap_issues(dataset, split_windows))
+    return issues
+
+
+# Sort by half-open interval then original epoch index for stable diagnostics.
+_Window = tuple[int, int, int]
+
+
+def _overlap_issues(
+    dataset: Dataset,
+    split_windows: dict[str, dict[str, list[_Window]]],
+) -> Iterable[SplitAuditIssue]:
+    for left_name, right_name in _PARTITION_PAIRS:
+        left = split_windows[left_name]
+        right = split_windows[right_name]
+        overlaps: list[dict[str, Any]] = []
+        for source_id in sorted(left.keys() & right.keys()):
+            pair = _first_epoch_window_overlap(left[source_id], right[source_id])
             if pair is None:
                 continue
-            left, right = pair
+            (start_a, end_a, index_a), (start_b, end_b, index_b) = pair
             overlaps.append(
                 {
                     "source_recording_id": source_id,
-                    "left_epoch_index": left[0],
-                    "right_epoch_index": right[0],
-                    "left_window": [
-                        left[1].window_start_sample,
-                        left[1].window_end_sample_exclusive,
-                    ],
-                    "right_window": [
-                        right[1].window_start_sample,
-                        right[1].window_end_sample_exclusive,
-                    ],
-                    "overlap_window": [
-                        max(
-                            left[1].window_start_sample,
-                            right[1].window_start_sample,
-                        ),
-                        min(
-                            left[1].window_end_sample_exclusive,
-                            right[1].window_end_sample_exclusive,
-                        ),
-                    ],
-                },
+                    "left_epoch_index": index_a,
+                    "right_epoch_index": index_b,
+                    "left_window": [start_a, end_a],
+                    "right_window": [start_b, end_b],
+                    "overlap_window": [max(start_a, start_b), min(end_a, end_b)],
+                }
             )
             if len(overlaps) >= MAX_DIAGNOSTIC_INDICES:
                 break
@@ -452,26 +425,23 @@ def _epoch_window_leakage_issues(
                     for index_key in ("left_epoch_index", "right_epoch_index")
                 },
             )
-            issues.append(
-                SplitAuditIssue(
-                    dataset_name=dataset.get_name(),
-                    severity="error",
-                    message=(
-                        f"{left_name} and {right_name} epoch windows overlap "
-                        "within the same source recording; this is temporal "
-                        "data leakage."
-                    ),
-                    indices=indices,
-                    details={
-                        "kind": "epoch_window_overlap",
-                        "left_split": left_name,
-                        "right_split": right_name,
-                        "interval_semantics": EPOCH_WINDOW_INTERVAL_SEMANTICS,
-                        "overlaps": overlaps,
-                    },
+            yield SplitAuditIssue(
+                dataset_name=dataset.get_name(),
+                severity="error",
+                message=(
+                    f"{left_name} and {right_name} epoch windows overlap "
+                    "within the same source recording; this is temporal "
+                    "data leakage."
                 ),
+                indices=indices,
+                details={
+                    "kind": "epoch_window_overlap",
+                    "left_split": left_name,
+                    "right_split": right_name,
+                    "interval_semantics": EPOCH_WINDOW_INTERVAL_SEMANTICS,
+                    "overlaps": overlaps,
+                },
             )
-    return issues
 
 
 def _trial_protocol_epoch_indices(
@@ -495,13 +465,12 @@ def _missing_epoch_window_issue(
     *,
     indices: list[int],
     scope_indices: set[int],
-    provenance: list[EpochWindowProvenance | None],
+    missing_count: int,
     reported_count: int,
     protocol: str,
     severity: str,
 ) -> SplitAuditIssue:
     displayed_indices = indices[:MAX_DIAGNOSTIC_INDICES]
-    missing_count = sum(provenance[index] is None for index in indices)
     unverified_count = len(indices) - missing_count
     trial_wise = severity == "error"
     return SplitAuditIssue(
@@ -524,7 +493,7 @@ def _missing_epoch_window_issue(
             "protocol": protocol,
             "interval_semantics": EPOCH_WINDOW_INTERVAL_SEMANTICS,
             "epoch_count": len(scope_indices),
-            "total_epoch_count": len(provenance),
+            "total_epoch_count": len(dataset.train_mask),
             "reported_count": reported_count,
             "available_count": len(scope_indices) - len(indices),
             "missing_count": missing_count,
@@ -535,63 +504,19 @@ def _missing_epoch_window_issue(
     )
 
 
-def _split_epoch_windows(
-    partitions: dict[str, set[int]],
-    provenance: list[EpochWindowProvenance | None],
-) -> dict[str, dict[str, list[tuple[int, EpochWindowProvenance]]]]:
-    result: dict[str, dict[str, list[tuple[int, EpochWindowProvenance]]]] = {}
-    for split_name, indices in partitions.items():
-        by_source: dict[str, list[tuple[int, EpochWindowProvenance]]] = {}
-        for index in sorted(indices):
-            item = provenance[index]
-            if item is None or not item.source_coordinates_verified:
-                continue
-            by_source.setdefault(item.source_recording_id, []).append((index, item))
-        result[split_name] = by_source
-    return result
-
-
 def _first_epoch_window_overlap(
-    left: list[tuple[int, EpochWindowProvenance]],
-    right: list[tuple[int, EpochWindowProvenance]],
-) -> (
-    tuple[
-        tuple[int, EpochWindowProvenance],
-        tuple[int, EpochWindowProvenance],
-    ]
-    | None
-):
-    left_sorted = sorted(
-        left,
-        key=lambda item: (
-            item[1].window_start_sample,
-            item[1].window_end_sample_exclusive,
-            item[0],
-        ),
-    )
-    right_sorted = sorted(
-        right,
-        key=lambda item: (
-            item[1].window_start_sample,
-            item[1].window_end_sample_exclusive,
-            item[0],
-        ),
-    )
-    left_index = 0
-    right_index = 0
-    while left_index < len(left_sorted) and right_index < len(right_sorted):
-        left_item = left_sorted[left_index]
-        right_item = right_sorted[right_index]
-        left_window = left_item[1]
-        right_window = right_item[1]
-        if left_window.window_end_sample_exclusive <= right_window.window_start_sample:
-            left_index += 1
-        elif (
-            right_window.window_end_sample_exclusive <= left_window.window_start_sample
-        ):
-            right_index += 1
+    left: list[_Window], right: list[_Window]
+) -> tuple[_Window, _Window] | None:
+    i = j = 0
+    while i < len(left) and j < len(right):
+        start_a, end_a, _ = left[i]
+        start_b, end_b, _ = right[j]
+        if end_a <= start_b:
+            i += 1
+        elif end_b <= start_a:
+            j += 1
         else:
-            return left_item, right_item
+            return left[i], right[j]
     return None
 
 
@@ -599,7 +524,8 @@ def _class_coverage_issues(dataset: Dataset) -> list[SplitAuditIssue]:
     epoch_data = dataset.get_epoch_data()
     all_mask = np.ones_like(dataset.train_mask, dtype=bool)
     try:
-        all_labels = _unique_ints(epoch_data.get_label_list_by_mask(all_mask))
+        labels = np.asarray(epoch_data.get_label_list_by_mask(all_mask))
+        all_labels = _unique_ints(labels)
     except Exception:
         logger.debug("Failed to read all labels for split audit", exc_info=True)
         return []
@@ -624,20 +550,17 @@ def _class_coverage_issues(dataset: Dataset) -> list[SplitAuditIssue]:
     for split_name, mask in _partitions(dataset).items():
         if not np.asarray(mask).any():
             continue
-        try:
-            present = set(_unique_ints(epoch_data.get_label_list_by_mask(mask)))
-        except Exception:
-            logger.debug(
-                "Failed to read %s labels for split audit",
-                split_name,
-                exc_info=True,
-            )
-            continue
+        present = set(_unique_ints(labels[mask]))
         missing = [label for label in all_labels if label not in present]
         if not missing:
             continue
         severity = "error" if split_name == "train" else "warning"
-        missing_indices = _indices_for_labels(dataset, labels=missing)
+        missing_set = set(missing)
+        missing_indices = [
+            index
+            for index, value in enumerate(labels.tolist())
+            if int(value) in missing_set
+        ]
         issues.append(
             SplitAuditIssue(
                 dataset_name=dataset.get_name(),
@@ -650,21 +573,6 @@ def _class_coverage_issues(dataset: Dataset) -> list[SplitAuditIssue]:
             )
         )
     return issues
-
-
-def _indices_for_labels(dataset: Dataset, *, labels: list[int]) -> list[int]:
-    epoch_data = dataset.get_epoch_data()
-    all_mask = np.ones_like(dataset.train_mask, dtype=bool)
-    try:
-        label_values = np.asarray(epoch_data.get_label_list_by_mask(all_mask))
-    except Exception:
-        return []
-    label_set = {int(label) for label in labels}
-    return [
-        int(idx)
-        for idx, value in enumerate(label_values.tolist())
-        if int(value) in label_set
-    ]
 
 
 def _missing_label_names(
@@ -694,26 +602,6 @@ def _label_names(epoch_data: Any) -> dict[Any, str]:
     }
 
 
-def _rule_value(rule: Any, field_name: str) -> Any:
-    if isinstance(rule, Mapping):
-        return rule.get(field_name)
-    if field_name == "value":
-        return getattr(rule, "value_var", getattr(rule, "value", None))
-    value = getattr(rule, field_name, None)
-    return getattr(value, "value", value)
-
-
-def _group_count(epoch_data: Any, mask: np.ndarray, split_type: object) -> int:
-    normalized = str(getattr(split_type, "value", split_type) or "").casefold()
-    if "subject" in normalized:
-        values = epoch_data.get_subject_list_by_mask(mask)
-    elif "session" in normalized:
-        return len(set(_group_values(epoch_data, mask, "session")))
-    else:
-        values = np.asarray(epoch_data.get_trial_group_list())[mask]
-    return len(set(np.asarray(values).tolist()))
-
-
 def _group_leakage_issues(
     dataset: Dataset,
     *,
@@ -722,6 +610,7 @@ def _group_leakage_issues(
 ) -> list[SplitAuditIssue]:
     issues: list[SplitAuditIssue] = []
     groups_by_key: dict[str, dict[str, set[Any]]] = {}
+    epoch_data = dataset.get_epoch_data()
     for selected_protocol, pairs in _protocol_pairs(protocol, protocols):
         normalized = selected_protocol.strip().lower()
         if normalized in _TRIAL_PROTOCOLS:
@@ -745,11 +634,16 @@ def _group_leakage_issues(
             )
             continue
         if key not in groups_by_key:
-            groups_by_key[key] = _split_groups(dataset, key=key)
+            groups_by_key[key] = {
+                role: set(_group_values(epoch_data, mask, key))
+                for role, mask in _partitions(dataset).items()
+            }
         groups = groups_by_key[key]
         for left_name, right_name in pairs:
-            overlap = sorted(groups[left_name] & groups[right_name])
+            overlap = groups[left_name] & groups[right_name]
             if overlap:
+                all_epochs = np.ones_like(dataset.train_mask, dtype=bool)
+                values = _group_values(epoch_data, all_epochs, key)
                 issues.append(
                     SplitAuditIssue(
                         dataset_name=dataset.get_name(),
@@ -759,13 +653,15 @@ def _group_leakage_issues(
                             f"{right_name}; this violates "
                             f"{selected_protocol} validation."
                         ),
-                        indices=_indices_for_groups(dataset, groups=overlap, key=key),
+                        indices=[
+                            i for i, value in enumerate(values) if value in overlap
+                        ],
                     )
                 )
     return issues
 
 
-def _group_values(epoch_data: Any, mask: np.ndarray, key: str) -> Iterable[Any]:
+def _group_values(epoch_data: Epochs, mask: np.ndarray, key: str) -> Iterable[Any]:
     if key == "subject":
         return (int(value) for value in epoch_data.get_subject_list_by_mask(mask))
     if key == "trial":
@@ -779,19 +675,3 @@ def _group_values(epoch_data: Any, mask: np.ndarray, key: str) -> Iterable[Any]:
             strict=True,
         )
     )
-
-
-def _split_groups(dataset: Dataset, *, key: str) -> dict[str, set[Any]]:
-    epoch_data = dataset.get_epoch_data()
-    return {
-        role: set(_group_values(epoch_data, mask, key))
-        for role, mask in _partitions(dataset).items()
-    }
-
-
-def _indices_for_groups(dataset: Dataset, *, groups: list[Any], key: str) -> list[int]:
-    values = _group_values(
-        dataset.get_epoch_data(), np.ones_like(dataset.train_mask, dtype=bool), key
-    )
-    selected = set(groups)
-    return [index for index, value in enumerate(values) if value in selected]

@@ -132,73 +132,110 @@ def _start_command(
     return callbacks
 
 
-def test_async_command_callback_emits_one_correlated_terminal_completion() -> None:
-    on_result = MagicMock(return_value=None)
+@pytest.mark.parametrize(
+    "signal",
+    ["result", "failure", "callback", "error", "finished", "cancel", "mismatch"],
+)
+def test_epoch_completion_is_correlated_and_terminal_once(signal):
     session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = _start_command(session, on_result=on_result)
+    received = []
+
+    def deliver(result):
+        received.append(result)
+        if signal == "callback":
+            raise RuntimeError("callback exploded")
+
+    callbacks = _start_command(session, on_result=deliver, on_error=lambda _: None)
+    if signal == "cancel":
+        session.cancel("The pending settings command was cancelled.")
+    elif signal == "error":
+        callbacks.on_error((RuntimeError, RuntimeError("failed"), "traceback"))
+    elif signal == "finished":
+        callbacks.on_finished()
+    elif signal == "mismatch":
+        callbacks.on_result(
+            CommandResult.success_result(
+                "configure_dataset_split",
+                "Wrong command completed.",
+                {},
+                ChangedState(datasets_changed=True),
+            )
+        )
+    else:
+        callbacks.on_result(_result(failed=signal == "failure"))
+
+    [event] = terminal
+    assert session.is_terminal
+    assert event.request_id == "request-1"
+    assert event.command_name == "create_epoch"
+    if signal == "result":
+        assert event.status is InteractionCompletionStatus.COMPLETED
+    elif signal == "cancel":
+        assert event.status is InteractionCompletionStatus.CANCELLED
+    else:
+        assert event.status is InteractionCompletionStatus.FAILED
+    if signal == "callback":
+        assert "callback" in event.message.lower()
+        assert "exploded" not in event.message
+    elif signal == "failure":
+        assert event.message == "Epoch creation failed."
+    elif signal == "mismatch":
+        assert (
+            event.message
+            == "The asynchronous UI command result did not match the scheduled command."
+        )
+    elif signal == "finished":
+        assert (
+            event.message
+            == "The asynchronous UI command finished without returning a result."
+        )
 
     callbacks.on_result(_result())
-
-    on_result.assert_called_once()
-    assert len(terminal) == 1
-    assert terminal[0].request_id == "request-1"
-    assert terminal[0].command_name == "create_epoch"
-    assert terminal[0].status is InteractionCompletionStatus.COMPLETED
-    assert session.is_terminal is True
-
-
-def test_async_callback_exception_fails_session_deterministically() -> None:
-    session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = _start_command(
-        session, on_result=MagicMock(side_effect=RuntimeError("callback exploded"))
-    )
-
-    callbacks.on_result(_result())
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
-    assert "callback" in terminal[0].message.lower()
-    assert "exploded" not in terminal[0].message
+    callbacks.on_finished()
+    assert terminal == [event]
+    if signal in {"result", "callback", "failure"}:
+        assert received == [_result(failed=signal == "failure")]
+    else:
+        assert not received
 
 
-def test_failed_command_result_reports_correlated_failure() -> None:
-    session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = _start_command(session)
+@pytest.mark.parametrize("mode", ["inline", "deferred", "immediate"])
+def test_retry_settles_only_once_after_successor(mode):
+    pending = []
 
-    callbacks.on_result(_result(failed=True))
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
-    assert terminal[0].message == "Epoch creation failed."
-
-
-def test_confirmation_retry_defers_terminal_until_successor_command_completes() -> None:
-    retry_callbacks = []
-    session, terminal = _completion_session("request-retry", "scan_source")
-
-    def _schedule_retry(_result: CommandResult) -> InteractionOutcome:
-        callbacks = _start_command(
+    def start(*args):
+        assert current_interaction_completion() is session
+        retry = _start_command(
             session,
             command="apply_interpretation",
-            on_result=lambda _result: InteractionOutcome.completed("Data imported."),
+            on_result=lambda _: InteractionOutcome.completed("Data imported."),
         )
-        retry_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Confirmed retry scheduled.")
+        pending.append(retry)
+        if mode == "immediate":
+            retry.on_result(_named_result("apply_interpretation"))
+        return InteractionOutcome.accepted("Confirmed retry started.")
 
-    initial_callbacks = _start_command(
-        session, command="review_interpretation", on_result=_schedule_retry
-    )
+    if mode == "inline":
+        session, terminal = _completion_session("request-retry", "scan_source")
+        initial = _start_command(
+            session, command="review_interpretation", on_result=start
+        )
+        initial.on_result(_named_result("review_interpretation", failed=True))
+    else:
+        session, terminal, lease = _pending_retry("request-delayed")
+        assert not terminal
+        assert current_interaction_completion() is None
+        assert lease.start(start)
 
-    initial_callbacks.on_result(_named_result("review_interpretation", failed=True))
-
-    assert terminal == []
-    assert session.is_terminal is False
-
-    retry_callbacks[0].on_result(_named_result("apply_interpretation"))
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.COMPLETED
-    assert terminal[0].message == "Data imported."
+    [retry] = pending
+    if mode != "immediate":
+        assert not session.is_terminal and not terminal
+        retry.on_result(_named_result("apply_interpretation"))
+    assert session.is_terminal
+    retry.on_result(_named_result("apply_interpretation"))
+    [event] = terminal
+    assert event.status is InteractionCompletionStatus.COMPLETED
+    assert event.message == "Data imported."
 
 
 def test_rejected_confirmation_reports_cancelled_and_ignores_late_result() -> None:
@@ -237,34 +274,6 @@ def _pending_retry(request_id: str):
     return session, terminal, lease
 
 
-def test_delayed_retry_lease_binds_successor_until_one_final_completion() -> None:
-    session, terminal, lease = _pending_retry("request-delayed")
-    retry_callbacks = []
-
-    assert terminal == []
-    assert current_interaction_completion() is None
-
-    def _start_retry() -> InteractionOutcome:
-        assert current_interaction_completion() is session
-        callbacks = _start_command(
-            session,
-            command="apply_interpretation",
-            on_result=lambda _result: InteractionOutcome.completed("Data imported."),
-        )
-        retry_callbacks.append(callbacks)
-        return InteractionOutcome.accepted("Confirmed retry started.")
-
-    assert lease.start(_start_retry) is True
-    assert terminal == []
-
-    retry_callbacks[0].on_result(_named_result("apply_interpretation"))
-    retry_callbacks[0].on_result(_named_result("apply_interpretation"))
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.COMPLETED
-    assert terminal[0].message == "Data imported."
-
-
 def test_reopened_review_can_pass_ownership_to_deferred_dialog_close() -> None:
     session, terminal, reopen = _pending_retry("review-reopened")
     assert session.reserve_continuation() is None
@@ -297,67 +306,34 @@ def test_retry_cannot_claim_an_unrelated_pending_continuation() -> None:
     assert not unrelated.start(lambda: pytest.fail("Terminal handoff resumed"))
 
 
-def test_retry_that_completes_during_lease_start_still_settles_once() -> None:
-    session, terminal, lease = _pending_retry("request-immediate")
-
-    def _start_and_finish_retry() -> InteractionOutcome:
-        callbacks = _start_command(
-            session,
-            command="apply_interpretation",
-            on_result=lambda _result: InteractionOutcome.completed("Data imported."),
-        )
-        callbacks.on_result(_named_result("apply_interpretation"))
-        return InteractionOutcome.accepted("Confirmed retry started.")
-
-    assert lease.start(_start_and_finish_retry) is True
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.COMPLETED
-    assert terminal[0].message == "Data imported."
-
-
-def test_delayed_retry_start_failure_reports_failed_once_and_lease_is_one_shot() -> (
-    None
-):
-    _session, terminal, lease = _pending_retry("request-start-failed")
-    retry = MagicMock(
-        return_value=InteractionOutcome.blocked("Retry could not be started.")
-    )
-
-    assert lease.start(retry) is False
-    assert lease.start(retry) is False
-
-    assert retry.call_count == 1
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
-    assert terminal[0].message == "Retry could not be started."
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (
+            InteractionOutcome.blocked("Retry could not be started."),
+            InteractionCompletionStatus.FAILED,
+        ),
+        (
+            InteractionOutcome.cancelled("Confirmed retry was cancelled."),
+            InteractionCompletionStatus.CANCELLED,
+        ),
+    ],
+)
+def test_unsuccessful_retry_consumes_the_lease(result, expected):
+    _, terminal, lease = _pending_retry("request-retry")
+    assert not lease.start(lambda: result)
+    assert not lease.start(lambda: pytest.fail("retry repeated"))
+    [event] = terminal
+    assert event.status is expected
+    assert event.message == result.message
 
 
-def test_delayed_retry_cancellation_reports_cancelled_once() -> None:
-    _session, terminal, lease = _pending_retry("request-retry-cancelled")
-
-    assert (
-        lease.start(
-            lambda: InteractionOutcome.cancelled("Confirmed retry was cancelled.")
-        )
-        is False
-    )
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.CANCELLED
-    assert terminal[0].message == "Confirmed retry was cancelled."
-
-
-def test_cancelled_session_invalidates_pending_retry_lease() -> None:
+def test_cancelled_session_invalidates_pending_retry_lease():
     session, terminal, lease = _pending_retry("request-stale-retry")
     session.cancel("The handoff was stopped.")
-    late_retry = MagicMock(return_value=InteractionOutcome.accepted("Late retry."))
-
-    assert lease.start(late_retry) is False
-
-    assert late_retry.call_count == 0
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.CANCELLED
+    assert not lease.start(lambda: pytest.fail("late retry"))
+    [event] = terminal
+    assert event.status is InteractionCompletionStatus.CANCELLED
 
 
 def test_callback_claiming_follow_up_without_owner_fails_session() -> None:
@@ -387,85 +363,6 @@ def test_continuation_cannot_be_reserved_without_an_active_command() -> None:
     )
 
     assert session.reserve_continuation() is None
-
-
-def test_mismatched_command_result_fails_session_once_and_ignores_late_result() -> None:
-    on_result = MagicMock(return_value=None)
-    session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = _start_command(session, on_result=on_result)
-    mismatched = CommandResult.success_result(
-        command_name="configure_dataset_split",
-        message="Wrong command completed.",
-        state={},
-        changed_state=ChangedState(datasets_changed=True),
-    )
-
-    callbacks.on_result(mismatched)
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
-    assert terminal[0].message == (
-        "The asynchronous UI command result did not match the scheduled command."
-    )
-    assert session.is_terminal is True
-    on_result.assert_not_called()
-
-    callbacks.on_result(_result())
-    assert len(terminal) == 1
-    on_result.assert_not_called()
-
-
-def test_finished_without_result_or_error_fails_session_once() -> None:
-    session, terminal = _completion_session("request-finished-only", "create_epoch")
-    callbacks = _start_command(session)
-
-    callbacks.on_finished()
-    callbacks.on_finished()
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.FAILED
-    assert terminal[0].message == (
-        "The asynchronous UI command finished without returning a result."
-    )
-
-
-@pytest.mark.parametrize("terminal_signal", ["result", "error"])
-def test_finished_after_result_or_error_does_not_repeat_terminal_callback(
-    terminal_signal: str,
-) -> None:
-    session, terminal = _completion_session(
-        f"request-{terminal_signal}", "create_epoch"
-    )
-    callbacks = _start_command(session, on_error=lambda _error: None)
-
-    if terminal_signal == "result":
-        callbacks.on_result(_result())
-    else:
-        assert callbacks.on_error is not None
-        callbacks.on_error((RuntimeError, RuntimeError("failed"), "traceback"))
-    callbacks.on_finished()
-
-    assert len(terminal) == 1
-    expected = (
-        InteractionCompletionStatus.COMPLETED
-        if terminal_signal == "result"
-        else InteractionCompletionStatus.FAILED
-    )
-    assert terminal[0].status is expected
-
-
-def test_cancelled_session_reports_once_and_rejects_late_command_result() -> None:
-    on_result = MagicMock()
-    session, terminal = _completion_session("request-1", "create_epoch")
-    callbacks = _start_command(session, on_result=on_result)
-
-    session.cancel("The pending settings command was cancelled.")
-    callbacks.on_result(_result())
-
-    assert len(terminal) == 1
-    assert terminal[0].status is InteractionCompletionStatus.CANCELLED
-    assert terminal[0].request_id == "request-1"
-    on_result.assert_not_called()
 
 
 def test_deleted_async_context_fails_pending_session(qtbot) -> None:
@@ -510,8 +407,8 @@ def test_shared_surface_releases_settled_sessions_before_deferred_deletion(qtbot
     assert surface.receivers(surface.destroyed) == initial_receivers
 
     pending, terminal = _completion_session("pending", "create_epoch")
-    delivered = MagicMock()
-    callbacks = _start_command(pending, context=surface, on_result=delivered)
+    delivered = []
+    callbacks = _start_command(pending, context=surface, on_result=delivered.append)
     parent.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     pending.cancel("late cancel")
@@ -519,7 +416,7 @@ def test_shared_surface_releases_settled_sessions_before_deferred_deletion(qtbot
     callbacks.on_finished()
 
     assert [item.status for item in terminal] == [InteractionCompletionStatus.FAILED]
-    delivered.assert_not_called()
+    assert not delivered
     assert [item.status for item in observed] == [
         InteractionCompletionStatus.COMPLETED,
         InteractionCompletionStatus.CANCELLED,

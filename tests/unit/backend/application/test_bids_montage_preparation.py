@@ -19,7 +19,7 @@ from XBrainLab.backend.application.montage_preparation_lifecycle import (
     MontagePreparationLifecycle,
 )
 from XBrainLab.backend.load_data.bids_dataset_index import build_bids_dataset_index
-from XBrainLab.backend.load_data.scan import _ScanBudget
+from XBrainLab.backend.load_data.scan_walk import _ScanBudget
 
 
 def _write_bids_dataset(root: Path) -> None:
@@ -72,6 +72,14 @@ def _write_geometry(
     return electrodes, coordsystem
 
 
+def _prepare_recordings(recordings, *, generation):
+    return prepare_bids_montage(
+        recordings,
+        generation=generation,
+        resource_receipt=admit_bids_montage_resources(recordings),
+    )
+
+
 def _prepare(
     recording: Path,
     channel_names: tuple[str, ...] = ("Cz",),
@@ -79,7 +87,7 @@ def _prepare(
     channel_types: tuple[str, ...] = (),
     generation: int = 1,
 ):
-    return prepare_bids_montage(
+    return _prepare_recordings(
         (
             BidsMontageRecordingRequest(
                 recording_path=str(recording),
@@ -204,9 +212,10 @@ def test_new_recording_geometry_is_detected_even_when_directory_times_collide(
     _write_cz(recording.parent, "sub-01_task-rest_run-1_", x="0.2")
 
     if consumer == "explicit":
-        snapshot = prepare_bids_montage((request,), generation=2, bids_index=index)
-        assert snapshot.state == "failed"
-        assert "index changed" in (snapshot.reason or "")
+        with pytest.raises(
+            bids_montage_preparation._MontageResourceError, match="index changed"
+        ):
+            admit_bids_montage_resources((request,), bids_index=index)
     elif consumer == "automatic":
         assert _prepare(recording).aggregate.positions_m == ((0.2, 0.0, 0.0),)
     else:
@@ -243,11 +252,30 @@ def test_first_automatic_montage_rejects_index_changed_during_discovery(
             "revalidate_traversed_directories",
             add_override_after_discovery,
         )
-        first = _prepare(recording)
+        with pytest.raises(
+            bids_montage_preparation._MontageResourceError, match="index"
+        ):
+            _prepare(recording)
     assert recording.parent in changed_directories
-    assert first.state == "failed"
-    assert "index" in (first.reason or "").lower()
     assert _prepare(recording).aggregate.positions_m == ((0.2, 0.0, 0.0),)
+
+
+def test_montage_counts_all_files_only_in_inheritance_directories(
+    recording: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        bids_montage_preparation, "_MAX_INHERITANCE_DIRECTORY_ENTRIES", 3
+    )
+    sibling = _write_recording(recording.parents[2], "02")
+    for path in (recording, sibling):
+        _write_cz(path.parent, "task-rest_")
+    (sibling.parent / "notes.txt").touch()
+    assert _prepare(recording).state == "ready"
+
+    (recording.parent / "notes.txt").touch()
+    with pytest.raises(bids_montage_preparation._MontageResourceError) as rejected:
+        _prepare(recording)
+    assert f"too many entries: {recording.parent}." in str(rejected.value)
 
 
 def test_montage_rejects_still_current_but_incomplete_index(tmp_path: Path) -> None:
@@ -260,10 +288,14 @@ def test_montage_rejects_still_current_but_incomplete_index(tmp_path: Path) -> N
     assert index.contains_recording(recording)
 
     request = BidsMontageRecordingRequest(str(recording), ("Cz",))
-    snapshot = prepare_bids_montage((request,), generation=1, bids_index=index)
-    assert snapshot.state == "failed"
-    assert "incomplete" in (snapshot.reason or "")
-    assert _prepare(recording).state == "failed"
+    with pytest.raises(
+        bids_montage_preparation._MontageResourceError, match="incomplete"
+    ):
+        admit_bids_montage_resources((request,), bids_index=index)
+    with pytest.raises(
+        bids_montage_preparation._MontageResourceError, match="incomplete"
+    ):
+        _prepare(recording)
 
 
 def test_montage_registry_chooses_nested_exact_bids_root(tmp_path: Path) -> None:
@@ -330,7 +362,7 @@ def test_receipt_does_not_fall_back_to_another_recordings_admitted_resources(
     local_coordsystem.unlink()
     # Exercise receipt/path mismatch, not platform-dependent propagation of
     # directory timestamps through the retained index registry after unlink.
-    replacement_index = build_bids_dataset_index(root)
+    build_bids_dataset_index(root)
     parser = Mock(wraps=bids_montage_preparation._parse_electrodes)
     monkeypatch.setattr(bids_montage_preparation, "_parse_electrodes", parser)
 
@@ -338,7 +370,6 @@ def test_receipt_does_not_fall_back_to_another_recordings_admitted_resources(
         requests,
         generation=4,
         resource_receipt=receipt,
-        bids_index=replacement_index,
     )
 
     assert snapshot.state == "failed"
@@ -505,7 +536,7 @@ def test_aggregate_geometry_is_exposed_only_when_all_recordings_match(
     _write_cz(first.parent, "sub-01_task-rest_run-1_")
     _write_cz(second.parent, "sub-02_task-rest_run-1_", x=second_x)
 
-    snapshot = prepare_bids_montage(
+    snapshot = _prepare_recordings(
         (
             BidsMontageRecordingRequest(str(first), ("Cz",)),
             BidsMontageRecordingRequest(str(second), ("Cz",)),
@@ -549,7 +580,7 @@ def test_lifecycle_rejects_stale_results_after_import_reset_and_manual_override(
         (BidsMontageRecordingRequest(str(first_recording), ("Cz",)),)
     )
     assert lifecycle.snapshot().state == "pending"
-    first_result = prepare_bids_montage(
+    first_result = _prepare_recordings(
         first.recordings,
         generation=first.generation,
     )
@@ -563,7 +594,7 @@ def test_lifecycle_rejects_stale_results_after_import_reset_and_manual_override(
     assert lifecycle.snapshot().generation == second.generation
     assert lifecycle.snapshot().state == "pending"
 
-    second_result = prepare_bids_montage(
+    second_result = _prepare_recordings(
         second.recordings,
         generation=second.generation,
     )
@@ -575,7 +606,7 @@ def test_lifecycle_rejects_stale_results_after_import_reset_and_manual_override(
     third = lifecycle.begin(
         (BidsMontageRecordingRequest(str(first_recording), ("Cz",)),)
     )
-    third_result = prepare_bids_montage(
+    third_result = _prepare_recordings(
         third.recordings,
         generation=third.generation,
     )
@@ -612,7 +643,7 @@ def test_manual_override_takes_precedence_then_restores_bids_without_reparsing(
     )
     lifecycle = MontagePreparationLifecycle()
     work = lifecycle.begin((BidsMontageRecordingRequest(str(recording), channels),))
-    prepared = prepare_bids_montage(work.recordings, generation=work.generation)
+    prepared = _prepare_recordings(work.recordings, generation=work.generation)
     assert lifecycle.publish(work, prepared).accepted is True
     assert lifecycle.effective_montage().source == "bids"  # type: ignore[union-attr]
 
@@ -675,7 +706,7 @@ def test_restore_availability_is_cleared_by_new_begin_and_reset(
     lifecycle = MontagePreparationLifecycle()
     work = lifecycle.begin((BidsMontageRecordingRequest(str(recording), ("Cz",)),))
     assert lifecycle.publish(
-        work, prepare_bids_montage(work.recordings, generation=work.generation)
+        work, _prepare_recordings(work.recordings, generation=work.generation)
     ).accepted
     _select_manual_cz(lifecycle)
     assert lifecycle.can_restore_bids() is True

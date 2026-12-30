@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -14,7 +15,10 @@ if TYPE_CHECKING:
     from ..dataset.epochs import Epochs
     from .record import EvalRecord, TrainRecord
     from .state_tracker import TrainingStateTracker
+    from .trainer import Trainer
     from .training_plan import TrainingPlanHolder
+
+    FinishedRecords = list[tuple[TrainingPlanHolder, tuple[TrainRecord, ...]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,10 +84,10 @@ class SaliencyUpdatePlan:
         evaluation_split = source.split
         if evaluation_split is None:
             raise IncompleteSaliencyUpdateError("No usable evaluation split.")
-        _, validation, test = self.holder.get_loader(train_record)
-        expected = test if evaluation_split == "test" else validation
+        loaders = self.holder._loaders_for_splits(train_record, (evaluation_split,))
+        expected = loaders[evaluation_split]
         target, target_loader = self.holder.get_eval_pair(
-            train_record, validation, test if evaluation_split == "test" else None
+            train_record, loaders.get("validation"), loaders.get("test")
         )
         try:
             self.require_current(should_cancel)
@@ -151,6 +155,48 @@ class IncompleteSaliencyUpdateError(ValueError):
     """A requested run is missing, repeated or replaced in the result."""
 
 
+def finished_records_by_holder(trainer: Trainer) -> FinishedRecords:
+    """Select only finished runs, preserving both holder and repeat order."""
+    selected = []
+    for holder in trainer.get_training_plan_holders():
+        records = tuple(record for record in holder.get_plans() if record.is_finished())
+        if records:
+            selected.append((holder, records))
+    return selected
+
+
+def compute_saliency_updates(
+    trainer: Trainer | None,
+    plans: list[SaliencyUpdatePlan],
+    *,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[PreparedSaliencyUpdate]:
+    """Compute one batch and recheck its selection outside publication locks."""
+    if trainer is None:
+        raise StaleSaliencyUpdateError
+    # Folds may share the same EEG. Never reuse its digest across commands.
+    fingerprints: dict[int, str] = {}
+    updates = [
+        plan.holder.compute_saliency_update(
+            plan, should_cancel=should_cancel, epoch_data_fingerprints=fingerprints
+        )
+        for plan in plans
+    ]
+    captured = [
+        (id(plan.holder), id(source.record))
+        for plan in plans
+        for source in plan.records
+    ]
+    current = [
+        (id(holder), id(record))
+        for holder, records in finished_records_by_holder(trainer)
+        for record in records
+    ]
+    if current != captured:
+        raise StaleSaliencyUpdateError
+    return updates
+
+
 def _complete_batch(
     updates: list[PreparedSaliencyUpdate], plans: list[SaliencyUpdatePlan] | None
 ) -> bool:
@@ -175,6 +221,19 @@ def _complete_batch(
     return True
 
 
+def _publication_scope(
+    first: SaliencyUpdatePlan | None,
+) -> AbstractContextManager[bool | None]:
+    """Compare the shared generation at the last moment before publication."""
+    if first is None:
+        return nullcontext()
+    if first.tracker is None:
+        return first.holder._state_mutation()
+    if first.tracker_generation is None:
+        raise StaleSaliencyUpdateError
+    return first.tracker.mutation_if_current(first.tracker_generation)
+
+
 def publish_prepared_saliency_updates(
     updates: list[PreparedSaliencyUpdate],
     *,
@@ -188,27 +247,17 @@ def publish_prepared_saliency_updates(
             "Saliency unavailable: incomplete evaluation coverage."
         )
     manager_params_copy = dict(manager_params or {})
-    if not updates:
-        if publish_manager_params is not None:
-            publish_manager_params(manager_params_copy)
-        return
-
-    first = updates[0].plan
-    if any(update.plan.tracker is not first.tracker for update in updates):
+    first = updates[0].plan if updates else None
+    if first is not None and any(
+        update.plan.tracker is not first.tracker for update in updates
+    ):
         raise RuntimeError("Saliency updates do not share one state tracker")
 
     holder_params = [dict(update.plan.saliency_params) for update in updates]
     for update in updates:
         update.plan.require_current()
 
-    if first.tracker is None:
-        mutation = first.holder._state_mutation()
-    elif first.tracker_generation is not None:
-        mutation = first.tracker.mutation_if_current(first.tracker_generation)
-    else:
-        raise StaleSaliencyUpdateError
-
-    with mutation as current:
+    with _publication_scope(first) as current:
         if current is False:
             raise StaleSaliencyUpdateError
         for update in updates:

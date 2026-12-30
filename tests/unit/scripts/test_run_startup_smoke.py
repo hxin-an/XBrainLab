@@ -12,17 +12,38 @@ from scripts.validation.run_native_platform_product_smoke import (
 )
 
 
-class _TimedOutProcess:
-    returncode = None
+class _Startup:
+    """Inject the child lifecycle but exercise the actual timeout cleanup."""
+
+    returncode = 0
+    timeout = False
+    signalled = False
+    output = (
+        "MainWindow initialized\n"
+        "XBrainLab startup smoke platform: windows\n"
+        "XBrainLab startup smoke close requested\n"
+    )
 
     def communicate(self, timeout):
-        raise subprocess.TimeoutExpired(("python", "run.py"), timeout)
+        if self.signalled:
+            assert timeout == smoke.TERMINATION_GRACE_SECONDS
+        else:
+            assert timeout == smoke.TIMEOUT_SECONDS
+            if self.timeout:
+                raise subprocess.TimeoutExpired(("python", "run.py"), timeout)
+        return self.output, ""
 
 
 class _Owner:
-    def __init__(self, *, quiescent: bool = True) -> None:
-        self.closed = False
-        self.quiescent = quiescent
+    closed = False
+    quiescent = True
+
+    def __init__(self):
+        self.child = _Startup()
+
+    def signal(self, *, force):
+        assert self.child.timeout and not force
+        self.child.signalled = True
 
     def wait_for_exit(self, timeout_seconds: float) -> bool:
         assert timeout_seconds == smoke.QUIESCENCE_GRACE_SECONDS
@@ -33,57 +54,6 @@ class _Owner:
         self.closed = True
 
 
-class _CompletedProcess:
-    returncode = 0
-
-    def communicate(self, timeout):
-        assert timeout == smoke.TIMEOUT_SECONDS
-        return (
-            "MainWindow initialized\n"
-            "XBrainLab startup smoke platform: windows\n"
-            "XBrainLab startup smoke close requested\n",
-            "",
-        )
-
-
-def _spawn_timed_out_process(monkeypatch, stdout: str) -> _Owner:
-    process = _TimedOutProcess()
-    owner = _Owner()
-    monkeypatch.setattr(
-        smoke,
-        "spawn_owned_process",
-        lambda *_args, **_kwargs: (process, owner),
-    )
-    monkeypatch.setattr(
-        smoke,
-        "terminate_and_collect",
-        lambda *_args, **_kwargs: (stdout, ""),
-    )
-    return owner
-
-
-def test_startup_smoke_rejects_initialized_app_that_remains_running(
-    monkeypatch,
-) -> None:
-    owner = _spawn_timed_out_process(
-        monkeypatch,
-        "MainWindow initialized\n"
-        "XBrainLab startup smoke platform: windows\n"
-        "XBrainLab startup smoke close requested\n",
-    )
-
-    result = smoke.run_startup_smoke(expected_platform="windows")
-
-    assert result["passed"] is False
-    assert result["timed_out"] is True
-    assert result["return_code"] == 124
-    assert result["saw_main_window_initialized"] is True
-    assert result["saw_close_requested"] is True
-    assert result["qt_platform"] == "windows"
-    assert result["process_tree_quiescent"] is False
-    assert owner.closed is True
-
-
 @pytest.fixture
 def startup(monkeypatch):
     owner = _Owner()
@@ -91,10 +61,32 @@ def startup(monkeypatch):
 
     def spawn(*_args, **kwargs):
         captured_environment.update(kwargs["env"])
-        return _CompletedProcess(), owner
+        return owner.child, owner
 
     monkeypatch.setattr(smoke, "spawn_owned_process", spawn)
     return owner, captured_environment
+
+
+@pytest.mark.parametrize("initialized", [True, False])
+def test_startup_smoke_rejects_app_that_remains_running(startup, initialized):
+    owner, _ = startup
+    child = owner.child
+    child.timeout = True
+    if not initialized:
+        child.output = "still loading\n"
+
+    result = smoke.run_startup_smoke(
+        expected_platform="windows" if initialized else None
+    )
+
+    assert result["passed"] is False
+    assert result["timed_out"] is True
+    assert result["return_code"] == 124
+    assert result["saw_main_window_initialized"] is initialized
+    assert result["saw_close_requested"] is initialized
+    assert result["qt_platform"] == ("windows" if initialized else "")
+    assert result["process_tree_quiescent"] is False
+    assert child.signalled and owner.closed
 
 
 def test_startup_smoke_accepts_clean_native_close(startup) -> None:
@@ -155,14 +147,4 @@ def test_startup_smoke_preserves_explicit_ci_isolation(
     assert isolated_root.exists()
     for name, value in isolated_environment.items():
         assert captured_environment[name] == value
-    assert owner.closed is True
-
-
-def test_startup_smoke_fails_when_init_marker_is_absent(monkeypatch) -> None:
-    owner = _spawn_timed_out_process(monkeypatch, "still loading\n")
-
-    result = smoke.run_startup_smoke()
-
-    assert result["passed"] is False
-    assert result["saw_main_window_initialized"] is False
     assert owner.closed is True

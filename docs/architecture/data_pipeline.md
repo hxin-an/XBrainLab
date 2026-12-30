@@ -274,6 +274,11 @@ recording 的邊界。若只有不超過所選事件 `1%` 的尾端／起始事�
 window 或 event selection。直接呼叫底層 `TimeEpoch` 時仍預設禁止 boundary drop，避免繞過
 Application Service 的安全判定。
 
+Dataset 修改 Subject、Session、套用檔名解析或移除部分錄製後，原審閱與 recipe 失效。
+Epoch 沿用已提交的標籤決策，以原始檔案順序套用列移除，保留仍有配對的外部標籤，
+並依逐檔事件證據判斷內嵌類別。未完成的新審閱不覆蓋這份資訊。若全部移除、
+編輯結果不確定或標籤配對不完整，仍不得沿用。
+
 Epoch context 是 fail-closed availability contract，不是 dialog defaults。每個 selected recording
 都必須有可讀的 applied timing hint，並且 reviewed import `epoch_handoff` 必須存在、schema 合法、
 `ready=true`，其 label source / placement 也要與 runtime hints 相符；任何缺漏、read failure 或

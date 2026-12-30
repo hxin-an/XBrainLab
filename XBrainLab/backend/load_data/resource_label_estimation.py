@@ -100,7 +100,6 @@ def estimate_label_carrier_working_set(
     )
     persistent_bytes = int(file_bytes * persistent_multiplier)
     parser_transient_bytes = int(file_bytes * transient_multiplier)
-    file_size_estimate = persistent_bytes + parser_transient_bytes
     details: dict[str, Any] = {
         "estimate_source": "label_file_size_multiplier",
         "format_multiplier": multiplier,
@@ -108,146 +107,95 @@ def estimate_label_carrier_working_set(
         "parser_transient_multiplier": transient_multiplier,
     }
     if suffix in {".csv", ".tsv"}:
-        parser_working_set_bytes = max(
-            parser_transient_bytes,
-            TABULAR_MINIMUM_WORKING_SET_BYTES,
-        )
-        returned_object_bytes = persistent_bytes
-        details.update(
-            {
-                "estimate_source": "tabular_parser_plus_returned_objects",
-                "parser_working_set_bytes": parser_working_set_bytes,
-                "returned_object_bytes": returned_object_bytes,
-                "minimum_working_set_bytes": TABULAR_MINIMUM_WORKING_SET_BYTES,
-                "persistent_bytes": returned_object_bytes,
-                "parser_transient_bytes": parser_working_set_bytes,
-            },
-        )
-        return parser_working_set_bytes + returned_object_bytes, details
-    if suffix != ".mat":
-        details.update(
-            {
-                "persistent_bytes": persistent_bytes,
-                "parser_transient_bytes": parser_transient_bytes,
-            }
-        )
-        return file_size_estimate, details
-
-    budget = mat_read_budget or create_mat_preflight_read_budget()
-    bytes_before = budget.bytes_read
-    mat_uncompressed_bytes, _aggregate_bytes_read = _estimate_mat_v5_uncompressed_bytes(
-        path, budget=budget
-    )
-    mat_preflight_bytes_read = budget.bytes_read - bytes_before
-    details.update(
-        {
-            "mat_preflight_bytes_read": mat_preflight_bytes_read,
-            "mat_preflight_total_bytes_read": budget.bytes_read,
-            "mat_preflight_read_budget_bytes": budget.limit_bytes,
-            "mat_preflight_budget_exhausted": budget.exhausted,
-        },
-    )
-    if mat_uncompressed_bytes is None:
-        details.update(
-            {
-                "estimate_source": "mat_file_size_or_minimum_fallback",
-                "mat_uncompressed_bytes": None,
-                "minimum_working_set_bytes": MAT_LABEL_MINIMUM_WORKING_SET_BYTES,
-            }
-        )
         parser_transient_bytes = max(
-            parser_transient_bytes,
-            MAT_LABEL_MINIMUM_WORKING_SET_BYTES,
+            parser_transient_bytes, TABULAR_MINIMUM_WORKING_SET_BYTES
         )
         details.update(
-            {
-                "persistent_bytes": persistent_bytes,
-                "parser_transient_bytes": parser_transient_bytes,
-            }
+            estimate_source="tabular_parser_plus_returned_objects",
+            parser_working_set_bytes=parser_transient_bytes,
+            returned_object_bytes=persistent_bytes,
+            minimum_working_set_bytes=TABULAR_MINIMUM_WORKING_SET_BYTES,
         )
-        return persistent_bytes + parser_transient_bytes, details
-
-    uncompressed_persistent_bytes = int(mat_uncompressed_bytes * 2.0)
-    uncompressed_parser_transient_bytes = int(mat_uncompressed_bytes * 2.0)
-    persistent_bytes = max(persistent_bytes, uncompressed_persistent_bytes)
-    parser_transient_bytes = max(
-        parser_transient_bytes,
-        uncompressed_parser_transient_bytes,
-        MAT_LABEL_MINIMUM_WORKING_SET_BYTES,
-    )
-    uncompressed_estimate = (
-        uncompressed_persistent_bytes + uncompressed_parser_transient_bytes
-    )
+    elif suffix == ".mat":
+        budget = mat_read_budget or create_mat_preflight_read_budget()
+        uncompressed, estimate = _mat_estimate(path, budget)
+        details.update(estimate)
+        # Payload and scratch space each need twice the uncompressed byte count.
+        decoded = int((uncompressed or 0) * 2.0)
+        persistent_bytes = max(persistent_bytes, decoded)
+        parser_transient_bytes = max(
+            parser_transient_bytes, decoded, MAT_LABEL_MINIMUM_WORKING_SET_BYTES
+        )
     details.update(
-        {
-            "estimate_source": "mat_header_or_file_size_multiplier",
-            "mat_uncompressed_bytes": mat_uncompressed_bytes,
-            "mat_uncompressed_memory_multiplier": (
-                MAT_LABEL_UNCOMPRESSED_MEMORY_MULTIPLIER
-            ),
-            "minimum_working_set_bytes": MAT_LABEL_MINIMUM_WORKING_SET_BYTES,
-            "persistent_bytes": persistent_bytes,
-            "parser_transient_bytes": parser_transient_bytes,
-        }
+        persistent_bytes=persistent_bytes, parser_transient_bytes=parser_transient_bytes
     )
-    estimate = max(
-        file_size_estimate,
-        uncompressed_estimate,
-        persistent_bytes + parser_transient_bytes,
-    )
-    return estimate, details
+    return persistent_bytes + parser_transient_bytes, details
+
+
+def _mat_estimate(
+    path: str, budget: MatPreflightReadBudget
+) -> tuple[int | None, dict[str, Any]]:
+    before = budget.bytes_read
+    decoded = _estimate_mat_v5_uncompressed_bytes(path, budget=budget)
+    details: dict[str, Any] = {
+        "mat_preflight_bytes_read": budget.bytes_read - before,
+        "mat_preflight_total_bytes_read": budget.bytes_read,
+        "mat_preflight_read_budget_bytes": budget.limit_bytes,
+        "mat_preflight_budget_exhausted": budget.exhausted,
+        "mat_uncompressed_bytes": decoded,
+        "minimum_working_set_bytes": MAT_LABEL_MINIMUM_WORKING_SET_BYTES,
+    }
+    if decoded is None:
+        details["estimate_source"] = "mat_file_size_or_minimum_fallback"
+    else:
+        details.update(
+            estimate_source="mat_header_or_file_size_multiplier",
+            mat_uncompressed_memory_multiplier=MAT_LABEL_UNCOMPRESSED_MEMORY_MULTIPLIER,
+        )
+    return decoded, details
 
 
 def _estimate_mat_v5_uncompressed_bytes(
     path: str,
     *,
-    budget: MatPreflightReadBudget | None = None,
-) -> tuple[int | None, int]:
+    budget: MatPreflightReadBudget,
+) -> int | None:
     """Read bounded MAT v5 tags to estimate bytes without calling ``loadmat``."""
-    budget = budget or create_mat_preflight_read_budget()
     try:
         file_bytes = max(int(os.path.getsize(path)), 0)
         if file_bytes < _MAT_V5_HEADER_BYTES + 8:
-            return None, budget.bytes_read
+            return None
         with open(path, "rb") as handle:
             header = budget.read(handle, _MAT_V5_HEADER_BYTES)
             endian = _mat_v5_endian(header)
             if endian is None:
-                return None, budget.bytes_read
+                return None
             offset = _MAT_V5_HEADER_BYTES
             total_uncompressed_bytes = 0
             element_count = 0
             while offset + 8 <= file_bytes:
                 element_count += 1
                 if element_count > _MAT_V5_MAX_TOP_LEVEL_ELEMENTS:
-                    return None, budget.bytes_read
+                    return None
                 handle.seek(offset)
                 tag = budget.read(handle, 8)
                 if len(tag) != 8:
-                    return None, budget.bytes_read
+                    return None
                 data_type, payload_bytes = struct.unpack(f"{endian}II", tag)
                 payload_start = offset + 8
                 payload_end = payload_start + payload_bytes
                 if payload_end > file_bytes:
-                    return None, budget.bytes_read
+                    return None
 
-                if data_type == _MAT_V5_MI_MATRIX:
-                    total_uncompressed_bytes += 8 + payload_bytes
-                elif data_type == _MAT_V5_MI_COMPRESSED:
-                    matrix_bytes, _compressed_bytes_read = (
-                        _mat_v5_compressed_matrix_bytes(
-                            handle,
-                            payload_bytes=payload_bytes,
-                            endian=endian,
-                            read_limit_bytes=min(
-                                _MAT_V5_COMPRESSED_HEADER_READ_LIMIT_BYTES,
-                                budget.remaining_bytes,
-                            ),
-                            budget=budget,
-                        )
+                if data_type == _MAT_V5_MI_COMPRESSED:
+                    matrix_bytes = _mat_v5_compressed_matrix_bytes(
+                        handle,
+                        payload_bytes=payload_bytes,
+                        endian=endian,
+                        budget=budget,
                     )
                     if matrix_bytes is None:
-                        return None, budget.bytes_read
+                        return None
                     total_uncompressed_bytes += matrix_bytes
                 else:
                     total_uncompressed_bytes += 8 + payload_bytes
@@ -261,9 +209,9 @@ def _estimate_mat_v5_uncompressed_bytes(
                     endian=endian,
                     budget=budget,
                 )
-            return total_uncompressed_bytes or None, budget.bytes_read
+            return total_uncompressed_bytes or None
     except (OSError, struct.error, zlib.error, ValueError):
-        return None, budget.bytes_read
+        return None
 
 
 def _mat_v5_endian(header: bytes) -> str | None:
@@ -280,11 +228,13 @@ def _mat_v5_compressed_matrix_bytes(
     *,
     payload_bytes: int,
     endian: str,
-    read_limit_bytes: int,
     budget: MatPreflightReadBudget,
-) -> tuple[int | None, int]:
+) -> int | None:
+    read_limit_bytes = min(
+        _MAT_V5_COMPRESSED_HEADER_READ_LIMIT_BYTES, budget.remaining_bytes
+    )
     if read_limit_bytes <= 0:
-        return None, 0
+        return None
     decompressor = zlib.decompressobj()
     prefix = b""
     remaining = payload_bytes
@@ -293,16 +243,16 @@ def _mat_v5_compressed_matrix_bytes(
         chunk_size = min(remaining, 4096, read_limit_bytes - read_bytes)
         chunk = budget.read(handle, chunk_size)
         if not chunk:
-            return None, read_bytes
+            return None
         remaining -= len(chunk)
         read_bytes += len(chunk)
         prefix += decompressor.decompress(chunk, 8 - len(prefix))
     if len(prefix) != 8:
-        return None, read_bytes
+        return None
     data_type, matrix_payload_bytes = struct.unpack(f"{endian}II", prefix)
     if data_type != _MAT_V5_MI_MATRIX:
-        return None, read_bytes
-    return 8 + matrix_payload_bytes, read_bytes
+        return None
+    return 8 + matrix_payload_bytes
 
 
 def _next_mat_v5_element_offset(

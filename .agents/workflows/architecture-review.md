@@ -1,13 +1,10 @@
 # Workflow: Architecture Review
 
-1. Define the decision, affected workflows and consumers. Read the relevant current and target
-   architecture sections.
-2. Apply the tracing and cleanup criteria in [architecture-reviewer](../skills/architecture-reviewer/SKILL.md).
-   Rank gaps by observable impact and name the supporting evidence or unresolved assumption.
-   For a disputed boundary, consult only the relevant criteria for
-   [EEG semantics](../skills/data-interpretation-reviewer/SKILL.md),
-   [resource costs](../skills/performance-resource-reviewer/SKILL.md) or
-   [trust and privacy](../skills/security-privacy-reviewer/SKILL.md).
-3. Propose a bounded slice with the ownership change, baseline, rollback and focused validation.
-
-A review-only request ends with findings. Update canonical guidance only within an authorized change.
+1. Identify the decision, supported consumers and relevant current and target contracts.
+2. Use the [architecture criteria](../skills/architecture-reviewer/SKILL.md). Rank options by
+   correctness, change locality and total cost. State what observation would reverse the choice.
+   Consult [EEG](../skills/data-interpretation-reviewer/SKILL.md),
+   [resources](../skills/performance-resource-reviewer/SKILL.md) or
+   [trust](../skills/security-privacy-reviewer/SKILL.md) only at the affected boundary.
+3. Return the recommended change, rollback boundary, distinguishing check and remaining unknowns.
+   Read-only reviews end here. Authorized replacements use the [refactor workflow](refactor-slice.md).

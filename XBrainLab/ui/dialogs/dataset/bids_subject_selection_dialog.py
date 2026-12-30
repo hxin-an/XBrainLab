@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
+    QWidget,
 )
 
 from XBrainLab.ui.core.base_dialog import BaseDialog
@@ -30,7 +31,7 @@ class BidsSubjectSelectionDialog(BaseDialog):
     _SCOPE_TEXT_LIMIT = 28
     _SCOPE_ITEM_LIMIT = 3
 
-    def __init__(self, parent, *, catalog: dict[str, Any]) -> None:
+    def __init__(self, parent: QWidget | None, *, catalog: dict[str, Any]) -> None:
         self.catalog = dict(catalog)
         self.subject_rows = [
             dict(row)

@@ -13,18 +13,22 @@ import importlib.metadata
 import importlib.util
 import inspect
 import math
+import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from threading import RLock
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import Any
+
+import torch
 
 from XBrainLab.backend.model_base.braindecode_catalog import (
     BRAINCDECODE_CATALOG_ENTRIES,
     BRAINCDECODE_SOURCE_REVISION,
     BraindecodeCatalogEntry,
 )
+from XBrainLab.backend.model_requirements import braindecode_minimum_samples
 
 BRAINDECODE_MODEL_IDS = (
     "braindecode.eegnet",
@@ -404,29 +408,31 @@ def discover_model_specs(
     never causes an implicit recovery projection.
     """
     local_models = inspect.getmembers(local_model_module, inspect.isclass)
-    known_local_models = any(name in _LOCAL_DISPLAY_NAMES for name, _ in local_models)
-    specs: list[ModelSpec] = []
-    if include_braindecode and known_local_models:
+    upstream: tuple[ModelSpec, ...] = ()
+    if include_braindecode and any(
+        name in _LOCAL_DISPLAY_NAMES for name, _ in local_models
+    ):
         if provider_status is None:
-            # The searchable dialog renders this cheap metadata projection while
-            # its one checked provider snapshot is still running in the background.
-            specs.extend(_braindecode_specs(signal_context=signal_context))
-        elif provider_status.checked and not provider_status.available:
-            specs.extend(
-                discover_legacy_braindecode_model_specs(
-                    signal_context=signal_context,
+            # The dialog shows only the curated subset until preflight completes.
+            status = _braindecode_installation_status()
+            entries = {entry.model_id: entry for entry in BRAINCDECODE_CATALOG_ENTRIES}
+            upstream = tuple(
+                _braindecode_model_spec(
+                    entries[key], status, signal_context=signal_context
                 )
+                for key in BRAINDECODE_MODEL_IDS
+            )
+        elif provider_status.checked and not provider_status.available:
+            upstream = discover_legacy_braindecode_model_specs(
+                signal_context=signal_context
             )
         else:
-            specs.extend(
-                discover_braindecode_model_specs(
-                    provider_status=provider_status,
-                    signal_context=signal_context,
-                )
+            upstream = discover_braindecode_model_specs(
+                provider_status=provider_status, signal_context=signal_context
             )
-    for class_name, model_class in local_models:
-        specs.append(_local_model_spec(class_name, model_class))
-    return tuple(specs)
+    return upstream + tuple(
+        _local_model_spec(name, model) for name, model in local_models
+    )
 
 
 def discover_braindecode_model_specs(
@@ -435,10 +441,10 @@ def discover_braindecode_model_specs(
     signal_context: Mapping[str, Any] | None = None,
 ) -> tuple[ModelSpec, ...]:
     """Return the complete pinned upstream catalog, including unavailable entries."""
-    return _braindecode_specs(
-        BRAINCDECODE_CATALOG_ENTRIES,
-        provider_status=provider_status,
-        signal_context=signal_context,
+    status = provider_status or _braindecode_installation_status()
+    return tuple(
+        _braindecode_model_spec(entry, status, signal_context=signal_context)
+        for entry in BRAINCDECODE_CATALOG_ENTRIES
     )
 
 
@@ -459,6 +465,7 @@ def get_model_spec(
     *,
     provider_status: BraindecodeProviderStatus | None = None,
     signal_context: Mapping[str, Any] | None = None,
+    model_params: Mapping[str, Any] | None = None,
 ) -> ModelSpec:
     """Resolve a stable id, display label, or compatible legacy model name."""
     model_base = importlib.import_module("XBrainLab.backend.model_base")
@@ -473,7 +480,9 @@ def get_model_spec(
             return spec
     for entry in BRAINCDECODE_CATALOG_ENTRIES:
         if normalized == f"legacy.{entry.model_id}" and entry.legacy_copy_allowed:
-            return _braindecode_model_spec(entry, None, signal_context=signal_context)
+            return _braindecode_model_spec(
+                entry, None, signal_context=signal_context, model_params=model_params
+            )
         if normalized in (
             entry.model_id,
             entry.class_name.casefold(),
@@ -482,33 +491,10 @@ def get_model_spec(
             status = provider_status or braindecode_provider_status()
             if status.checked and not status.available:
                 break
-            return _braindecode_model_spec(entry, status, signal_context=signal_context)
+            return _braindecode_model_spec(
+                entry, status, signal_context=signal_context, model_params=model_params
+            )
     raise ValueError(f"Unknown model architecture: {model_name}")
-
-
-def _braindecode_specs(
-    entries: tuple[BraindecodeCatalogEntry, ...] | None = None,
-    *,
-    provider_status: BraindecodeProviderStatus | None = None,
-    signal_context: Mapping[str, Any] | None = None,
-) -> tuple[ModelSpec, ...]:
-    projected_status = provider_status or _braindecode_installation_status()
-    selected_entries = entries
-    if selected_entries is None:
-        entries_by_id = {
-            entry.model_id: entry for entry in BRAINCDECODE_CATALOG_ENTRIES
-        }
-        selected_entries = tuple(
-            entries_by_id[model_id] for model_id in BRAINDECODE_MODEL_IDS
-        )
-    return tuple(
-        _braindecode_model_spec(
-            entry,
-            projected_status,
-            signal_context=signal_context,
-        )
-        for entry in selected_entries
-    )
 
 
 def _braindecode_model_spec(
@@ -516,6 +502,7 @@ def _braindecode_model_spec(
     provider_status: BraindecodeProviderStatus | None,
     *,
     signal_context: Mapping[str, Any] | None = None,
+    model_params: Mapping[str, Any] | None = None,
 ) -> ModelSpec:
     """Bind pinned metadata to the selected upstream or local recovery provider."""
     aliases: tuple[str, ...]
@@ -544,7 +531,9 @@ def _braindecode_model_spec(
             )
 
     dataset_reason = (
-        _dataset_unavailable_reason(entry.class_name, signal_context)
+        _dataset_unavailable_reason(
+            entry.class_name, signal_context, model_params or {}
+        )
         if entry.available and not provider_reason
         else ""
     )
@@ -586,13 +575,43 @@ def _braindecode_factory(
             models = importlib.import_module(module_name)
             model_class = getattr(models, entry.class_name)
             required = _adapt_braindecode_inputs(entry, kwargs)
-            return model_class(**required, **kwargs)
+            model = model_class(**required, **kwargs)
+            if entry.class_name == "DeepSleepNet" and sys.platform == "win32":
+                model.bilstm.forward = MethodType(_sleep_lstm_forward, model.bilstm)
+            return model
 
     prefix = "LegacyBraindecode" if legacy else "Braindecode"
     build_model.__name__ = f"{prefix}{entry.class_name}"
     build_model.__xbrainlab_accepts_signal_context__ = True  # type: ignore[attr-defined]
     build_model.__xbrainlab_required_signal_context_inputs__ = entry.required_inputs  # type: ignore[attr-defined]
     return build_model
+
+
+def _sleep_lstm_forward(layer: torch.nn.LSTM, inputs: torch.Tensor, hx=None):
+    # torch 2.11/cu130 on Windows can abort at process exit after cuDNN
+    # recurrent dropout. Keep all other models and CPU execution untouched.
+    if not inputs.is_cuda:
+        return torch.nn.LSTM.forward(layer, inputs, hx)
+    return _sleep_lstm_step(layer, inputs, hx)
+
+
+def _sleep_lstm_step(layer: torch.nn.LSTM, inputs: torch.Tensor, hx=None):
+    """Run DeepSleepNet's one-step bidirectional sequence with its own weights."""
+    # Braindecode 1.6.1 adds a singleton sequence axis to each epoch. Both
+    # directions therefore see exactly the same input at each stacked layer.
+    (x,) = inputs.unbind(dim=1)
+    zero = x.new_zeros(x.size(0), layer.hidden_size)
+    hidden, cells = [], []
+    for index, weights in enumerate(layer.all_weights):
+        state = (zero, zero) if hx is None else (hx[0][index], hx[1][index])
+        h, c = torch.ops.aten.lstm_cell(x, state, *weights)
+        hidden.append(h)
+        cells.append(c)
+        if index % 2 == 1:
+            x = torch.cat(hidden[-2:], dim=1)  # pyright: ignore[reportPrivateImportUsage]
+            if index + 1 < 2 * layer.num_layers:
+                x = torch.nn.functional.dropout(x, layer.dropout, layer.training)
+    return x.unsqueeze(1), (torch.stack(hidden), torch.stack(cells))
 
 
 def _adapt_braindecode_inputs(
@@ -627,6 +646,7 @@ def _adapt_braindecode_inputs(
 def _dataset_unavailable_reason(
     class_name: str,
     signal_context: Mapping[str, Any] | None,
+    model_params: Mapping[str, Any],
 ) -> str:
     """Return a deterministic dataset compatibility reason without model imports."""
     if signal_context is None:
@@ -644,14 +664,14 @@ def _dataset_unavailable_reason(
             "This model requires reviewed, finite electrode positions for every "
             "selected channel."
         )
-    if class_name == "SleepStagerBlanco2020":
-        if samples is None or samples < 450:
-            return "SleepStagerBlanco2020 requires epochs with at least 450 samples."
-        if channels is None or channels % 2:
-            return (
-                "SleepStagerBlanco2020 requires an even number of EEG channels "
-                "with its default grouped convolutions."
-            )
+    minimum = braindecode_minimum_samples(class_name, sfreq, model_params)
+    if minimum is not None and (samples is None or samples < minimum):
+        return f"{class_name} requires epochs with at least {minimum} samples."
+    if class_name == "SleepStagerBlanco2020" and (channels is None or channels % 2):
+        return (
+            "SleepStagerBlanco2020 requires an even number of EEG channels "
+            "with its default grouped convolutions."
+        )
     if class_name == "AttnSleep" and not (
         channels == 1
         and (

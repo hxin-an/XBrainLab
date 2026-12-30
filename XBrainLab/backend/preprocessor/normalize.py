@@ -42,52 +42,24 @@ class Normalize(PreprocessBase):
 
     def data_preprocess(self, norm: str) -> list[Raw]:
         """Queue raw requests or normalize already-epoched data."""
-        canonical_method = self.canonical_method(norm)
-        for preprocessed_data in checked_recordings(
+        method = self.canonical_method(norm)
+        for recording in checked_recordings(
             self.preprocessed_data_list, "Normalizing EEG recordings"
         ):
-            self._data_preprocess(preprocessed_data, canonical_method)
-            if preprocessed_data.is_raw():
-                description = (
-                    f"{canonical_method} normalization requested "
-                    "(deferred to per-epoch application)"
-                )
-            else:
-                description = (
-                    f"{canonical_method} normalization applied independently "
-                    "per epoch and channel"
-                )
-            preprocessed_data.add_preprocess(description)
+            self._data_preprocess(recording, method)
         return self.preprocessed_data_list
 
     def _data_preprocess(self, preprocessed_data: Raw, norm: str) -> None:
-        """Applies normalization to a single data instance.
-
-        Args:
-            preprocessed_data: The data instance to preprocess.
-            norm: Normalization method (``"z score"`` or ``"minmax"``).
-
-        """
-        canonical_method = self.canonical_method(norm)
-        if preprocessed_data.is_raw():
-            preprocessed_data.set_runtime_detail(
-                NORMALIZATION_RUNTIME_KEY,
-                self._normalization_detail(
-                    canonical_method,
-                    status="pending",
-                    requested_on="raw",
-                ),
-            )
+        """Queue the canonical method on raw data or apply it to existing epochs."""
+        if not preprocessed_data.is_raw():
+            self._apply_to_epochs(preprocessed_data, norm, requested_on="epochs")
             return
-
-        self._normalize_epochs(preprocessed_data, canonical_method)
         preprocessed_data.set_runtime_detail(
             NORMALIZATION_RUNTIME_KEY,
-            self._normalization_detail(
-                canonical_method,
-                status="applied",
-                requested_on="epochs",
-            ),
+            self._normalization_detail(norm, status="pending", requested_on="raw"),
+        )
+        preprocessed_data.add_preprocess(
+            f"{norm} normalization requested (deferred to per-epoch application)"
         )
 
     @classmethod
@@ -109,19 +81,23 @@ class Normalize(PreprocessBase):
             raise ValueError("Pending normalization requires epoched data")
 
         method = cls.canonical_method(str(detail.get("method", "")))
-        cls._normalize_epochs(preprocessed_data, method)
-        preprocessed_data.set_runtime_detail(
+        cls._apply_to_epochs(preprocessed_data, method, requested_on="raw")
+        return True
+
+    @classmethod
+    def _apply_to_epochs(
+        cls, recording: Raw, method: str, *, requested_on: str
+    ) -> None:
+        cls._normalize_epochs(recording, method)
+        recording.set_runtime_detail(
             NORMALIZATION_RUNTIME_KEY,
             cls._normalization_detail(
-                method,
-                status="applied",
-                requested_on="raw",
+                method, status="applied", requested_on=requested_on
             ),
         )
-        preprocessed_data.add_preprocess(
+        recording.add_preprocess(
             f"{method} normalization applied independently per epoch and channel"
         )
-        return True
 
     @staticmethod
     def canonical_method(norm: str) -> str:

@@ -7,12 +7,12 @@ import pytest
 
 from tests.unit.llm.examples import tool_proposal as _proposal
 from XBrainLab.llm.action_contracts import AGENT_ACTION_CONTRACTS
-from XBrainLab.llm.agent.parser import CommandParser, ToolEnvelopeStatus
 from XBrainLab.llm.rag.config import RAGConfig
 from XBrainLab.llm.rag.example_policy import (
     example_decision_name,
     prompt_example_from_metadata,
     prompt_proposal_from_metadata,
+    validated_example,
 )
 
 
@@ -172,11 +172,14 @@ def test_corpus_covers_all_actions_with_complete_schemas_and_current_sources(gol
     counts = Counter()
     for item in items:
         assert set(item) == {"id", "input", "category", "expected_proposal"}
-        metadata = _metadata(item["expected_proposal"], item["input"])
-        assert prompt_proposal_from_metadata(metadata) is not None, item["id"]
-        counts[example_decision_name(metadata)] += 1
-        parsed = CommandParser.parse_product(json.dumps(item["expected_proposal"]))
-        assert parsed.status in (ToolEnvelopeStatus.VALID, ToolEnvelopeStatus.NO_TOOL)
+        metadata = validated_example(item)
+        assert metadata is not None, item["id"]
+        assert metadata["decision_name"] == item["expected_proposal"]["tool_name"]
+        assert prompt_example_from_metadata(metadata) == {
+            "input": item["input"],
+            "expected_proposal": item["expected_proposal"],
+        }
+        counts[metadata["decision_name"]] += 1
     assert set(counts) == AGENT_ACTION_CONTRACTS.tool_names() | {"respond_to_user"}
     assert all(counts[name] >= 4 for name in AGENT_ACTION_CONTRACTS.tool_names())
     assert counts["respond_to_user"] >= 12

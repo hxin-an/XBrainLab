@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any, Protocol
 
 from XBrainLab.backend.application import (
@@ -202,25 +202,12 @@ class ToolAvailability:
         return "; ".join(self.reasons)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "tool_name": self.tool_name,
-            "enabled": self.enabled,
-            "reasons": list(self.reasons),
-            "command_name": self.command_name,
-            "confirmation_required": self.confirmation_required,
-            "destructive": self.destructive,
-            "long_running": self.long_running,
-            "read_only": self.read_only,
-            "can_auto_execute": self.can_auto_execute,
-            "requires_confirmation": self.requires_confirmation,
-            "decision_boundary": self.decision_boundary,
-            "continue_allowed_after_success": self.continue_allowed_after_success,
-            "retry_limit": self.retry_limit,
-            "stop_after_success": self.stop_after_success,
-            "blocks_downstream_until_confirmed": (
-                self.blocks_downstream_until_confirmed
-            ),
+        # Keep host values opaque and omit any fields added by subclasses.
+        payload = {
+            item.name: getattr(self, item.name) for item in fields(ToolAvailability)
         }
+        payload["reasons"] = list(self.reasons)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -359,25 +346,10 @@ def get_application_context(
     )
 
 
-def get_tool_availability(
-    study: Any,
-    tool_name: str,
-    *,
-    runtime: ApplicationToolRuntime | None = None,
-) -> ToolAvailability:
-    """Return a single tool availability record."""
-    publication = _policy_publication(study, runtime)
-    return _tool_availability(
-        tool_name, publication, publication.effective_capabilities
-    )
-
-
 def checked_application_result(
-    study: Any,
     tool_name: str,
     result: object,
     context: ToolAvailabilityContext,
-    runtime: ApplicationToolRuntime | None,
 ) -> result_contract.ToolCommandResult:
     """Use the same availability snapshot for invocation and result validation."""
     if type(result) is result_contract.ToolCommandResult:
@@ -390,9 +362,7 @@ def checked_application_result(
         tool_name,
         "The assistant tool returned an invalid result contract.",
         command_name=context.availability.command_name,
-        state=context.state
-        if context.state is not None
-        else _state_snapshot_dict(study, runtime=runtime),
+        state=context.state,
         capability=context.availability.to_dict(),
         error_type="contract",
         recoverable=False,
@@ -404,9 +374,8 @@ def execute_application_tool_command(
     study: Any,
     tool_name: str,
     params: dict[str, Any],
-    availability: ToolAvailability | None = None,
-    state: dict[str, Any] | None = None,
     *,
+    context: ToolAvailabilityContext | None = None,
     runtime: ApplicationToolRuntime | None = None,
 ) -> result_contract.ToolCommandResult | None:
     """Execute a tool through ApplicationService when a direct command exists.
@@ -415,16 +384,9 @@ def execute_application_tool_command(
     mapped UI-request adapters when a runtime is present. A mapped product tool
     without an application runtime fails closed before arguments are inspected.
     """
-    contract = AGENT_ACTION_CONTRACTS.contract_for(tool_name)
-    if contract is None:
+    if tool_name not in APPLICATION_COMMAND_TOOLS:
         return None
-    if contract.execution_kind is not AgentExecutionKind.APPLICATION_COMMAND:
-        return None
-
-    mapped_command = contract.capability_command
-    if mapped_command is None:  # guarded by registry validation
-        raise RuntimeError(f"Application tool '{tool_name}' has no capability command.")
-
+    mapped_command = TOOL_TO_COMMAND[tool_name]
     application_runtime = _resolve_application_tool_runtime(study, runtime)
     if application_runtime is None:
         failure = APPLICATION_TOOL_RUNTIME_REQUIRED_FAILURE
@@ -432,8 +394,8 @@ def execute_application_tool_command(
             tool_name,
             failure.message,
             command_name=mapped_command.value,
-            state=state,
-            capability=availability.to_dict() if availability else None,
+            state=context.state if context else None,
+            capability=context.availability.to_dict() if context else None,
             error_type=failure.error_type,
             error_code=failure.code,
             recovery_action=failure.recovery_action,
@@ -450,21 +412,14 @@ def execute_application_tool_command(
     except TrainingInputContractError as exc:
         command = None
         input_error = str(exc)
-    if availability is None:
-        try:
-            availability = get_tool_availability(
-                study,
-                tool_name,
-                runtime=application_runtime,
-            )
-        except CapabilityPolicyUnavailableError:
-            availability = None
-
     if command is None:
-        if availability is None:
-            return None
-        if state is None:
-            state = _state_snapshot_dict(study, runtime=application_runtime)
+        if context is None:
+            context = get_application_context(
+                study, tool_name, runtime=application_runtime
+            )
+            if context is None:
+                return None
+        availability, state = context.availability, context.state
         if not availability.enabled:
             return blocked_tool_result(tool_name, availability, state=state)
 
@@ -479,7 +434,7 @@ def execute_application_tool_command(
         )
 
     result = application_runtime.execute(command)
-    result_availability = availability
+    result_availability = context.availability if context else None
     if hasattr(result.state, "state_reliable"):
         capability = build_capability_policy(result.state).get(mapped_command)
         result_availability = _from_capability(
@@ -499,6 +454,42 @@ def _command_for_tool(
     params: dict[str, Any],
 ) -> Command | None:
     """Build an ApplicationService command for a supported agent tool."""
+    if TOOL_TO_COMMAND.get(tool_name) is CommandName.PREPROCESS:
+        return _preprocess_for_tool(tool_name, params)
+
+    if tool_name == "reset_preprocessing":
+        return ResetPreprocessCommand(
+            confirmed=_boolean_param(params, "confirmed"),
+        )
+
+    if tool_name == "clear_training_history":
+        return ClearTrainingHistoryCommand(
+            confirmed=_boolean_param(params, "confirmed"),
+        )
+
+    if tool_name == "start_training":
+        return TrainCommand(
+            append=_boolean_param(params, "append", default=True),
+            interactive=_boolean_param(params, "interactive", default=True),
+            confirmed=_boolean_param(params, "confirmed"),
+            resource_preflight_confirmed=_boolean_param(
+                params,
+                "resource_preflight_confirmed",
+            ),
+            resource_preflight_token=_optional_str(
+                params.get("resource_preflight_token")
+            ),
+        )
+
+    if tool_name == "stop_training":
+        return StopTrainingCommand()
+
+    return None
+
+
+def _preprocess_for_tool(
+    tool_name: str, params: dict[str, Any]
+) -> PreprocessCommand | None:
     if tool_name == "apply_bandpass_filter":
         low_freq = params.get("low_freq")
         high_freq = params.get("high_freq")
@@ -538,33 +529,6 @@ def _command_for_tool(
             else PreprocessOperation.REREFERENCE
         )
         return PreprocessCommand(operation=operation, method=str(method))
-
-    if tool_name == "reset_preprocessing":
-        return ResetPreprocessCommand(
-            confirmed=_boolean_param(params, "confirmed"),
-        )
-
-    if tool_name == "clear_training_history":
-        return ClearTrainingHistoryCommand(
-            confirmed=_boolean_param(params, "confirmed"),
-        )
-
-    if tool_name == "start_training":
-        return TrainCommand(
-            append=_boolean_param(params, "append", default=True),
-            interactive=_boolean_param(params, "interactive", default=True),
-            confirmed=_boolean_param(params, "confirmed"),
-            resource_preflight_confirmed=_boolean_param(
-                params,
-                "resource_preflight_confirmed",
-            ),
-            resource_preflight_token=_optional_str(
-                params.get("resource_preflight_token")
-            ),
-        )
-
-    if tool_name == "stop_training":
-        return StopTrainingCommand()
 
     return None
 
@@ -608,18 +572,3 @@ def _from_capability(
             capability.blocks_downstream_until_confirmed
         ),
     )
-
-
-def _state_snapshot_dict(
-    study: Any,
-    *,
-    runtime: ApplicationToolRuntime | None = None,
-) -> dict[str, Any] | None:
-    application_runtime = _resolve_application_tool_runtime(study, runtime)
-    if application_runtime is None:
-        return None
-    try:
-        publication = application_runtime.get_view_publication()
-        return publication.state.to_dict()
-    except Exception:
-        return None

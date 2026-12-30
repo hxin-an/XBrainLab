@@ -1,14 +1,13 @@
-"""Reviewing embedded and BIDS event codes, roles and class names."""
+"""Embedded event selection and class mapping in Match Labels."""
 
 from pathlib import Path
 
 import pytest
-from PyQt6.QtCore import Qt
+from PyQt6 import sip
+from PyQt6.QtCore import QCoreApplication, QEvent, Qt
 from PyQt6.QtWidgets import (
     QComboBox,
     QLabel,
-    QLineEdit,
-    QPushButton,
     QWidget,
 )
 
@@ -18,14 +17,11 @@ from XBrainLab.ui.dialogs.dataset.data_interpretation_preview_dialog import (
 )
 
 from .controls import (
-    _bids_events,
-    _bids_scan,
     _click_button,
     _embedded_choices,
     _event,
     _external_labels_dialog,
     _gdf_scan,
-    _interval_preview,
     _label_text,
     _make_dialog,
     _mat_trials,
@@ -33,10 +29,10 @@ from .controls import (
     _metadata_row,
     _pending_preview_dialog,
     _review_action,
+    _select_data,
     _show_step,
     _show_wizard,
     _single_issue,
-    _single_run_bids_scan,
     _source_scan,
     _validation_decision,
     _visible_class_editors,
@@ -44,80 +40,32 @@ from .controls import (
 )
 
 
-def _unresolved_value(name):
-    return {
-        "role": "unknown",
-        "keep_event": None,
-        "use_as_class": None,
-        "suggested_name": name,
-        "decision": "unresolved",
-        "count": 3,
-    }
-
-
-def _bids_value_dialog(qtbot, events_path, values, *, task=None, **options):
-    recording = "/tmp/source/sub-01_task-mi_eeg.vhdr"
-    preview = {}
-    if task is not None:
-        preview["metadata_preview"] = [
-            _metadata(
-                Path(recording).name,
-                subject=("01", "resolved"),
-                session=("", "optional"),
-                task=task,
-                run=("", "optional"),
-            )
-        ]
-    preview["label_carrier_preview"] = [
-        _bids_events(
-            events_path,
-            selected_target_file=recording,
-            selected_duration_field="duration",
-            placement_method="interval",
-            granularity="event",
-            role="external labels",
-            value_decisions=values,
-        )
-    ]
-    return _make_dialog(
-        qtbot,
-        scan_result=_bids_scan([recording], [events_path]),
-        preview=preview,
-        validation_decision=_single_issue(
-            "blocked", "Match Labels", "Event values are unresolved."
-        ),
-        **options,
-    )
-
-
 def test_match_labels_internal_source_hides_loaded_label_setup(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "event_roles": {"internal_events": "class cue"},
-            "class_map": {"769": "left", "770": "right"},
-        },
+        _gdf_scan(),
         decision="needs_confirmation",
+        event_roles={"internal_events": "class cue"},
+        class_map={"769": "left", "770": "right"},
     )
     _show_wizard(qtbot, dialog)
     _show_step(dialog, "Match Labels", qtbot)
 
-    assert dialog.label_source_mode_combo.currentData() == "internal_events"
-    assert dialog.label_source_mode_combo.width() == 225
-    assert dialog.label_source_mode_combo.maximumWidth() == 225
+    assert dialog.match.label_source_mode_combo.currentData() == "internal_events"
+    assert dialog.match.label_source_mode_combo.width() == 225
+    assert dialog.match.label_source_mode_combo.maximumWidth() == 225
     text = _visible_step_text(dialog, "Match Labels")
     assert "Use labels from" not in text
     assert "Source" in text
     assert "Use events inside the EEG files" not in text
-    assert not dialog.internal_event_card.isVisible()
-    assert dialog.event_group.isVisible()
-    assert dialog.event_group.title() == ""
-    event_group_text = _label_text(dialog.event_group)
+    assert not dialog.match.internal_event_card.isVisible()
+    assert dialog.match.internal.event_group.isVisible()
+    assert dialog.match.internal.event_group.title() == ""
+    event_group_text = _label_text(dialog.match.internal.event_group)
     assert "Labels inside EEG files" in event_group_text
-    assert not dialog.pairing_card.isVisible()
-    assert not dialog.label_values_card.isVisible()
-    assert not dialog.placement_card.isVisible()
+    assert not dialog.match.pairing_card.isVisible()
+    assert not dialog.match.label_values_card.isVisible()
+    assert not dialog.match.placement.placement_card.isVisible()
     assert dialog.get_result()["choices"]["label_carrier"] == "embedded_events"
 
 
@@ -135,12 +83,20 @@ def test_match_labels_internal_source_does_not_return_label_file_choices(qtbot):
     )
     _show_step(dialog, "Match Labels")
 
-    internal_index = dialog.label_source_mode_combo.findData("internal_events")
-    dialog.label_source_mode_combo.setCurrentIndex(internal_index)
-    editor = dialog.event_tree.itemWidget(dialog.event_tree.topLevelItem(0), 2)
+    internal_index = _select_data(
+        dialog.match.label_source_mode_combo, "internal_events"
+    )
+    editor = dialog.match.internal.event_tree.itemWidget(
+        dialog.match.internal.event_tree.topLevelItem(0), 2
+    )
     assert isinstance(editor, QComboBox)
-    dialog.label_source_mode_combo.activated.emit(internal_index)
-    assert dialog.event_tree.itemWidget(dialog.event_tree.topLevelItem(0), 2) is editor
+    dialog.match.label_source_mode_combo.activated.emit(internal_index)
+    assert (
+        dialog.match.internal.event_tree.itemWidget(
+            dialog.match.internal.event_tree.topLevelItem(0), 2
+        )
+        is editor
+    )
     result = dialog.get_result()
 
     assert result["choices"]["label_carrier"] == "embedded_events"
@@ -155,33 +111,31 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
     label_path = "/tmp/source/sub-01_task-rest_events.tsv"
     dialog = _make_dialog(
         qtbot,
-        scan_result={
+        {
             "source_path": "/tmp/source",
             "eeg_files": ["/tmp/source/sub-01_task-rest_eeg.vhdr"],
             "label_carriers": [label_path],
             "bids": {"is_bids": True},
         },
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": label_path,
-                    "format": "BIDS events",
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                }
-            ],
-            "internal_event_preview": (
-                {"candidate_label_events": [], "not_used_events": [], "total_files": 1}
-                if preview_loaded
-                else {}
-            ),
-        },
         decision="needs_confirmation",
+        label_carrier_preview=[
+            {
+                "path": label_path,
+                "format": "BIDS events",
+                "selected_label_field": "trial_type",
+                "selected_anchor": "onset",
+            }
+        ],
+        internal_event_preview={
+            "candidate_label_events": [],
+            "not_used_events": [],
+            "total_files": 1,
+        }
+        if preview_loaded
+        else {},
     )
     _show_step(dialog, "Match Labels", show=True)
-    dialog.label_source_mode_combo.setCurrentIndex(
-        dialog.label_source_mode_combo.findData("internal_events")
-    )
+    _select_data(dialog.match.label_source_mode_combo, "internal_events")
     assert dialog.next_button.isEnabled() is (not preview_loaded)
     assert (dialog.next_button.text() == "Refresh label preview") is (
         not preview_loaded
@@ -189,13 +143,9 @@ def test_internal_source_refresh_distinguishes_unread_from_empty_events(
     assert not _visible_class_editors(dialog)
     if not preview_loaded:
         # Switching back before submitting must not retain an internal refresh action.
-        dialog.label_source_mode_combo.setCurrentIndex(
-            dialog.label_source_mode_combo.findData("loaded_label_files")
-        )
+        _select_data(dialog.match.label_source_mode_combo, "loaded_label_files")
         assert dialog.next_button.text() != "Refresh label preview"
-        dialog.label_source_mode_combo.setCurrentIndex(
-            dialog.label_source_mode_combo.findData("internal_events")
-        )
+        _select_data(dialog.match.label_source_mode_combo, "internal_events")
         dialog.next_button.click()
         assert dialog.get_result()["resume_step"] == "Match Labels"
         assert dialog.get_result()["choices"]["label_carrier"] == "embedded_events"
@@ -224,24 +174,27 @@ def test_match_labels_internal_source_hides_label_file_class_map(qtbot):
 
     assert list(_visible_class_editors(dialog)) == ["1", "2", "3", "4"]
 
-    internal_index = dialog.label_source_mode_combo.findData("internal_events")
-    dialog.label_source_mode_combo.setCurrentIndex(internal_index)
-    dialog.label_source_mode_combo.activated.emit(internal_index)
+    internal_index = _select_data(
+        dialog.match.label_source_mode_combo, "internal_events"
+    )
+    dialog.match.label_source_mode_combo.activated.emit(internal_index)
     result = dialog.get_result()
 
     assert not _visible_class_editors(dialog)
     assert "class_map" not in result["choices"]
     assert result["choices"]["label_carrier"] == "embedded_events"
-    assert "Internal EEG events" in _tree_text(dialog.event_tree)
+    assert dialog.match.internal.event_tree.findItems(
+        "Internal EEG events", Qt.MatchFlag.MatchExactly
+    )
 
 
 def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
     dialog = _external_class_map(qtbot, ["1", "2"])
     _show_step(dialog, "Match Labels", qtbot, show=True)
 
-    selector = dialog.label_source_mode_combo
+    selector = dialog.match.label_source_mode_combo
     for mode in ("internal_events", "loaded_label_files", "internal_events"):
-        selector.setCurrentIndex(selector.findData(mode))
+        _select_data(selector, mode)
         qtbot.wait(0)
 
     assert not _visible_class_editors(dialog)
@@ -251,48 +204,46 @@ def test_match_labels_can_toggle_source_after_class_map_widget_rebuild(qtbot):
 def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(
+        _source_scan(
             ["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf", "/tmp/source/A03T.gdf"]
         ),
-        preview={
-            "internal_event_preview": {
-                "pattern_status": "Shared event pattern detected",
-                "names_reliable": False,
-                "candidate_label_events": [
-                    _event(
-                        "769",
-                        288,
-                        code="1",
-                        use_as="Class label",
-                        coverage="3/3 files",
-                        evidence="Repeats once per trial",
-                    ),
-                    _event(
-                        "770",
-                        288,
-                        code="2",
-                        use_as="Class label",
-                        coverage="3/3 files",
-                        evidence="Repeats once per trial",
-                    ),
-                ],
-                "not_used_events": [
-                    {
-                        "code": "768",
-                        "use_as": "Epoch anchor",
-                        "reason": "Trial start event",
-                        "event_count": 288,
-                    },
-                    {
-                        "code": "1023",
-                        "use_as": "Exclude",
-                        "reason": "Rejected trial / artifact",
-                        "event_count": 6,
-                    },
-                ],
-            },
-        },
         decision="needs_confirmation",
+        internal_event_preview={
+            "pattern_status": "Shared event pattern detected",
+            "names_reliable": False,
+            "candidate_label_events": [
+                _event(
+                    "769",
+                    288,
+                    code="1",
+                    use_as="Class label",
+                    coverage="3/3 files",
+                    evidence="Repeats once per trial",
+                ),
+                _event(
+                    "770",
+                    288,
+                    code="2",
+                    use_as="Class label",
+                    coverage="3/3 files",
+                    evidence="Repeats once per trial",
+                ),
+            ],
+            "not_used_events": [
+                {
+                    "code": "768",
+                    "use_as": "Epoch anchor",
+                    "reason": "Trial start event",
+                    "event_count": 288,
+                },
+                {
+                    "code": "1023",
+                    "use_as": "Exclude",
+                    "reason": "Rejected trial / artifact",
+                    "event_count": 6,
+                },
+            ],
+        },
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
 
@@ -314,8 +265,8 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
     assert "768" in visible_text
     assert "EEG event only" in visible_text
     assert "Not used for training" not in visible_text
-    assert dialog.event_group.title() == ""
-    assert dialog.event_group.maximumHeight() > 1000
+    assert dialog.match.internal.event_group.title() == ""
+    assert dialog.match.internal.event_group.maximumHeight() > 1000
 
     assert list(_visible_class_editors(dialog)) == ["769", "770"]
     class_selector = _visible_class_editors(dialog)["769"]
@@ -341,6 +292,23 @@ def test_match_labels_internal_source_uses_task_panel_for_suggested_events(qtbot
     }
 
 
+def test_overlapping_event_codes_keep_table_order_and_training_priority(qtbot):
+    dialog = _make_dialog(
+        qtbot,
+        _gdf_scan(),
+        decision="needs_confirmation",
+        internal_event_preview={
+            "candidate_events": [_event(code, 1) for code in ("T", "10", "2")],
+            "excluded_events": [_event(code, 1) for code in ("9", "2", "3", "9")],
+        },
+    )
+    _show_step(dialog, "Match Labels", qtbot, show=True)
+    assert list(_visible_class_editors(dialog)) == ["2", "10", "T"]
+    selection = dialog.get_result()["choices"]["internal_event_selection"]
+    assert selection["label_event_codes"] == ["2", "10", "T"]
+    assert selection["not_label_event_codes"] == ["3", "9"]
+
+
 def _left_right_events():
     return {
         "candidate_label_events": [_event("769", 72), _event("770", 72)],
@@ -352,13 +320,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     """An embedded-event draft cannot bypass review on a partial local choice."""
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "metadata_preview": [
-                _metadata("A01T.gdf", subject=("", "needs_confirmation"))
-            ],
-            "internal_event_preview": _left_right_events(),
-        },
+        _gdf_scan(),
         validation_decision=_validation_decision(
             "needs_confirmation",
             [
@@ -374,10 +336,13 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
                 ),
             ],
         ),
+        metadata_preview=[_metadata("A01T.gdf", subject=("", "needs_confirmation"))],
+        internal_event_preview=_left_right_events(),
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
+    dialog._step_titles[dialog.step_stack.currentIndex()] = "Assign classes"
 
-    assert dialog._label_placement_needs_review() is True
+    assert dialog.match.review().needs_review is True
     assert dialog.get_result()["confirmed"] is False
     assert not dialog.next_button.isEnabled()
 
@@ -387,7 +352,7 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     metadata_item.setText(1, "01")
     qtbot.wait(0)
 
-    assert dialog._label_placement_needs_review() is True
+    assert dialog.match.review().needs_review is True
     assert dialog.get_result()["confirmed"] is False
     assert not dialog.next_button.isEnabled()
 
@@ -395,32 +360,54 @@ def test_match_labels_internal_source_requires_complete_named_selection(qtbot):
     second_selector.setCurrentText("Right hand")
     qtbot.wait(0)
 
-    assert dialog._label_placement_needs_review() is False
-    assert dialog._match_labels_need_fresh_review() is True
+    assert dialog.match.review().needs_review is False
     assert dialog.next_button.isEnabled()
+    with qtbot.waitSignal(dialog.accepted):
+        dialog.next_button.click()
+    assert dialog.get_result()["resume_step"] == "Review and Import"
 
 
 def _embedded_event_dialog(qtbot, *, mapped=True):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "class_map": {"769": "left", "770": "right"} if mapped else {},
-            "class_map_source": "internal_events",
-            "metadata_preview": [_metadata("A01T.gdf", subject="01")],
-            "internal_event_preview": _left_right_events(),
-        },
+        _gdf_scan(),
         validation_decision=_single_issue(
             "needs_confirmation",
             "Match Labels",
             "Confirm which EEG events become training labels.",
         ),
         choices=_embedded_choices(),
+        class_map={"769": "left", "770": "right"} if mapped else {},
+        class_map_source="internal_events",
+        metadata_preview=[_metadata("A01T.gdf", subject="01")],
+        internal_event_preview=_left_right_events(),
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
 
     assert dialog.next_button.isEnabled()
     return dialog
+
+
+def test_closing_wizard_after_event_edit_cancels_pending_layout(qtbot):
+    """The owner may delete the wizard before the next Qt layout pass."""
+    dialog = DataInterpretationPreviewDialog(
+        scan_result=_gdf_scan(),
+        preview={"internal_event_preview": _left_right_events()},
+        validation_decision={"decision": "safe"},
+        initial_step="Match Labels",
+    )
+    dialog.show()
+    qtbot.wait(0)
+    _click_button(dialog, "Exclude from training", event_code="769")
+    assert list(_visible_class_editors(dialog)) == ["770"]
+
+    dialog.reject()
+    dialog.deleteLater()
+    QCoreApplication.sendPostedEvents(dialog, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(dialog)
+    with qtbot.captureExceptions() as errors:
+        QCoreApplication.processEvents()
+    assert not errors
 
 
 @pytest.mark.parametrize("mapped", [False, True])
@@ -469,10 +456,10 @@ def test_exclusions_from_map_only_preview_reach_review(qtbot):
 
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={"class_map": {"769": "left", "770": "right"}},
+        _gdf_scan(),
         choices={"label_carrier": "embedded_events"},
         decision="needs_confirmation",
+        class_map={"769": "left", "770": "right"},
     )
     _show_step(dialog, "Match Labels", show=True)
     _click_button(dialog, "Exclude from training", event_code="769")
@@ -498,7 +485,7 @@ def test_exclusions_from_map_only_preview_reach_review(qtbot):
 
 
 def _assert_internal_tables_fit(dialog):
-    group = dialog.event_group
+    group = dialog.match.internal.event_group
     training = group.findChild(QWidget, "DataImportInternalLabelsTable")
     other = group.findChild(QWidget, "DataImportInternalOtherEventsTable")
     title = next(
@@ -517,17 +504,17 @@ def _assert_internal_tables_fit(dialog):
 
 def test_switching_label_sources_keeps_internal_edits_private(qtbot):
     dialog = _embedded_event_dialog(qtbot)
-    combo = dialog.label_source_mode_combo
+    combo = dialog.match.label_source_mode_combo
     qtbot.waitUntil(lambda: _assert_internal_tables_fit(dialog))
     editors = _visible_class_editors(dialog)
     editors["769"].setCurrentText("Revised")
     editors["770"].setCurrentText("")
-    combo.setCurrentIndex(combo.findData("loaded_label_files"))
+    _select_data(combo, "loaded_label_files")
     external = dialog.get_result()["choices"]
     assert "internal_event_selection" not in external
     assert "Revised" not in external.get("class_map", {}).values()
 
-    combo.setCurrentIndex(combo.findData("internal_events"))
+    _select_data(combo, "internal_events")
     qtbot.waitUntil(lambda: _assert_internal_tables_fit(dialog))
     restored = _visible_class_editors(dialog)
     assert restored["769"].currentText() == "Revised"
@@ -545,41 +532,39 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
     staged_choices = embedded_run_choices(Path(source).name, class_map)
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan([source], source=source),
-        preview={
-            "metadata_preview": [
-                _metadata(
-                    Path(source).name,
-                    subject="S008",
-                    task="motor imagery",
-                    run="04",
-                )
-            ],
-            "internal_event_preview": {
-                "pattern_status": "Run-dependent event names need review",
-                "names_reliable": False,
-                "candidate_label_events": [],
-                "not_used_events": [
-                    _event("T0", 15),
-                    _event("T1", 7),
-                    _event("T2", 8),
-                ],
-            },
-        },
+        _source_scan([source], source=source),
         validation_decision=_single_issue(
             "blocked", "Match Labels", "Confirm run-dependent T1/T2 event mapping."
         ),
         initial_step="Review and Import",
         choices=staged_choices,
+        metadata_preview=[
+            _metadata(
+                Path(source).name,
+                subject="S008",
+                task="motor imagery",
+                run="04",
+            )
+        ],
+        internal_event_preview={
+            "pattern_status": "Run-dependent event names need review",
+            "names_reliable": False,
+            "candidate_label_events": [],
+            "not_used_events": [
+                _event("T0", 15),
+                _event("T1", 7),
+                _event("T2", 8),
+            ],
+        },
     )
     _show_wizard(qtbot, dialog)
 
     assert dialog.step_stack.currentIndex() == dialog._step_titles.index(
         "Review and Import"
     )
-    action_text = _label_text(dialog.review_actions_panel)
+    action_text = _label_text(dialog.review.review_actions_panel)
     assert "Cannot import yet" not in action_text
-    assert not dialog.review_actions_panel.isVisibleTo(dialog)
+    assert not dialog.review.review_actions_panel.isVisibleTo(dialog)
     assert dialog.apply_button.isEnabled()
 
     _show_step(dialog, "Match Labels")
@@ -602,86 +587,26 @@ def test_cancelled_physionet_revalidation_restores_staged_event_draft(qtbot):
     }
 
 
-def test_same_named_recordings_and_labels_restore_only_their_own_edits(qtbot):
-    eeg = ["/data/one/test_raw.fif", "/data/two/test_raw.fif"]
-    labels = ["/data/one/events.tsv", "/data/two/events.tsv"]
-    source_row = {
-        "role": "stimulus",
-        "keep_event": True,
-        "use_as_class": True,
-        "class_name": "left",
-        "decision": "resolved",
-        "count": 2,
-    }
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_source_scan(eeg, labels, source="/data"),
-        preview={
-            "selected_eeg_files": eeg,
-            "metadata_preview": [{"file": path} for path in eeg],
-            "label_carrier_preview": [
-                {"path": path, "value_decisions": {"left": source_row}}
-                for path in labels
-            ],
-        },
-        choices={
-            "metadata_overrides": {eeg[0]: {"subject": "first"}},
-            "label_carrier_choices": {
-                labels[0]: {
-                    "value_decisions": {
-                        "left": {"class_name": "reviewed", "count": 900}
-                    }
-                }
-            },
-        },
-        decision="safe",
-    )
-    rows = [_metadata_row(dialog, index) for index in range(2)]
-    assert [row.text(0) for row in rows] == ["test_raw.fif"] * 2
-    assert [row.text(1) for row in rows] == ["first", ""]
-    dialog.file_tree.apply_parsed_values({eeg[1]: ("second", "-", "-", "-")})
-    assert dialog.get_result()["choices"]["metadata_overrides"] == {
-        eeg[0]: {"subject": "first"},
-        eeg[1]: {"subject": "second"},
-    }
-    editor = dialog.event_value_editor
-    assert editor is not None
-    decisions = editor.changed_decisions_by_carrier()
-    assert set(decisions) == {labels[0]}
-    assert decisions[labels[0]]["left"]["class_name"] == "reviewed"
-    counts = editor.findChildren(QLabel, "DataImportValueDecisionCoverage")
-    assert all("2 occurrences" in label.toolTip() for label in counts)
-
-
-def test_class_name_suggestions_do_not_mix_in_non_class_event_uses() -> None:
-    choices = dict(DataInterpretationPreviewDialog._class_label_choices(""))
-
-    assert "Artifact" not in choices
-    assert "Ignored" not in choices
-
-
 def test_match_labels_internal_source_moves_events_between_sections(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_source_scan(["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"]),
-        preview={
-            "internal_event_preview": {
-                "pattern_status": "Shared event pattern detected",
-                "candidate_label_events": [
-                    {"code": "1", "event_code": "769", "coverage": "2/2 files"},
-                    {"code": "2", "event_code": "770", "coverage": "2/2 files"},
-                ],
-                "not_used_events": [
-                    {
-                        "code": "768",
-                        "use_as": "Trial timing",
-                        "reason": "Trial start marker",
-                        "coverage": "2/2 files",
-                    },
-                ],
-            },
-        },
+        _source_scan(["/tmp/source/A01T.gdf", "/tmp/source/A02T.gdf"]),
         decision="needs_confirmation",
+        internal_event_preview={
+            "pattern_status": "Shared event pattern detected",
+            "candidate_label_events": [
+                {"code": "1", "event_code": "769", "coverage": "2/2 files"},
+                {"code": "2", "event_code": "770", "coverage": "2/2 files"},
+            ],
+            "not_used_events": [
+                {
+                    "code": "768",
+                    "use_as": "Trial timing",
+                    "reason": "Trial start marker",
+                    "coverage": "2/2 files",
+                },
+            ],
+        },
     )
     _show_step(dialog, "Match Labels", qtbot, show=True)
 
@@ -715,595 +640,12 @@ def test_match_labels_internal_source_moves_events_between_sections(qtbot):
 def test_match_labels_class_names_are_sorted_by_code(qtbot):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={
-            "class_map": {"770": "right", "769": "left", "771": "feet"},
-        },
+        _gdf_scan(),
         decision="needs_confirmation",
+        class_map={"770": "right", "769": "left", "771": "feet"},
     )
 
     assert list(_visible_class_editors(dialog)) == ["769", "770", "771"]
-
-
-def test_match_labels_step_keeps_bids_decisions_without_duplicate_event_card(qtbot):
-    events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_bids_scan(
-            ["/tmp/source/sub-01_task-mi_run-01_raw.fif"],
-            [events_path],
-            subjects=["01"],
-            sessions=[],
-            tasks=["mi"],
-            runs=["01"],
-        ),
-        preview={
-            "class_map": {"left": "Left hand", "right": "Right hand"},
-            "class_map_source": "label_carriers",
-            "label_carrier_preview": [
-                _bids_events(
-                    events_path,
-                    bids_event_columns=["onset", "duration", "trial_type"],
-                    label_candidates=["trial_type"],
-                    anchor_candidates=["onset"],
-                    time_field_candidates=["onset"],
-                    duration_candidates=["duration"],
-                    label_field_recommendation={
-                        "field": "trial_type",
-                        "source": "bids_multi_run_evidence",
-                        "reason_code": "trial_type_has_task_labels",
-                        "facts": {"selected_run_count": 1},
-                        "reason": "trial_type uses a generic event-role taxonomy and the semantic-refinement evaluator kept untouched runs.",
-                    },
-                    selected_duration_field="duration",
-                    label_value_counts={"left": 3, "right": 3},
-                    value_decisions={
-                        "left": _unresolved_value("Left hand"),
-                        "right": _unresolved_value("Right hand"),
-                    },
-                    placement_method="time_field",
-                    events_json_sidecar_present=True,
-                    warnings=[
-                        "sub-01_task-mi_run-01_events.tsv events.json sidecar is missing; class names and event semantics need confirmation."
-                    ],
-                ),
-            ],
-        },
-        decision="needs_confirmation",
-    )
-    _show_wizard(qtbot, dialog, 1040, 820)
-
-    _show_step(dialog, "Match Labels", qtbot)
-    text = _visible_step_text(dialog, "Match Labels")
-
-    assert not hasattr(dialog, "bids_event_review_card")
-    assert "events.tsv columns" not in text
-    assert "EEG/event pairing" not in text
-    assert "Timing fields" not in text
-    assert "Read labels from" in text
-    assert dialog.rule_label_field_combo.currentText() == "Trial type"
-    assert (
-        "Trial type contains the task labels."
-        in dialog.rule_label_field_combo.toolTip()
-    )
-    assert dialog.label_values_status_label.isHidden()
-    assert "generic event-role taxonomy" not in text
-    assert "semantic-refinement" not in text
-    assert "untouched runs" not in text
-    assert "Event value decisions" in text
-    assert dialog.event_value_editor is not None
-    assert any(
-        editor.text() == "Left hand"
-        for editor in dialog.event_value_editor.findChildren(QLineEdit)
-    )
-    assert "3 · 1/1" in text
-    assert "events.json sidecar is missing" not in text
-    assert "Choose which values are training classes" not in text
-    assert "BIDS label values" in text
-    assert "File pairing" not in text
-    assert "Place labels by" not in text
-    assert dialog.label_values_card.isVisibleTo(dialog)
-    assert not dialog.pairing_card.isVisibleTo(dialog)
-    assert not dialog.placement_card.isVisibleTo(dialog)
-
-
-def test_bids_value_recommendation_uses_short_product_copy() -> None:
-    text = DataInterpretationPreviewDialog._bids_label_field_recommendation_text(
-        {
-            "field": "value",
-            "source": "bids_multi_run_evidence",
-            "reason_code": "value_has_described_classes",
-            "facts": {"selected_run_count": 3},
-            "reason": (
-                "generic event-role taxonomy; semantic-refinement across untouched runs"
-            ),
-        }
-    )
-
-    assert text == "Recommended from class descriptions across 3 selected runs."
-    assert "taxonomy" not in text
-    assert "refinement" not in text
-    assert "untouched" not in text
-
-
-def test_bids_mixed_explicit_label_fields_require_common_field_review(qtbot):
-    carriers = []
-    eeg_files = []
-    events_files = []
-    for run, field in ((1, "trial_type"), (2, "value")):
-        eeg = f"/tmp/source/sub-01_task-P300_run-{run}_eeg.set"
-        events = f"/tmp/source/sub-01_task-P300_run-{run}_events.tsv"
-        eeg_files.append(eeg)
-        events_files.append(events)
-        carriers.append(
-            {
-                "path": events,
-                "name": Path(events).name,
-                "format": "BIDS events",
-                "selected_target_file": eeg,
-                "label_candidates": ["trial_type", "value"],
-                "selected_label_field": field,
-                "selected_anchor": "onset",
-                "selected_duration_field": "duration",
-                "label_field_recommendation": {
-                    "field": field,
-                    "source": "explicit_selection",
-                    "reason": "Kept the explicit user or recipe selection.",
-                },
-                "value_decisions": {},
-            }
-        )
-
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_bids_scan(eeg_files, events_files),
-        preview={"label_carrier_preview": carriers},
-        decision="needs_confirmation",
-    )
-
-    _show_step(dialog, "Match Labels")
-
-    assert dialog.rule_label_field_combo.currentData() == ""
-    assert "Choose the field that contains the label values" in (
-        dialog.label_values_status_label.text()
-    )
-
-
-def test_bids_present_sidecar_without_selected_field_levels_requests_class_review(
-    qtbot,
-):
-    events = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_bids_scan(["/tmp/source/sub-01_task-mi_eeg.vhdr"], [events]),
-        preview={
-            "label_carrier_preview": [
-                {
-                    "path": events,
-                    "name": Path(events).name,
-                    "format": "BIDS events",
-                    "selected_target_file": "/tmp/source/sub-01_task-mi_eeg.vhdr",
-                    "label_candidates": ["trial_type"],
-                    "selected_label_field": "trial_type",
-                    "selected_anchor": "onset",
-                    "selected_duration_field": "duration",
-                    "events_json_sidecar_present": True,
-                    "selected_label_field_levels_available": False,
-                    "value_decisions": {
-                        "left": {
-                            "decision": "unresolved",
-                            "suggested_name": "left",
-                        },
-                        "right": {
-                            "decision": "unresolved",
-                            "suggested_name": "right",
-                        },
-                    },
-                }
-            ]
-        },
-        decision="needs_confirmation",
-    )
-
-    _show_step(dialog, "Match Labels")
-
-    assert (
-        "Choose which values are training classes"
-        in dialog.label_values_status_label.text()
-    )
-
-
-def test_bids_value_decisions_are_returned_to_backend_choices(qtbot, monkeypatch):
-    events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _bids_value_dialog(
-        qtbot,
-        events_path,
-        {
-            "left": _unresolved_value("Left hand"),
-            "button_press": _unresolved_value("Button press"),
-        },
-        task=("mi", "resolved"),
-    )
-    _show_wizard(qtbot, dialog, 752, 752)
-
-    assert dialog.rule_use_as_combo.currentData() == "external labels"
-    for step_title in ("Review Metadata", "Match Labels", "Review and Import"):
-        _show_step(dialog, step_title, qtbot)
-        assert not dialog.rule_use_as_combo.isVisibleTo(dialog)
-
-    assert dialog.event_value_editor is not None
-    _show_step(dialog, "Match Labels", qtbot)
-    with monkeypatch.context() as hidden:
-        hidden.setattr(
-            dialog,
-            "_refresh_review",
-            lambda *_: pytest.fail("Rebuilt a hidden review while editing labels"),
-        )
-        dialog.event_value_editor.set_value_decision(
-            "left",
-            role="stimulus",
-            use="class",
-            class_name="Left hand",
-        )
-        dialog.event_value_editor.set_value_decision(
-            "button_press",
-            role="response",
-            use="ignore",
-        )
-
-    assert dialog.apply_button.isEnabled()
-
-    result = dialog.get_result()
-    choices = result["choices"]["label_carrier_choices"][events_path]
-    assert choices["role"] == "external labels"
-    assert choices["value_decisions"]["left"]["use_as_class"] is True
-    assert choices["value_decisions"]["button_press"] == {
-        "role": "response",
-        "keep_event": True,
-        "use_as_class": False,
-        "suggested_name": "Button press",
-        "decision_source": "user_choice",
-        "provenance": "ui_event_value_editor",
-    }
-    assert result["confirmed"] is True
-
-    _show_step(dialog, "Review and Import", qtbot)
-    review_rows = {row["item"]: row for row in dialog._review_import_status_rows()}
-    assert review_rows["Label placement"]["status"] == "Ready"
-    assert review_rows["Label placement"]["action"] == ""
-    assert "2 event values reviewed" in review_rows["Label placement"]["summary"]
-    assert "Needs review" not in _visible_step_text(dialog, "Review and Import")
-    assert dialog.apply_button.isEnabled() is True
-
-
-def test_bids_staged_value_decisions_keep_baseline_evidence_and_recheck(qtbot):
-    """A reopened BIDS review retains facts but returns its saved semantics."""
-    events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _bids_value_dialog(
-        qtbot,
-        events_path,
-        {
-            "left": {
-                "role": "stimulus",
-                "keep_event": True,
-                "use_as_class": True,
-                "class_name": "Suggested left",
-                "suggested_name": "Left hand",
-                "decision": "resolved",
-                "decision_source": "dataset_evidence",
-                "count": 7,
-                "provenance": "BIDS trial_type",
-            }
-        },
-        choices={
-            "label_carrier_choices": {
-                events_path: {
-                    "value_decisions": {
-                        "left": {
-                            "role": "stimulus",
-                            "keep_event": True,
-                            "use_as_class": True,
-                            "class_name": "Left hand",
-                            "decision_source": "user_choice",
-                            "provenance": "ui_event_value_editor",
-                        }
-                    }
-                }
-            }
-        },
-    )
-
-    assert dialog.event_value_editor is not None
-    coverage = dialog.event_value_editor.findChild(
-        QLabel, "DataImportValueDecisionCoverage"
-    )
-    assert "7 occurrences" in coverage.toolTip()
-    evidence = dialog.event_value_editor.findChild(
-        QLabel,
-        "DataImportValueDecisionEvidence",
-    )
-    assert evidence is not None
-    assert evidence.text() == "BIDS trial_type"
-    assert dialog.event_value_editor.is_complete() is True
-    assert dialog._event_value_decisions_ready_for_recheck() is True
-    assert dialog._label_carrier_choices()[events_path]["value_decisions"]["left"] == {
-        "role": "stimulus",
-        "keep_event": True,
-        "use_as_class": True,
-        "class_name": "Left hand",
-        "suggested_name": "Left hand",
-        "decision_source": "user_choice",
-        "provenance": "ui_event_value_editor",
-    }
-
-
-def test_completed_event_values_can_recheck_with_only_optional_metadata_missing(qtbot):
-    events_path = "/tmp/source/sub-01_task-mi_events.tsv"
-    dialog = _bids_value_dialog(
-        qtbot,
-        events_path,
-        {"left": _unresolved_value("Left hand")},
-        task=("", "blocked"),
-    )
-
-    _show_step(dialog, "Match Labels")
-    before = dialog._review_summary_value_labels["Label placement"]
-    assert not dialog.apply_button.isEnabled()
-    assert dialog.event_value_editor is not None
-    dialog.event_value_editor.set_value_decision(
-        "left",
-        role="stimulus",
-        use="class",
-        class_name="Left hand",
-    )
-
-    assert dialog._event_value_decisions_ready_for_recheck() is True
-    assert dialog.get_result()["confirmed"] is True
-    assert dialog._review_summary_value_labels["Label placement"] is before
-    assert dialog.apply_button.isEnabled()
-    _show_step(dialog, "Review and Import")
-    assert "reviewed" in dialog._review_summary_value_labels["Label placement"].text()
-    assert not dialog.confirmation_label.text()
-    assert dialog.apply_button.isEnabled() is True
-    assert dialog.get_result()["confirmed"] is True
-
-
-def test_regular_folder_events_tsv_uses_general_label_flow(qtbot):
-    events_path = "/tmp/source/events.tsv"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result={
-            "source_path": "/tmp/source",
-            "source_kind": "folder",
-            "eeg_files": ["/tmp/source/A01T.gdf"],
-            "label_carriers": [events_path],
-            "bids": {
-                "is_bids": False,
-                "looks_like_bids": False,
-                "events_files": [events_path],
-            },
-        },
-        preview=_interval_preview(events_path),
-        validation_decision=_validation_decision("safe"),
-    )
-    _show_wizard(qtbot, dialog, 1040, 820)
-
-    _show_step(dialog, "Choose EEG Data")
-    choose_text = _visible_step_text(dialog, "Choose EEG Data")
-    assert "BIDS folder import" not in choose_text
-
-    _show_step(dialog, "Load Labels")
-    load_text = _visible_step_text(dialog, "Load Labels")
-    assert "Label files" in load_text
-    assert "BIDS events.tsv" not in load_text
-    assert dialog.add_label_file_btn.isVisibleTo(dialog)
-    assert dialog.add_label_folder_btn.isVisibleTo(dialog)
-    assert dialog.skip_labels_btn.isVisibleTo(dialog)
-
-    _show_step(dialog, "Match Labels", qtbot)
-    assert not hasattr(dialog, "bids_event_review_card")
-    assert dialog.pairing_card.isVisibleTo(dialog)
-    assert dialog.placement_card.isVisibleTo(dialog)
-    assert dialog.label_source_mode_combo.currentText() == "Loaded label files"
-
-
-def test_bids_preset_uses_compact_actionable_first_layer(qtbot):
-    events_path = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_single_run_bids_scan(events_path, has_participants_tsv=False),
-        preview={
-            "source_selection": "BIDS folder",
-            "metadata_preview": [
-                _metadata(
-                    "sub-01_task-mi_run-01_raw.fif",
-                    subject="01",
-                    task="mi",
-                    run="01",
-                )
-            ],
-            "label_carrier_preview": [
-                _bids_events(
-                    events_path,
-                    selected_target_file="/tmp/source/sub-01_task-mi_run-01_raw.fif",
-                    bids_event_columns=["onset", "duration", "trial_type"],
-                    label_candidates=["trial_type", "value"],
-                    anchor_candidates=["onset"],
-                    duration_candidates=["duration"],
-                    selected_duration_field="duration",
-                    placement_method="interval",
-                    events_json_sidecar_present=False,
-                    value_decisions={
-                        "left": {"decision": "unresolved", "suggested_name": "left"}
-                    },
-                    warnings=["events.json sidecar is missing."],
-                ),
-            ],
-            "action_items": [
-                {
-                    "target_step": "Match Labels",
-                    "issue": "Confirm BIDS class names.",
-                    "impact": "events.json was not found.",
-                    "next_action": "Confirm class names in Match Labels.",
-                }
-            ],
-        },
-        decision="needs_confirmation",
-    )
-    _show_wizard(qtbot, dialog, 1040, 820)
-
-    _show_step(dialog, "Choose EEG Data")
-    choose_text = _visible_step_text(dialog, "Choose EEG Data")
-    assert "BIDS folder import" in choose_text
-    assert "1 subject" in choose_text
-    assert "1 task" in choose_text
-    assert "1 events.tsv file" in choose_text
-    assert "Not a full BIDS validator" not in choose_text
-    assert "Boundary" not in choose_text
-
-    _show_step(dialog, "Load Labels")
-    load_text = _visible_step_text(dialog, "Load Labels")
-    assert "BIDS events.tsv" in load_text
-    assert dialog.label_detection_label.isHidden()
-    assert "Paired with sub-01_task-mi_run-01_raw.fif" in load_text
-    assert "Detected nearby" not in load_text
-    assert "events.json" not in load_text
-    assert dialog.skip_labels_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_file_btn.isVisibleTo(dialog)
-    assert not dialog.add_label_folder_btn.isVisibleTo(dialog)
-
-    _show_step(dialog, "Review Metadata")
-    metadata_text = _visible_step_text(dialog, "Review Metadata")
-    assert "Review subject, session, task, and run." not in metadata_text
-    assert "BIDS metadata" not in metadata_text
-    assert "participants.tsv" not in metadata_text
-    assert "Metadata" in metadata_text
-    assert dialog.smart_parse_btn.text() == "Adjust parsing"
-
-    _show_step(dialog, "Match Labels")
-    match_text = _visible_step_text(dialog, "Match Labels")
-    assert not hasattr(dialog, "bids_event_review_card")
-    assert "events.tsv columns" not in match_text
-    assert "Choose which values are training classes" in match_text
-
-    _show_step(dialog, "Review and Import", qtbot)
-    review_text = _visible_step_text(dialog, "Review and Import")
-    assert "Optional field missing: session" in review_text
-    assert "BIDS events.tsv" in review_text
-    assert "event value" in review_text
-    placement = dialog._review_summary_value_labels["Label placement"].text()
-    assert placement.count("events.json sidecar is missing.") == 1
-    assert "Recipe" in review_text
-    action_text = _label_text(dialog.review_actions_panel)
-    assert "Import review" in review_text
-    assert "Review before import" not in review_text
-    assert "Needs your decision" not in action_text
-    assert "Confirm class names in Match Labels." not in action_text
-    assert not any(
-        button.text() == "Fix Match Labels"
-        for button in dialog.review_actions_panel.findChildren(QPushButton)
-    )
-
-
-def test_shared_bids_events_display_both_reviewed_recordings(qtbot):
-    from tests.integration.ui.data_import_wizard_harness import capture_teacher_ui
-
-    eeg_files = [
-        f"/tmp/source/sub-01_task-mi_run-{run}_eeg.vhdr" for run in ("01", "02")
-    ]
-    events = "/tmp/source/task-mi_events.tsv"
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_bids_scan(eeg_files, [events]),
-        preview={
-            "selected_eeg_files": eeg_files,
-            "metadata_preview": [
-                {
-                    "file": Path(eeg).name,
-                    "subject": {"value": "01", "decision": "safe"},
-                    "task": {"value": "mi", "decision": "safe"},
-                    "run": {"value": str(index), "decision": "safe"},
-                }
-                for index, eeg in enumerate(eeg_files, start=1)
-            ],
-            "label_carrier_preview": [
-                _bids_events(
-                    events,
-                    selected_target_files=eeg_files,
-                    placement_method="time_field",
-                )
-            ],
-        },
-        validation_decision=_validation_decision("safe"),
-    )
-    _show_step(dialog, "Load Labels", show=True)
-    load_text = _visible_step_text(dialog, "Load Labels")
-    assert "Pairing needs review" not in load_text
-    for eeg in eeg_files:
-        assert Path(eeg).name in load_text
-    capture_teacher_ui(dialog, "bids-shared-events-load-labels.png")
-    _show_step(dialog, "Review and Import")
-    review_text = _visible_step_text(dialog, "Review and Import")
-    assert "Seconds from EEG start" in review_text
-    assert "need label" not in review_text
-    assert dialog.apply_button.isEnabled()
-    capture_teacher_ui(dialog, "bids-shared-events-review.png")
-
-
-def test_bids_review_blocks_when_one_selected_run_has_no_events_tsv(qtbot):
-    eeg_1 = "/tmp/source/sub-01_task-mi_run-01_raw.fif"
-    eeg_2 = "/tmp/source/sub-01_task-mi_run-02_raw.fif"
-    events_1 = "/tmp/source/sub-01_task-mi_run-01_events.tsv"
-    blocker = (
-        "Label carrier pairing is incomplete: 1/2 selected EEG files are paired; "
-        "unpaired EEG files: sub-01_task-mi_run-02_raw.fif."
-    )
-    action_item = {
-        "target_step": "Match Labels",
-        "issue": blocker,
-        "impact": "Every selected EEG file needs a label carrier.",
-        "next_action": "Go to Label Alignment.",
-        "severity": "blocked",
-    }
-    dialog = _make_dialog(
-        qtbot,
-        scan_result=_bids_scan([eeg_1, eeg_2], [events_1]),
-        preview={
-            "source_selection": "BIDS folder",
-            "selected_eeg_files": [eeg_1, eeg_2],
-            "metadata_preview": [
-                _metadata(eeg.rsplit("/", 1)[-1], subject="01", task="mi", run=run)
-                for eeg, run in ((eeg_1, "01"), (eeg_2, "02"))
-            ],
-            "label_carrier_preview": [
-                _bids_events(
-                    events_1,
-                    selected_duration_field="duration",
-                    placement_method="interval",
-                )
-            ],
-            "blocked_reasons": [blocker],
-            "action_items": [action_item],
-        },
-        validation_decision={
-            "decision": "blocked",
-            "blocked_reasons": [blocker],
-            "action_items": [action_item],
-        },
-    )
-    _show_step(dialog, "Review and Import", qtbot, show=True)
-
-    review_text = _visible_step_text(dialog, "Review and Import")
-    assert "1/2 EEG files paired" in review_text
-    assert "1 need label" in review_text
-    assert "Needs review" in review_text
-    assert not dialog.apply_button.isEnabled()
-
-    metadata_item = _metadata_row(dialog)
-    metadata_item.setText(3, "updated-task")
-    dialog._sync_apply_state()
-
-    assert not dialog.apply_button.isEnabled()
 
 
 def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions(
@@ -1313,7 +655,9 @@ def test_data_interpretation_preview_dialog_class_map_editor_has_bci_suggestions
 
     selector = _visible_class_editors(dialog)["769"]
     assert selector.isEditable()
-    assert [selector.itemText(index) for index in range(selector.count())][:6] == [
+    suggestions = [selector.itemText(index) for index in range(selector.count())]
+    assert {"Ignored", "Artifact"}.isdisjoint(suggestions)
+    assert suggestions[:6] == [
         "Left",
         "Left hand",
         "Right hand",
@@ -1359,9 +703,9 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
 ):
     dialog = _make_dialog(
         qtbot,
-        scan_result=_gdf_scan(),
-        preview={"class_map": {"left": "left", "right": "right"}},
+        _gdf_scan(),
         decision="needs_confirmation",
+        class_map={"left": "left", "right": "right"},
     )
     _show_wizard(qtbot, dialog)
     _show_step(dialog, "Match Labels", qtbot)
@@ -1373,74 +717,40 @@ def test_data_interpretation_preview_dialog_event_rows_fit_after_class_map_previ
         assert table.rect().contains(editor.geometry())
 
 
-def test_data_interpretation_preview_dialog_returns_event_role_review(qtbot):
-    dialog = _pending_preview_dialog(
-        qtbot,
-        event_roles={
-            "cue": "class label candidate",
-            "onset": "time anchor",
-        },
-    )
-
-    for index in range(dialog.event_tree.topLevelItemCount()):
-        item = dialog.event_tree.topLevelItem(index)
-        if item is not None and item.text(0) == "Cue":
-            role_selector = dialog.event_tree.itemWidget(item, 2)
-            assert isinstance(role_selector, QComboBox)
-            assert not (item.flags() & Qt.ItemFlag.ItemIsEditable)
-            assert role_selector.currentData() == "class label candidate"
-            role_selector.setCurrentText("Class cue")
-
-    result = dialog.get_result()
-
-    assert result["choices"]["event_roles"] == {
-        "cue": "class cue",
-        "onset": "time anchor",
-    }
-
-
-def test_data_interpretation_preview_dialog_humanizes_event_role_names(qtbot):
-    dialog = _pending_preview_dialog(
-        qtbot,
-        event_roles={
-            "label_carrier": "external label or event source",
-            "trial_type": "class cue",
-        },
-    )
-
-    visible_names = []
-    for index in range(dialog.event_tree.topLevelItemCount()):
-        item = dialog.event_tree.topLevelItem(index)
-        if item is not None:
-            visible_names.append(item.text(0))
-
-    assert "External label source" in visible_names
-    assert "Trial type" in visible_names
-    assert "label_carrier" not in visible_names
-
-    for index in range(dialog.event_tree.topLevelItemCount()):
-        item = dialog.event_tree.topLevelItem(index)
-        if item is not None and item.text(0) == "External label source":
-            selector = dialog.event_tree.itemWidget(item, 2)
-            assert isinstance(selector, QComboBox)
-            selector.setCurrentText("Ignored")
-
-    result = dialog.get_result()
-
-    assert result["choices"]["event_roles"] == {
-        "label_carrier": "ignored",
-        "trial_type": "class cue",
-    }
-
-
-def _tree_text(tree) -> str:
-    values: list[str] = []
-    for row in range(tree.topLevelItemCount()):
-        item = tree.topLevelItem(row)
-        if item is None:
-            continue
-        for column in range(tree.columnCount()):
-            text = item.text(column).strip()
-            if text:
-                values.append(text)
-    return "\n".join(values)
+@pytest.mark.parametrize(
+    ("roles", "field", "caption", "choice", "expected"),
+    [
+        (
+            {"cue": "class label candidate", "onset": "time anchor"},
+            "cue",
+            "Cue",
+            "Class cue",
+            "class cue",
+        ),
+        (
+            {
+                "label_carrier": "external label or event source",
+                "trial_type": "class cue",
+            },
+            "label_carrier",
+            "External label source",
+            "Ignored",
+            "ignored",
+        ),
+    ],
+)
+def test_event_tree_humanizes_captions_and_preserves_unedited_roles(
+    qtbot, roles, field, caption, choice, expected
+):
+    dialog = _pending_preview_dialog(qtbot, event_roles=roles.copy())
+    tree = dialog.match.internal.event_tree
+    [item] = tree.findItems(caption, Qt.MatchFlag.MatchExactly)
+    if field == "label_carrier":
+        assert tree.findItems("Trial type", Qt.MatchFlag.MatchExactly)
+        assert not tree.findItems(field, Qt.MatchFlag.MatchExactly)
+    selector = tree.itemWidget(item, 2)
+    assert isinstance(selector, QComboBox)
+    assert not item.flags() & Qt.ItemFlag.ItemIsEditable
+    assert selector.currentData() == roles[field]
+    selector.setCurrentText(choice)
+    assert dialog.get_result()["choices"]["event_roles"] == {**roles, field: expected}
