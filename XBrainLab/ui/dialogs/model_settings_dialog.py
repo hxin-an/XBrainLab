@@ -325,6 +325,7 @@ class ModelSettingsDialog(BaseDialog):
         self._current_local_model_state: ModelStatusInspectionResult | None = None
         self._subscriptions: list[QMetaObject.Connection] = []
         self._model_request: object | None = None
+        self._refresh_model_id = ""
         self._assistant_runtime_snapshot: AssistantRuntimeSnapshot | None = None
 
         super().__init__(
@@ -412,9 +413,9 @@ class ModelSettingsDialog(BaseDialog):
 
         self.heading_label = QLabel("Assistant Settings")
         self.heading_label.setObjectName("AssistantSettingsHeading")
-        header = QHBoxLayout()
-        header.addWidget(self.heading_label)
-        header.addSpacing(24)
+        layout.addWidget(self.heading_label)
+        mode_label = self._section_label("Run model on")
+        layout.addWidget(mode_label)
         self.mode_control = AssistantSegmentedControl(
             (("local", "Local"), ("workstation", "Workstation")),
             descriptions={
@@ -422,10 +423,9 @@ class ModelSettingsDialog(BaseDialog):
                 "workstation": "Send Assistant prompts to your workstation.",
             },
         )
-        self.mode_control.setAccessibleName("Inference location")
+        self.mode_control.setAccessibleName(mode_label.text())
         self.mode_control.selection_changed.connect(self._on_mode_changed)
-        header.addWidget(self.mode_control, 1)
-        layout.addLayout(header)
+        layout.addWidget(self.mode_control)
 
         self.local_controls = QWidget()
         local = QVBoxLayout(self.local_controls)
@@ -523,47 +523,54 @@ class ModelSettingsDialog(BaseDialog):
 
     def _add_workstation_controls(self, layout: QVBoxLayout) -> None:
         self.workstation_controls = QWidget()
-        form = QFormLayout(self.workstation_controls)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(18)
-        form.setVerticalSpacing(8)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        body = QVBoxLayout(self.workstation_controls)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(8)
+        layout.addWidget(self.workstation_controls)
+
         self.workstation_url_input = QLineEdit()
-        self.workstation_key_input = QLineEdit()
-        self.workstation_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.workstation_key_input.setPlaceholderText("Optional · This session only")
+        self.workstation_url_input.setObjectName("AssistantConnectionField")
+        heading = QHBoxLayout()
+        label = self._section_label("Server URL")
+        label.setBuddy(self.workstation_url_input)
+        heading.addWidget(label)
+        heading.addStretch()
+        self.workstation_status_dot = QFrame()
+        self.workstation_status_dot.setObjectName("AssistantModelStatusDot")
+        heading.addWidget(self.workstation_status_dot)
+        self.workstation_status_label = QLabel()
+        self.workstation_status_label.setObjectName("AssistantSettingsMuted")
+        heading.addWidget(self.workstation_status_label)
+        body.addLayout(heading)
+
+        address = QHBoxLayout()
+        address.setSpacing(10)
+        address.addWidget(self.workstation_url_input, 1)
+        self.connect_btn = QPushButton("Connect")
+        self.connect_btn.setObjectName("AssistantModelAction")
+        self.connect_btn.setMinimumWidth(110)
+        self.connect_btn.clicked.connect(self._connect_workstation)
+        address.addWidget(self.connect_btn)
+        body.addLayout(address)
+
         self.workstation_model_combo = QComboBox()
         self.workstation_model_combo.setObjectName("AssistantModelCombo")
         self.workstation_model_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        for name, field in (
-            ("Server URL", self.workstation_url_input),
-            ("API Key", self.workstation_key_input),
-            ("Model", self.workstation_model_combo),
-        ):
-            if isinstance(field, QLineEdit):
-                field.setObjectName("AssistantConnectionField")
-            label = self._section_label(name)
-            label.setBuddy(field)
-            form.addRow(label, field)
-
-        status = self._action_row()
-        self.workstation_status_label = QLabel()
-        self.workstation_status_label.setWordWrap(True)
-        status.addWidget(self.workstation_status_label, 1)
-        self.connect_btn = QPushButton("Connect")
-        self.connect_btn.setObjectName("AssistantModelAction")
-        self.connect_btn.setMinimumWidth(110)
-        self.connect_btn.clicked.connect(self._connect_workstation)
-        status.addWidget(self.connect_btn)
-        form.addRow(status)
-        layout.addWidget(self.workstation_controls)
+        model = self._section_label("Model")
+        model.setBuddy(self.workstation_model_combo)
+        body.addWidget(model)
+        body.addWidget(self.workstation_model_combo)
         self.workstation_url_input.textChanged.connect(self._forget_connection)
-        self.workstation_key_input.textChanged.connect(self._reset_connection)
         self.workstation_model_combo.currentIndexChanged.connect(
-            self.update_validation_state
+            self._workstation_model_changed
         )
+
+    def _workstation_model_changed(self) -> None:
+        combo = self.workstation_model_combo
+        combo.setToolTip(combo.currentData() or "")
+        self.update_validation_state()
 
     def _add_response_controls(self, layout: QVBoxLayout) -> None:
         self.response_style_label = self._section_label("Response style")
@@ -644,6 +651,17 @@ class ModelSettingsDialog(BaseDialog):
         advanced_layout = QVBoxLayout(self.advanced_content)
         advanced_layout.setContentsMargins(2, 8, 2, 4)
         advanced_layout.setSpacing(8)
+
+        self.workstation_key_label = self._section_label("API Key (optional)")
+        self.workstation_key_input = QLineEdit()
+        self.workstation_key_input.setObjectName("AssistantConnectionField")
+        self.workstation_key_input.setAccessibleName("API Key")
+        self.workstation_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.workstation_key_input.setPlaceholderText("This session only")
+        self.workstation_key_input.textChanged.connect(self._reset_connection)
+        self.workstation_key_label.setBuddy(self.workstation_key_input)
+        advanced_layout.addWidget(self.workstation_key_label)
+        advanced_layout.addWidget(self.workstation_key_input)
 
         self.runtime_group_label = self._section_label("Runtime")
         advanced_layout.addWidget(self.runtime_group_label)
@@ -767,12 +785,8 @@ class ModelSettingsDialog(BaseDialog):
         btn_layout = QHBoxLayout()
         btn_layout.setContentsMargins(0, 0, 0, 0)
         btn_layout.setSpacing(10)
-        self.restart_assistant_btn = QPushButton("Restart Assistant")
+        self.restart_assistant_btn = QPushButton()
         self.restart_assistant_btn.setObjectName("AssistantSecondaryButton")
-        self.restart_assistant_btn.setToolTip(
-            "Reload the saved Assistant settings and clear this conversation. "
-            "EEG data and running analysis are kept."
-        )
         self.restart_assistant_btn.clicked.connect(self.on_restart_assistant_clicked)
         btn_layout.addWidget(self.restart_assistant_btn)
         btn_layout.addStretch()
@@ -857,6 +871,12 @@ class ModelSettingsDialog(BaseDialog):
             if scrollbar is not None:
                 scrollbar.setValue(scrollbar.minimum())
         self._schedule_fit()
+        if visible and self._using_workstation():
+            QTimer.singleShot(0, self._reveal_workstation_settings)
+
+    def _reveal_workstation_settings(self) -> None:
+        if self.workstation_key_input.isVisible():
+            self.settings_body_scroll.ensureWidgetVisible(self.advanced_content, 0, 12)
 
     def _schedule_fit(self) -> None:
         """Coalesce content-fit requests in a timer owned by this dialog."""
@@ -919,7 +939,11 @@ class ModelSettingsDialog(BaseDialog):
         # A second click on the active segment must preserve discovery results.
         if selection and self.local_controls.isHidden() == remote:
             return
+        if selection:
+            self.restart_status_label.hide()
         self.workstation_controls.setVisible(remote)
+        self.workstation_key_label.setVisible(remote)
+        self.workstation_key_input.setVisible(remote)
         for widget in (
             self.local_controls,
             self.runtime_group_label,
@@ -944,18 +968,29 @@ class ModelSettingsDialog(BaseDialog):
         self.workstation_model_combo.clear()
         saved = self.workstation_url_input.text() == self.config.workstation_url
         previous = self.config.workstation_model if saved else ""
+        spec = local_model_spec(previous)
         self.workstation_model_combo.setPlaceholderText(
-            previous or "Connect to list models"
+            spec.label if spec else previous or "Select a model"
         )
-        self._connection_status("Not connected", Theme.TEXT_SECONDARY)
+        self.workstation_model_combo.setToolTip(previous)
+        self._connection_status("", Theme.TEXT_SECONDARY)
 
     def _connection_status(self, message: str, color: str) -> None:
+        connected = self.workstation_model_combo.count() > 0
+        self.connect_btn.setText("Refresh" if connected else "Connect")
+        tone = (
+            "error" if color == Theme.LOG_ERROR else "ready" if connected else "neutral"
+        )
+        self._style_property(self.workstation_status_dot, "statusTone", tone)
+        self.workstation_status_dot.setVisible(bool(message))
+        self.workstation_status_label.setVisible(bool(message))
         self.workstation_status_label.setText(message)
         self._set_status_text_color(self.workstation_status_label, color)
         self.update_validation_state()
         self._schedule_fit()
 
     def _connect_workstation(self) -> None:
+        self._refresh_model_id = self.workstation_model_combo.currentData() or ""
         self._reset_connection()
         try:
             url = workstation.normalize_url(self.workstation_url_input.text())
@@ -1002,14 +1037,19 @@ class ModelSettingsDialog(BaseDialog):
             return
         combo = self.workstation_model_combo
         combo.setPlaceholderText("Select a model")
-        combo.addItems(models)
-        index = 0 if len(models) == 1 else -1
+        previous = self._refresh_model_id
         if (
-            len(models) > 1
+            not previous
             and self.workstation_url_input.text() == self.config.workstation_url
         ):
-            index = combo.findText(self.config.workstation_model)
-        combo.setCurrentIndex(index)
+            previous = self.config.workstation_model
+        with QSignalBlocker(combo):
+            for index, model_id in enumerate(models):
+                spec = local_model_spec(model_id)
+                combo.addItem(spec.label if spec else model_id, model_id)
+                combo.setItemData(index, model_id, Qt.ItemDataRole.ToolTipRole)
+            combo.setCurrentIndex(0 if len(models) == 1 else combo.findData(previous))
+        combo.setToolTip(combo.currentData() or "")
         self._connection_status("Connected", Theme.LOG_INFO)
 
     def load_state(self):
@@ -1522,11 +1562,13 @@ class ModelSettingsDialog(BaseDialog):
         enabled = available and bool(self.config.local_model_enabled)
         self.mode_control.setEnabled(available)
         self.workstation_controls.setEnabled(available)
+        self.workstation_key_input.setEnabled(available)
         self.connect_btn.setEnabled(self._model_request is None)
         self.workstation_model_combo.setEnabled(
             self.workstation_model_combo.count() > 0
         )
-        if self._using_workstation():
+        remote = self._using_workstation()
+        if remote:
             runtime_ready = self.workstation_model_combo.currentIndex() >= 0
         self.btn_activate.setEnabled(
             available and runtime_ready and not self._runtime_busy()
@@ -1535,13 +1577,26 @@ class ModelSettingsDialog(BaseDialog):
         self.disable_assistant_btn.setText(
             "Disabling…" if self._disabling else "Disable"
         )
+        # Restart always uses persisted settings, never the unsaved mode.
+        saved_mode = self.mode_control.selected_key() == self.config.inference_mode
         self.restart_assistant_btn.setEnabled(
             enabled
+            and saved_mode
             and callable(getattr(self.agent_manager, "request_assistant_restart", None))
         )
-        self.restart_assistant_btn.setText(
-            "Restarting…" if restarting else "Restart Assistant"
-        )
+        action = "Reconnect" if remote else "Restart Assistant"
+        pending = "Reconnecting…" if remote else "Restarting…"
+        self.restart_assistant_btn.setText(pending if restarting else action)
+        if not saved_mode:
+            tooltip = "Save the new mode first."
+        elif remote:
+            tooltip = "Reconnect to the saved workstation and clear this conversation."
+        else:
+            tooltip = (
+                "Reload the saved Assistant settings and clear this conversation. "
+                "EEG data and running analysis are kept."
+            )
+        self.restart_assistant_btn.setToolTip(tooltip)
         self.local_model_combo.setEnabled(not restarting)
         if restarting:
             self.local_action_btn.setEnabled(False)
@@ -1556,16 +1611,18 @@ class ModelSettingsDialog(BaseDialog):
         """Confirm conversation loss, then delegate to the existing runtime owner."""
         if self.agent_manager is None or not self.restart_assistant_btn.isEnabled():
             return
+        remote = self._using_workstation()
         if not ask_confirmation(
             self,
             severity=AlertSeverity.WARNING,
-            title="Restart Assistant",
+            title="Reconnect to workstation?" if remote else "Restart Assistant?",
             message=(
-                "Restart Assistant and clear this conversation? Saved settings, "
-                "EEG data, and running analysis will be kept. No requests will "
-                "be sent again automatically."
+                "Your current conversation will be cleared.\n"
+                "Running analyses will continue."
             ),
-            confirm_text="Restart Assistant",
+            confirm_text="Reconnect" if remote else "Restart",
+            confirm_on_right=True,
+            compact_confirmation=True,
         ):
             return
         result = self.agent_manager.request_assistant_restart()
@@ -1583,6 +1640,8 @@ class ModelSettingsDialog(BaseDialog):
     def _on_assistant_restart_progress(self, message: str) -> None:
         if not self._subscriptions:
             return
+        if self.config.inference_mode == "workstation":
+            message = "Reconnecting to the saved workstation…"
         self.restart_status_label.setText(message)
         self._set_status_text_color(self.restart_status_label, Theme.TEXT_SECONDARY)
         self.restart_status_label.setVisible(True)
@@ -1592,6 +1651,8 @@ class ModelSettingsDialog(BaseDialog):
     def _on_assistant_restart_finished(self, ok: bool, message: str) -> None:
         if not self._subscriptions:
             return
+        if ok and self.config.inference_mode == "workstation":
+            message = "Reconnected."
         self.restart_status_label.setText(message)
         self._set_status_text_color(
             self.restart_status_label, Theme.LOG_INFO if ok else Theme.LOG_ERROR
@@ -1644,7 +1705,7 @@ class ModelSettingsDialog(BaseDialog):
                 return
             candidate = self.config.for_workstation(
                 self.workstation_url_input.text(),
-                self.workstation_model_combo.currentText(),
+                self.workstation_model_combo.currentData(),
                 self.workstation_key_input.text(),
             )
         else:

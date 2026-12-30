@@ -5,7 +5,7 @@ from threading import Event, current_thread, main_thread
 from unittest.mock import Mock
 
 import pytest
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QLineEdit, QPushButton
 
 from tests.assistant_runtime import ready_local_runtime
@@ -111,6 +111,8 @@ def test_connect_then_enable_without_local_install(dialog, qtbot, monkeypatch):
     qtbot.waitUntil(dialog.btn_activate.isEnabled)
     discover.assert_called_once_with(URL, token)
     assert dialog.workstation_status_label.text() == "Connected"
+    assert dialog.workstation_status_dot.isVisible()
+    assert dialog.workstation_status_label.isVisible()
     assert dialog.workstation_model_combo.currentText() == "example/one"
     assert dialog.btn_activate.text() == "Enable Assistant"
     save.assert_not_called()
@@ -187,6 +189,86 @@ def test_saved_settings_wait_for_explicit_connect(qtbot, monkeypatch):
     qtbot.waitUntil(dialog.workstation_model_combo.isEnabled)
     discover.assert_called_with("http://localhost:9000/v1", "")
     assert not dialog.btn_activate.isEnabled()
+
+
+@pytest.mark.parametrize(
+    ("remote", "title", "action"),
+    [
+        (False, "Restart Assistant?", "Restart"),
+        (True, "Reconnect to workstation?", "Reconnect"),
+    ],
+)
+def test_assistant_recovery_confirmation(
+    qtbot, qapp, allow_real_modals, remote, title, action
+):
+    manager = _manager("restart")
+    config = LLMConfig(device="cpu", local_model_enabled=True)
+    if remote:
+        config = config.for_workstation(URL, "one")
+    dialog = _settings(qtbot, config, manager=manager)
+    dialog.show()
+    prompts = []
+
+    def cancel_with_enter():
+        prompt = qapp.activeModalWidget()
+        assert prompt is not None
+        prompts.append(prompt)
+        qtbot.keyClick(prompt, Qt.Key.Key_Return)
+
+    QTimer.singleShot(0, cancel_with_enter)
+    dialog.restart_assistant_btn.click()
+    assert manager.restart_requests == 0
+    (prompt,) = prompts
+    assert prompt.windowTitle() == title
+    assert prompt.title_label.text() == title
+    assert "conversation will be cleared" in prompt.message_label.text()
+    assert "Running analyses will continue" in prompt.message_label.text()
+    assert prompt.severity_icon_label is None
+    assert prompt.confirm_button.text() == action
+    assert prompt.cancel_button.x() < prompt.confirm_button.x()
+    assert prompt.cancel_button.isDefault()
+
+
+def test_reconnect_uses_saved_workstation_and_confirms_chat_loss(qtbot, monkeypatch):
+    manager = _manager("restart")
+    config = LLMConfig(device="cpu", local_model_enabled=True).for_workstation(
+        URL, "one"
+    )
+    dialog = _settings(qtbot, config, manager=manager)
+    dialog.show()
+    action = dialog.restart_assistant_btn
+    assert action.text() == "Reconnect"
+    _choose(dialog, "Local")
+    assert action.text() == "Restart Assistant"
+    assert not action.isEnabled()
+    _choose(dialog, "Workstation")
+    assert action.isEnabled()
+
+    confirm = Mock(side_effect=[False, True, True])
+    monkeypatch.setattr(
+        "XBrainLab.ui.dialogs.model_settings_dialog.ask_confirmation", confirm
+    )
+    action.click()
+    assert manager.restart_requests == 0
+    prompt = confirm.call_args.kwargs
+    assert prompt["confirm_text"] == "Reconnect"
+    assert "saved workstation" in action.toolTip()
+    action.click()
+    assert manager.restart_requests == 1
+    assert action.text() == "Reconnecting…"
+    assert "Reconnecting" in dialog.restart_status_label.text()
+    assert not action.isEnabled()
+    manager.finish_restart(True, "Assistant restarted.")
+    assert dialog.restart_status_label.text() == "Reconnected."
+    assert action.text() == "Reconnect"
+    assert action.isEnabled()
+    _choose(dialog, "Local")
+    assert not dialog.restart_status_label.isVisible()
+    _choose(dialog, "Workstation")
+    action.click()
+    manager.finish_restart(False, "Workstation unavailable.")
+    assert dialog.restart_status_label.text() == "Workstation unavailable."
+    assert action.isEnabled()
 
 
 def test_disable_forgets_session_and_requires_new_discovery(qtbot, monkeypatch):
@@ -368,3 +450,62 @@ def test_pending_connection_cannot_publish_stale_results(
     qtbot.wait(0)
     assert dialog.workstation_model_combo.count() == 0
     assert not dialog.btn_activate.isEnabled()
+
+
+def test_workstation_advanced_key_and_connection_row(dialog, qtbot):
+    dialog.resize(520, 650)
+    qtbot.wait(30)
+    url = dialog.workstation_url_input
+    key = dialog.workstation_key_input
+    combo = dialog.workstation_model_combo
+    assert not key.isVisible()
+    assert url.geometry().right() < dialog.connect_btn.x()
+    assert (
+        abs(url.geometry().center().y() - dialog.connect_btn.geometry().center().y())
+        <= 1
+    )
+    assert (
+        url.x() == combo.x()
+        and combo.geometry().right() == dialog.connect_btn.geometry().right()
+    )
+    assert not dialog.workstation_status_label.isVisible()
+    assert not dialog.workstation_status_dot.isVisible()
+    assert dialog.mode_control.y() > dialog.heading_label.geometry().bottom()
+    assert dialog.mode_control.width() == dialog.workstation_controls.width()
+    dialog.advanced_toggle.click()
+    qtbot.wait(50)
+    assert key.isVisible() and dialog.advanced_content.isAncestorOf(key)
+    viewport = dialog.settings_body_scroll.viewport()
+    for corner in (key.rect().topLeft(), key.rect().bottomRight()):
+        assert viewport.rect().contains(key.mapTo(viewport, corner))
+    token = token_hex(8)
+    key.setText(token)
+    dialog.advanced_toggle.click()
+    assert not key.isVisible() and key.text() == token
+    dialog.advanced_toggle.click()
+    _choose(dialog, "Local")
+    assert not key.isVisible()
+    _choose(dialog, "Workstation")
+    assert key.isVisible() and key.text() == token
+
+
+def test_workstation_refresh_preserves_raw_model_id(dialog, qtbot, monkeypatch):
+    model_id = "ibm-granite/granite-4.0-micro"
+    models = [model_id, "lab/other"]
+    _discovery(monkeypatch, side_effect=[models, list(reversed(models))])
+    combo = dialog.workstation_model_combo
+    dialog.connect_btn.click()
+    qtbot.waitUntil(combo.isEnabled)
+    assert dialog.connect_btn.text() == "Refresh"
+    combo.setCurrentIndex(0)
+    assert combo.currentText() == dialog.local_model_combo.itemText(
+        dialog.local_model_combo.findData(model_id)
+    )
+    assert combo.toolTip() == model_id
+    dialog.connect_btn.click()
+    qtbot.waitUntil(combo.isEnabled)
+    assert combo.currentIndex() == 1 and combo.currentData() == model_id
+    assert combo.itemText(0) == "lab/other"
+    monkeypatch.setattr(LLMConfig, "save_to_file", lambda _self: True)
+    dialog.btn_activate.click()
+    assert dialog.get_result().model_name == model_id

@@ -39,13 +39,16 @@ files. Avoid entering identifiers or confidential details in your messages.
     ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8000:127.0.0.1:8000 user@workstation
     ```
 
-4. Open **AI Assistant → Settings → Workstation**. Enter
-   `http://127.0.0.1:8000/v1`. Use **Connect**, select the advertised model,
-   then save or enable the Assistant. The optional API key lasts only for
-   this session. Re-enter it after disabling the Assistant or closing the app.
+4. In **Assistant Settings**, select **Workstation** under **Run model on**.
+   Enter `http://127.0.0.1:8000/v1`. If your server requires an API key,
+   enter it under **Advanced** before connecting. Re-enter it after disabling the
+   Assistant or closing the app.
+5. Choose **Connect**, select a model, then save or enable the Assistant.
+   Use **Refresh** to update the list of available models.
 
-**Stop** cancels the current request. **Restart Assistant** reconnects the
-desktop to the saved server. **Disable Assistant** disconnects the desktop.
+**Stop** cancels the current request. **Reconnect** in Settings clears the
+current conversation and reconnects to the saved workstation. Save a mode
+change before using this action. **Disable Assistant** disconnects the desktop.
 These controls leave the server running. If the connection fails, restore the
 tunnel, choose **Reconnect** and resubmit the request yourself. To use a local
 model again, select **Local** in Settings.

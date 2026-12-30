@@ -71,7 +71,8 @@ DPI 或下游流程都經此次真人驗收。後續純文件收尾不改該產�
 
 ## Assistant product boundary
 
-Assistant Settings 提供需確認的 `Restart Assistant`：清除對話並以已保存設定重載模型，
+Assistant Settings 在 Local 提供 `Restart Assistant`，在 Workstation 提供 `Reconnect`。
+確認後清除對話並依已儲存的模式重載本機模型或重新連線，不重啟工作站服務。
 保留 EEG 與已提交後端工作、不自動重送要求；完整清理後才建立新 runtime，READY 才報成功。
 這是恢復入口，不代表已定位或修復偶發的 Assistant 匯入卡住；已隨 PR #158 驗收合併。
 

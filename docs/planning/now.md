@@ -2,6 +2,7 @@
 
 2026-12-30 · feature/workstation，基準 main 2027a697。桌面與部署方式見[本機設定](../developer/local-setup.md)及[推論架構](../architecture/agent.md)。
 
+設定頁與 Local 重啟、Workstation 重連確認框已完成設計確認。正式流程手測待驗。
 下一步由使用者手測 Local → Workstation → Local、確認一次工具操作、停止、斷線重連及停用。
 桌面只連線，不啟停工作站。尚未推送或取得本功能的合併批准。
 
